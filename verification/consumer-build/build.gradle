@@ -9,8 +9,9 @@ repositories {
 }
 
 dependencies {
-  implementation 'com.soklet:soklet:4.0.0'
-  annotationProcessor 'com.soklet:soklet:4.0.0'
+  def soklet = "com.soklet:soklet:${providers.systemProperty('soklet.version').get()}"
+  implementation soklet
+  annotationProcessor soklet
 }
 
 tasks.withType(JavaCompile).configureEach {

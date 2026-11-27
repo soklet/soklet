@@ -25,6 +25,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -86,8 +87,9 @@ public final class McpEndpointRegistry {
 						"Duplicate MCP endpoint path '" + endpoint.getPath() + "'.");
 		}
 
+		// Class equality is identity, so lookups match only the exact loaded class.
 		Map<Class<?>, McpEndpoint> copiedGeneratedEndpoints =
-				new IdentityHashMap<>();
+				new LinkedHashMap<>();
 		Set<McpEndpoint> endpointIdentities = Collections.newSetFromMap(
 				new IdentityHashMap<>());
 		endpointIdentities.addAll(copiedEndpoints);
@@ -253,7 +255,7 @@ public final class McpEndpointRegistry {
 				McpEndpoint replacedEndpoint = replacement.apply(endpoint);
 				endpoints.set(index, replacedEndpoint);
 				Map<Class<?>, McpEndpoint> generatedEndpoints =
-						new IdentityHashMap<>(this.generatedEndpoints);
+						new LinkedHashMap<>(this.generatedEndpoints);
 				generatedEndpoints.put(annotatedEndpointClass, replacedEndpoint);
 				return new McpEndpointRegistry(endpoints, generatedEndpoints);
 			}

@@ -334,9 +334,11 @@ class TransportHelperThreadIsolationTests {
 			channel = new ProbeChannel(local);
 			ResourceMethod method = ResourceMethod.fromComponents(HttpMethod.GET, ResourcePathDeclaration.fromPath("/helper-events"), Resource.class.getMethod("events"), true);
 			Class<?> type = Class.forName("com.soklet.DefaultSseServer$DefaultSseConnection");
-			Constructor<?> constructor = type.getDeclaredConstructor(Request.class, ResourceMethod.class, Object.class, Integer.class, SocketChannel.class, StreamLifecycleCoordinator.Reservation.class);
+			Constructor<?> constructor = type.getDeclaredConstructor(Request.class, ResourceMethod.class, Object.class,
+					Integer.class, SocketChannel.class, StreamLifecycleCoordinator.Reservation.class, SseTerminationRegistry.class);
 			constructor.setAccessible(true);
-			connection = constructor.newInstance(Request.fromPath(HttpMethod.GET, "/helper-events"), method, null, 1, channel, coordinator.tryReserve());
+			connection = constructor.newInstance(Request.fromPath(HttpMethod.GET, "/helper-events"), method, null, 1,
+					channel, coordinator.tryReserve(), new SseTerminationRegistry(ignored -> {}));
 			lifecycle = (ManagedSseLifecycle) field(type, "lifecycle").get(connection);
 			start = DefaultSseServer.class.getDeclaredMethod("startClientDisconnectMonitor", type);
 			start.setAccessible(true);

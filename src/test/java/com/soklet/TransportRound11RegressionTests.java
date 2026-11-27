@@ -118,9 +118,11 @@ class TransportRound11RegressionTests {
 		StreamLifecycleCoordinator coordinator = new StreamLifecycleCoordinator(1, 1, Duration.ofSeconds(1), ignored -> {});
 		try (MemoryChannel channel = new MemoryChannel(1_000_000)) {
 			Class<?> type = Class.forName("com.soklet.DefaultSseServer$DefaultSseConnection");
-			Constructor<?> constructor = type.getDeclaredConstructor(Request.class, ResourceMethod.class, Object.class, Integer.class, SocketChannel.class, StreamLifecycleCoordinator.Reservation.class);
+			Constructor<?> constructor = type.getDeclaredConstructor(Request.class, ResourceMethod.class, Object.class,
+					Integer.class, SocketChannel.class, StreamLifecycleCoordinator.Reservation.class, SseTerminationRegistry.class);
 			constructor.setAccessible(true);
-			Object connection = constructor.newInstance(request, resource, null, 1, channel, coordinator.tryReserve());
+			Object connection = constructor.newInstance(request, resource, null, 1, channel, coordinator.tryReserve(),
+					new SseTerminationRegistry(ignored -> {}));
 			Method monitor = DefaultSseServer.class.getDeclaredMethod("monitorClientDisconnect", type); monitor.setAccessible(true);
 			monitor.invoke(server, connection);
 			assertTrue(channel.readBytes <= 1025, "Monitor drained " + channel.readBytes + " bytes after handshake");
@@ -149,8 +151,8 @@ class TransportRound11RegressionTests {
 			finally { feedback.finish(); }
 		});
 		Class<?> contextType = Class.forName("com.soklet.DefaultSseServer$HandshakeContext");
-		Constructor<?> constructor = contextType.getDeclaredConstructor(InetSocketAddress.class); constructor.setAccessible(true);
-		Object context = constructor.newInstance((InetSocketAddress) null);
+		Constructor<?> constructor = contextType.getDeclaredConstructor(Runnable.class); constructor.setAccessible(true);
+		Object context = constructor.newInstance((Runnable) Thread::interrupted);
 		Field requestRef = contextType.getDeclaredField("requestRef"); requestRef.setAccessible(true);
 		@SuppressWarnings("unchecked") AtomicReference<Request> request = (AtomicReference<Request>) requestRef.get(context);
 		request.set(Request.fromPath(HttpMethod.GET, "/events"));

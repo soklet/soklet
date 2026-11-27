@@ -59,7 +59,7 @@ loopback HTTP authorization contracts on each supported CI JDK:
 
 ```sh
 node verification/interoperability/apps/ci-contracts.mjs \
-  target/soklet-4.0.0.jar /absolute/path/to/jdk/bin/java
+  "target/soklet-$(sh scripts/soklet-version.sh).jar" /absolute/path/to/jdk/bin/java
 ```
 
 This fast check supplies an inert HTML shell and needs no SDK installation.

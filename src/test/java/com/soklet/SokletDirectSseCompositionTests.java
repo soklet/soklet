@@ -39,6 +39,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 import static java.util.Objects.requireNonNull;
 
@@ -594,6 +595,13 @@ final class SokletDirectSseCompositionTests {
 					&& ResourcePath.fromPath("/events").equals(resourcePath)
 					? Optional.of(this.broadcaster) : Optional.empty();
 		}
+
+		@Override
+		@NonNull
+		public Long terminateConnections(
+				@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+			return 0L;
+		}
 	}
 
 	private abstract static class AbstractSseDecorator
@@ -620,6 +628,13 @@ final class SokletDirectSseCompositionTests {
 				@Nullable ResourcePath resourcePath) {
 			this.probe.broadcasterCalled(this.name, resourcePath);
 			return this.delegate.acquireBroadcaster(resourcePath);
+		}
+
+		@Override
+		@NonNull
+		public final Long terminateConnections(
+				@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+			return this.delegate.terminateConnections(connectionPredicate);
 		}
 	}
 
@@ -850,8 +865,8 @@ final class SokletDirectSseCompositionTests {
 		}
 
 		@Override
-		public <T> void broadcastEvent(@NonNull Function<Object, T> keySelector,
-				@NonNull Function<T, SseEvent> eventProvider) {
+		public <T> void broadcastEventBy(@NonNull Function<? super @NonNull SseConnection, ? extends @NonNull Optional<? extends @NonNull T>> keySelector,
+				@NonNull Function<? super @NonNull T, ? extends @NonNull SseEvent> eventProvider) {
 			// Identity-only conformance sentinel.
 		}
 
@@ -861,8 +876,8 @@ final class SokletDirectSseCompositionTests {
 		}
 
 		@Override
-		public <T> void broadcastComment(@NonNull Function<Object, T> keySelector,
-				@NonNull Function<T, SseComment> commentProvider) {
+		public <T> void broadcastCommentBy(@NonNull Function<? super @NonNull SseConnection, ? extends @NonNull Optional<? extends @NonNull T>> keySelector,
+				@NonNull Function<? super @NonNull T, ? extends @NonNull SseComment> commentProvider) {
 			// Identity-only conformance sentinel.
 		}
 	}

@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compareIncompatibilities, incompatibilitySummary } from './summarize.mjs';
+import { compareIncompatibilities, incompatibilitySummary, releaseSummary } from './summarize.mjs';
 
 const jsonl = values => values.map(value => JSON.stringify(value)).join('\n') + '\n';
 const reference = jsonl([
@@ -45,6 +45,16 @@ try {
   assert.equal(result.status, 0, result.stderr); // Differences must not fail the report command.
   assert.equal(readFileSync(output, 'utf8'), incompatibilitySummary(delta));
   assert.equal(result.stdout, readFileSync(output, 'utf8'));
+  const changes = jsonl([{ id: 'removed<A>', changes: [{ type: 'METHOD_REMOVED' }] }]);
+  writeFileSync(report, changes);
+  const advisory = spawnSync(process.execPath, [
+    join(dirname(fileURLToPath(import.meta.url)), 'summarize.mjs'), '--since', '4.0.0', report, output,
+  ], { encoding: 'utf8' });
+  assert.equal(advisory.status, 0, advisory.stderr);
+  assert.equal(readFileSync(output, 'utf8'), advisory.stdout);
+  assert.match(advisory.stdout, /compatibility with Soklet 4\.0\.0/);
+  assert.match(advisory.stdout, /removed&lt;A&gt;<\/code> \| METHOD_REMOVED/);
+  assert.match(releaseSummary('4.0.0', ''), /0 incompatible public/);
 } finally {
   rmSync(temporary, { recursive: true, force: true });
 }

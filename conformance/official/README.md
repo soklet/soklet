@@ -228,7 +228,7 @@ Each scenario receives a fresh deterministic JVM; the fixture never changes
 its advertised capabilities to suit the selected scenario.
 
 The fixture is a candidate-artifact-only black box. Development verification
-compiles and runs against packaged `target/soklet-4.0.0.jar`; release
+compiles and runs against the packaged Soklet JAR declared by the project POM; release
 verification instead uses the explicit checksum-locked main JAR. Its runtime
 classpath contains only fixture classes plus the selected JAR, never
 `target/classes` or `target/test-classes`. Normal configuration and handlers
@@ -599,8 +599,6 @@ compile and execute the local checkpoint as follows:
 mvn -B -ntp -Dtest=McpFinalTagGoldenWireProductionTests clean package
 mkdir -p target/conformance/official
 sh conformance/official/build-public-fixture.sh \
-  /absolute/project/target/soklet-4.0.0.jar \
-  /absolute/project/target/conformance/public-fixture \
   > target/conformance/official/public-fixture-classpath.txt
 node conformance/official/local-simulator-self-test.mjs
 node conformance/official/run-local-simulator.mjs \
@@ -624,10 +622,11 @@ node conformance/official/run.mjs \
 
 `--mode release` executes the same current Phase 5 selection and exact frozen
 profiles as `--mode verify`, but it fails before starting the fixture unless it
-can bind the run to the final `com.soklet:soklet:4.0.0` POM, main JAR, sources
-JAR, Javadocs JAR, candidate commit, protocol pin, and official-suite pin.
-Release mode never accepts a snapshot coordinate. It does not rebuild any
-candidate artifact.
+can bind the run to the selected `com.soklet:soklet` release POM, main JAR,
+sources JAR, Javadoc JAR, candidate commit, protocol pin, and official-suite
+pin. Release mode rejects Maven snapshot versions, matches the POM bytes with
+the copy in the main JAR, and checks the classifiers for Soklet source and
+Javadoc entries. It reads the four artifacts directly.
 
 The preferred input is a separately reviewed, checksum-addressed manifest.
 The manifest itself must be a regular non-symlink file, canonical two-space
@@ -643,23 +642,23 @@ Every artifact path is absolute and every hash is lowercase SHA-256:
   "coordinates": {
     "groupId": "com.soklet",
     "artifactId": "soklet",
-    "version": "4.0.0"
+    "version": "4.1.0"
   },
   "artifacts": {
     "pom": {
-      "path": "/absolute/candidate/soklet-4.0.0.pom",
+      "path": "/absolute/candidate/soklet-4.1.0.pom",
       "sha256": "<64-lowercase-hex>"
     },
     "mainJar": {
-      "path": "/absolute/candidate/soklet-4.0.0.jar",
+      "path": "/absolute/candidate/soklet-4.1.0.jar",
       "sha256": "<64-lowercase-hex>"
     },
     "sourcesJar": {
-      "path": "/absolute/candidate/soklet-4.0.0-sources.jar",
+      "path": "/absolute/candidate/soklet-4.1.0-sources.jar",
       "sha256": "<64-lowercase-hex>"
     },
     "javadocJar": {
-      "path": "/absolute/candidate/soklet-4.0.0-javadoc.jar",
+      "path": "/absolute/candidate/soklet-4.1.0-javadoc.jar",
       "sha256": "<64-lowercase-hex>"
     }
   }
@@ -673,8 +672,9 @@ commit; tracked or untracked changes fail the release run, and the supplied
 candidate POM must be byte-identical to that checkout's `pom.xml`:
 
 ```sh
+soklet_version=$(sh scripts/soklet-version.sh /absolute/project/pom.xml)
 sh conformance/official/build-public-fixture.sh \
-  /absolute/candidate/soklet-4.0.0.jar \
+  "/absolute/candidate/soklet-${soklet_version}.jar" \
   /absolute/project/target/conformance/public-fixture \
   > /absolute/project/target/conformance/official/release-fixture-classpath.txt
 node conformance/official/run.mjs \
@@ -699,7 +699,8 @@ may omit the manifest and supply the corresponding `--candidate-pom`,
 Mixing manifest and explicit-artifact inputs or omitting any member fails.
 
 The runner rejects missing, empty, substituted, duplicate, or symlinked files,
-hash mismatches, missing JAR/ZIP signatures, POM-coordinate mismatches, and
+hash mismatches, invalid JAR structures, snapshot versions, Maven coordinates
+in the main JAR that differ from the POM, and
 candidate, protocol, or suite-pin mismatches. Manifest/POM inputs are bounded
 at 1 MiB and each JAR at 128 MiB. It revalidates the complete candidate before
 every fixture launch and once after all scenarios. Only complete provenance

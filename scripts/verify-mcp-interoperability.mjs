@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { isMainModule } from './soklet-artifact.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
@@ -32,7 +33,7 @@ export function verifyMcpInteroperability(candidateJar, client = 'all', run = sp
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }
 
-if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   try {
     const args = process.argv.slice(2);
     if (args.length < 1 || args.length > 2)

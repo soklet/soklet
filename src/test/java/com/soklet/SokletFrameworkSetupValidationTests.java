@@ -36,6 +36,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 import static java.lang.String.format;
 
@@ -733,6 +734,13 @@ final class SokletFrameworkSetupValidationTests {
 		@Override @NonNull public Optional<? extends SseBroadcaster>
 		acquireBroadcaster(@Nullable ResourcePath resourcePath) {
 			return Optional.empty();
+		}
+
+		@Override
+		@NonNull
+		public Long terminateConnections(
+				@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+			return 0L;
 		}
 
 		@Override @NonNull public TransportRuntime attach(

@@ -257,9 +257,9 @@ class SseReadDeadlineRuntimeTests {
 		schedulerField.setAccessible(true);
 		schedulerField.set(server, scheduler);
 		Class<?> contextClass = Class.forName("com.soklet.DefaultSseServer$HandshakeContext");
-		Constructor<?> constructor = contextClass.getDeclaredConstructor(InetSocketAddress.class);
+		Constructor<?> constructor = contextClass.getDeclaredConstructor(Runnable.class);
 		constructor.setAccessible(true);
-		Object context = constructor.newInstance((InetSocketAddress) null);
+		Object context = constructor.newInstance((Runnable) Thread::interrupted);
 		Field generation = contextClass.getDeclaredField("deadlineGeneration");
 		generation.setAccessible(true);
 		Field ownerField = contextClass.getDeclaredField("handshakeResponseOwner");

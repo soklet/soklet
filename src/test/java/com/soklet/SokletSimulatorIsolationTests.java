@@ -531,9 +531,7 @@ public class SokletSimulatorIsolationTests {
 	public void completedRunReleasesConfigOwnedTransportState() {
 		ResourcePath resourcePath = ResourcePath.fromPath("/events");
 		AtomicInteger eventDeliveries = new AtomicInteger();
-		AtomicInteger broadcastErrors = new AtomicInteger();
-		AtomicReference<Soklet.MockSseBroadcaster> retainedBroadcaster =
-				new AtomicReference<>();
+		AtomicReference<SseBroadcaster> retainedBroadcaster = new AtomicReference<>();
 		SimulatorConfig simulatorConfig = SimulatorConfig.builder()
 				.httpServer()
 				.sseServer()
@@ -550,16 +548,19 @@ public class SokletSimulatorIsolationTests {
 			Assertions.assertTrue(httpServer.getRequestHandler().isPresent());
 			Assertions.assertTrue(sseServer.getSokletConfig().isPresent());
 			Assertions.assertTrue(sseServer.getRequestHandler().isPresent());
-			sseServer.registerEventConsumer(resourcePath,
-					ignored -> eventDeliveries.incrementAndGet());
-			retainedBroadcaster.set((Soklet.MockSseBroadcaster) sseServer
-					.acquireBroadcaster(resourcePath).orElseThrow());
-			simulator.onBroadcastError(
-					ignored -> broadcastErrors.incrementAndGet());
+			SseRequestResult.HandshakeAccepted connection = Assertions.assertInstanceOf(
+					SseRequestResult.HandshakeAccepted.class,
+					simulator.performSseRequest(Request.withPath(HttpMethod.GET, "/events").build()));
+			connection.registerEventConsumer(ignored -> eventDeliveries.incrementAndGet());
+			SseBroadcaster broadcaster = sseServer.acquireBroadcaster(resourcePath).orElseThrow();
+			retainedBroadcaster.set(broadcaster);
+			simulator.onBroadcastError(ignored -> {
+			});
 			simulator.onUnicastError(ignored -> {
 			});
-			Assertions.assertEquals(1L,
-					retainedBroadcaster.get().getClientCount());
+			Assertions.assertEquals(1L, broadcaster.getClientCount());
+			broadcaster.broadcastEvent(SseEvent.withData("before-close").build());
+			Assertions.assertEquals(1, eventDeliveries.get());
 		});
 
 		Assertions.assertTrue(httpServer.getSokletConfig().isEmpty());
@@ -567,18 +568,13 @@ public class SokletSimulatorIsolationTests {
 		Assertions.assertTrue(sseServer.getSokletConfig().isEmpty());
 		Assertions.assertTrue(sseServer.getRequestHandler().isEmpty());
 		Assertions.assertTrue(sseServer.getBroadcastersByResourcePath().isEmpty());
+		Assertions.assertNull(sseServer.getBroadcastErrorHandler().get());
 		Assertions.assertNull(sseServer.getUnicastErrorHandler().get());
 		Assertions.assertEquals(0L,
 				retainedBroadcaster.get().getClientCount());
 		retainedBroadcaster.get().broadcastEvent(
 				SseEvent.withData("after-close").build());
-		Assertions.assertEquals(0, eventDeliveries.get());
-		retainedBroadcaster.get().registerEventConsumer(ignored -> {
-			throw new LifecycleLaunchCanary();
-		});
-		retainedBroadcaster.get().broadcastEvent(
-				SseEvent.withData("failure-after-close").build());
-		Assertions.assertEquals(0, broadcastErrors.get());
+		Assertions.assertEquals(1, eventDeliveries.get());
 	}
 
 	@Test

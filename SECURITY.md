@@ -10,20 +10,9 @@ You should receive an acknowledgment within 3 business days. We will work with y
 
 ## Supported Versions
 
-Until 4.0.0 is published, 3.5.1 remains the latest supported release. On the
-date 4.0.0 is published, the entire 3.x line reaches end of life and receives
-no promised maintenance or security fixes. After publication, only the latest
-4.x patch release is supported. Older 4.x patches, snapshots, and unreleased
-source builds are unsupported.
+Security and maintenance fixes target the latest published 4.x release. Once 4.1.0 ships, 4.0.x falls outside that support window. The 3.x line has reached end of life. Snapshots and unreleased builds are for development.
 
-| Release line | Status |
-| --- | --- |
-| Latest published 4.x patch | Supported after 4.0.0 publication |
-| 3.5.1 / all 3.x | Supported only until 4.0.0 publication; EOL immediately afterward |
-| Snapshots and unreleased source | Unsupported development artifacts |
-
-See the [migration guide](MIGRATING_TO_4_0.md#supported-release-lines) for the
-same user-facing policy.
+A 4.x minor release may include documented source or binary incompatibilities. Review the changelog and migration guide before upgrading.
 
 ## Scope
 
@@ -93,13 +82,21 @@ claim to secure an application or deployment end to end. In particular:
   penetration test, a proof of absence of vulnerabilities, or protection
   against every scheduler, network, proxy, or hostile-input behavior.
 
+### SSE audience selection and termination
+
+The application supplies each connection's client context at handshake time and owns subsequent authorization decisions. Select using current grants. Equal grouping keys share one payload, so include every visibility difference that affects it. Soklet cannot detect a missing permission dimension in a key. A termination predicate that requires a typed context skips connections with a missing or incompatible context. Account for each context shape covered by a revocation. Pass reference types to typed lookup. A primitive class literal throws, and a throwing termination predicate closes the connection.
+
+Publish policy changes before terminating matching streams on each serving node. Predicates see connections from every SSE endpoint on that server. A predicate exception selects that connection for closure, and the first failure is attached to the log event. Application exception messages and causes can reach the configured logger.
+
+An accepted HTTP response, including its headers and cookies, can reach the client before a deferred predicate closes the stream. Termination discards queued frames. One frame already admitted by the writer can still finish. Transport buffers can also hold multiple previously written frames, all of which a slow client may receive after termination returns. See the [SSE guide](https://www.soklet.com/docs/server-sent-events#ending-selected-connections).
+
 ## MCP Deployment Security
 
 See the [MCP privacy boundary](release/MCP_PRIVACY_BOUNDARY.md) for the exact
 division between Soklet-owned redacted diagnostics and built-in metrics,
 application callback values, simulator fixtures, and operator retention.
-The 4.0.0 release pairing is `com.soklet:soklet:4.0.0` with
-`com.soklet:soklet-otel:2.0.0`.
+`com.soklet:soklet-otel:2.0.0` is the supported OpenTelemetry integration for
+Soklet 4.0.0 and 4.1.0. Core security updates follow the [supported versions](#supported-versions) policy.
 
 Soklet's MCP 2026-07-28 support runs on a dedicated `McpServer` listener. It is
 not mounted on the ordinary HTTP or SSE listener. The MCP listener binds to

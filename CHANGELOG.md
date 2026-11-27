@@ -1,5 +1,100 @@
 # Changelog
 
+## Unreleased
+
+[Migrating from Soklet 4.0.0 to 4.1](MIGRATING_TO_4_1.md)
+
+### Breaking Changes
+
+- **SSE audience selection.** Replace the keyed `SseBroadcaster.broadcastEvent`
+  and `broadcastComment` overloads with `broadcastEventBy` and
+  `broadcastCommentBy`. Selectors receive an `SseConnection` and return an
+  `Optional` key. Return `Optional.empty()` to leave out a connection, or wrap
+  its group key in `Optional.of(...)`. Use `SseConnection.getClientContext(Class)`
+  to look up the accepted handshake's typed context. Each group receives a
+  shared payload, so use keys that capture the full authorized payload variant.
+  Remove old casts and `instanceof` checks on the selector argument. A check
+  against an application interface or non-final context class can still compile
+  and inspect the connection itself. A negated check can then select everyone.
+  Connections and accepted handshakes omit client values from diagnostic strings.
+  Context lookup accepts reference types, including interfaces and superclasses.
+  Primitive class literals throw `IllegalArgumentException`. The new overload
+  makes the method reference `connection::getClientContext` ambiguous when
+  passed to a method overloaded on functional interfaces, such as
+  `ExecutorService.submit` or JUnit's `assertDoesNotThrow`; use a lambda.
+  Recompile callers of the keyed overloads and update custom broadcasters to
+  implement the new methods. The event and comment methods that take a single
+  payload send to the entire audience. New predicate overloads send one
+  payload to selected connections. Connection equality is by identity.
+
+- **SSE connection termination.** `SseServer.terminateConnections(predicate)`
+  closes selected streams across the server, including handshakes that entered
+  application handling before the call's cutoff. The operation elects
+  `APPLICATION_CANCELED` when it wins. Custom transports must implement the
+  cutoff for both accepted connections and handshakes already in application
+  handling. Decorators must forward the new method to the delegate.
+
+- **Simulator SSE initialization.** `performSseRequest` now waits for the
+  initializer on a dedicated daemon platform thread. Release locks or monitors
+  the initializer needs before calling. Ordinary thread-local and scoped-value
+  bindings stay on the caller. The worker inherits inheritable thread-local
+  values and the context class loader. Application cancellation can interrupt
+  the initializer. When application cancellation wins, the caller receives an
+  already-closed `HandshakeAccepted` with its accepted response. A caller
+  interrupted while waiting for its initializer keeps its interrupt status.
+  In 4.0.0, simulator teardown could interrupt a blocked establishment callback
+  as soon as shutdown began. In 4.1.0, observers and metrics callbacks can finish
+  during the graceful phase. A blocked callback can use the full graceful
+  timeout (15 seconds by default). Forced shutdown interrupts the active callback
+  and each subsequent establishment callback starts interrupted, even after an
+  application cancellation. The caller normally returns interrupted unless
+  the last callback consumes the interrupt. The `IllegalStateException` that
+  `performSseRequest` throws when a simulated connection closes during
+  establishment now reads "The simulated SSE connection terminated during
+  establishment". 4.0.0 said "terminated before activation", so update tests
+  that match the message text.
+- **Broadcast metrics.** The built-in SSE server counts each offer to an open
+  connection's queue as one attempt. A successful offer counts as enqueued and
+  a full queue counts as dropped. Excluded connections and connections that
+  close before the offer contribute to neither count. In 4.0.0 a closed but
+  still registered connection could count as attempted and dropped without a
+  per-connection drop callback. Reported attempts and drops can fall after upgrading.
+  Simulated broadcasts emit no broadcast metrics.
+
+### Fixes
+
+- Live SSE handshake workers clear an initializer's interrupt on ordinary
+  completion. During forced shutdown the worker restores the interrupt before
+  initializer cleanup logging and on entry to each establishment observer and
+  metrics callback, even if an earlier callback consumed it.
+  The stream retains its first termination reason and cause.
+- A live SSE stream whose registry publication fails after the accepted response
+  closes before initialization or delivery. Unexpected initializer failures
+  after termination use bounded diagnostics and preserve the original outcome.
+- HTTP request handlers, parsed SSE handshakes, and both servers' unparsed
+  rejection handlers clear any pending interrupt, including one set by
+  application code, before returning a worker for reuse. During forced shutdown
+  they preserve the stop interrupt for the executor.
+- A forced stop that closes a parsed SSE handshake before its worker invokes
+  the application no longer runs the resource method or its request-handling
+  callbacks. It still reports one `HANDSHAKE_REJECTED` failure, now without a
+  cause; 4.0.0 reported the `ClosedChannelException` from writing to the
+  closed socket.
+- A handshake timeout that fires during forced shutdown no longer retires a
+  parsed SSE handshake with no establishment callback. Forced shutdown closes
+  timeout delivery before stopping the timeout writers, so either the timeout
+  or the handshake worker reports one failure to lifecycle observers and
+  metrics. In 4.0.0 such a handshake could report neither outcome.
+- A late SSE initializer failure can log `SSE_SERVER_INTERNAL_ERROR` with its
+  request and resource method. An independent socket timeout is reportable.
+  Wrapping the cause that already terminated the stream produces no duplicate
+  failure report. Streamed HTTP responses use the same classification for
+  `RESPONSE_STREAM_FAILED`. Using a closed SSE unicaster can throw a subtype
+  of `IllegalStateException`. Catch the public base type.
+- Without a simulator broadcast error handler, a selector failure now produces
+  `SSE_SERVER_BROADCAST_GENERATION_FAILED`, as on the live server. Selection
+  failures identify the connection-selection stage.
+
 ## 4.0.0 (2026-11-13)
 
 ### Breaking Changes

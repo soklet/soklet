@@ -413,6 +413,14 @@ public interface MetricsCollector {
 	 * also covers finite route/method mismatch responses on the SSE listener,
 	 * including HEAD and OPTIONS; an event-source method need not have run.
 	 * Failure during client initialization after acceptance uses the stream-termination callbacks.
+	 * <p>
+	 * On the built-in SSE server, timing decides how forced shutdown classifies a parsed handshake:
+	 * {@link SseConnection.HandshakeFailureReason#HANDSHAKE_REJECTED},
+	 * {@link SseConnection.HandshakeFailureReason#HANDSHAKE_TIMEOUT}, or
+	 * {@link SseConnection.HandshakeFailureReason#CAPACITY_EXCEEDED} with no resource method.
+	 * An application failure caused by the stop interrupt keeps its usual classification. A handshake
+	 * still queued for a handshake-handler worker when forced shutdown stops that executor receives
+	 * no establishment callback.
 	 *
 	 * @param connectionHandshakeFailureReason    the handshake failure reason
 	 * @param throwable an optional underlying cause, or {@code null} if not applicable
@@ -571,13 +579,13 @@ public interface MetricsCollector {
 	}
 
 	/**
-	 * Called after a broadcast attempt for a Server-Sent Event payload.
-	 * All counts are non-null, including zero when no connections were targeted.
+	 * Called after a broadcast that attempts to enqueue a Server-Sent Event payload
+	 * for at least one connection.
 	 *
 	 * @param resourcePathDeclaration     the route declaration that was broadcast to
-	 * @param attempted number of connections targeted
-	 * @param enqueued  number of connections for which enqueue succeeded
-	 * @param dropped   number of connections for which enqueue failed
+	 * @param attempted number of offers to open connection queues, equal to enqueued plus dropped
+	 * @param enqueued  number of offers accepted by the queue
+	 * @param dropped   number of offers refused because the queue was full
 	 */
 	default void didBroadcastSseEvent(@NonNull ResourcePathDeclaration resourcePathDeclaration,
 																					 @NonNull Integer attempted,
@@ -587,14 +595,14 @@ public interface MetricsCollector {
 	}
 
 	/**
-	 * Called after a broadcast attempt for a Server-Sent Event comment payload.
-	 * All counts are non-null, including zero when no connections were targeted.
+	 * Called after a broadcast that attempts to enqueue a Server-Sent Event comment
+	 * of this type for at least one connection.
 	 *
 	 * @param resourcePathDeclaration       the route declaration that was broadcast to
 	 * @param commentType the comment type
-	 * @param attempted   number of connections targeted
-	 * @param enqueued    number of connections for which enqueue succeeded
-	 * @param dropped     number of connections for which enqueue failed
+	 * @param attempted   number of offers to open connection queues, equal to enqueued plus dropped
+	 * @param enqueued    number of offers accepted by the queue
+	 * @param dropped     number of offers refused because the queue was full
 	 */
 	default void didBroadcastSseComment(@NonNull ResourcePathDeclaration resourcePathDeclaration,
 																									SseComment.@NonNull CommentType commentType,

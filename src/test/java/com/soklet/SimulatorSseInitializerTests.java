@@ -104,9 +104,13 @@ public class SimulatorSseInitializerTests {
 			broadcaster.broadcastEvent(event("before-registration"));
 			List<SseEvent> events = new ArrayList<>();
 			List<SseComment> comments = new ArrayList<>();
-			accepted.registerEventConsumer(events::add);
+			accepted.registerEventConsumer(event -> {
+				events.add(event);
+				if (event.getData().filter("initial"::equals).isPresent())
+					broadcaster.broadcastEvent(event("after-initial"));
+			});
 			accepted.registerCommentConsumer(comments::add);
-			Assertions.assertEquals(List.of("initial", "before-registration"),
+			Assertions.assertEquals(List.of("initial", "before-registration", "after-initial"),
 					events.stream().map(event -> event.getData().orElseThrow()).toList());
 			Assertions.assertEquals(List.of("initial-comment"),
 					comments.stream().map(comment -> comment.getComment().orElseThrow()).toList());
@@ -114,7 +118,7 @@ public class SimulatorSseInitializerTests {
 			accepted.close();
 			broadcaster.broadcastEvent(event("closed"));
 			broadcaster.broadcastComment(SseComment.fromComment("closed"));
-			Assertions.assertEquals(2, events.size());
+			Assertions.assertEquals(3, events.size());
 			Assertions.assertEquals(1, comments.size());
 		});
 	}
@@ -209,8 +213,9 @@ public class SimulatorSseInitializerTests {
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(Fixture.class)))
 				.instanceProvider(provider(fixture)).build();
 		SokletSimulator.run(SimulatorConfig.fromSokletConfig(sourceConfig), simulator -> {
-			Assertions.assertThrows(IllegalStateException.class, () -> simulator.performSseRequest(request()),
-					"Catching overflow cannot reactivate or expose a terminal connection");
+			IllegalStateException failure = Assertions.assertThrows(IllegalStateException.class,
+					() -> simulator.performSseRequest(request()));
+			Assertions.assertEquals("The simulated SSE connection terminated during establishment", failure.getMessage());
 			Assertions.assertNotNull(overflow.get());
 			Assertions.assertEquals(0L, simulator.getSseServer().orElseThrow().acquireBroadcaster(PATH).orElseThrow().getClientCount());
 		});

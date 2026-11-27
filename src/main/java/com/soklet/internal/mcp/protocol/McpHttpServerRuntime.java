@@ -3749,7 +3749,7 @@ final class McpHttpServerRuntime implements AutoCloseable {
 		@NonNull private final Executor executor;
 		private final int maximumWorkers;
 		private final long maximumOwners;
-		@NonNull private final Map<@NonNull Object, @NonNull ProjectionOwner> owners;
+		@NonNull private final IdentityHashMap<@NonNull Object, @NonNull ProjectionOwner> owners;
 		@NonNull private final Object lock;
 		private @Nullable ProjectionOwner firstReady;
 		private @Nullable ProjectionOwner lastReady;

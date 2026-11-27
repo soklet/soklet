@@ -8,10 +8,11 @@ result, close, and require the fixture to shut down cleanly.
 From `soklet/`, with Java 21, Node/npm, and Go 1.25 or newer on `PATH`:
 
 ```sh
-node scripts/verify-mcp-interoperability.mjs target/soklet-4.0.0.jar
+soklet_jar="target/soklet-$(sh scripts/soklet-version.sh).jar"
+node scripts/verify-mcp-interoperability.mjs "$soklet_jar"
 # Or select one client:
-node scripts/verify-mcp-interoperability.mjs target/soklet-4.0.0.jar typescript
-node scripts/verify-mcp-interoperability.mjs target/soklet-4.0.0.jar go
+node scripts/verify-mcp-interoperability.mjs "$soklet_jar" typescript
+node scripts/verify-mcp-interoperability.mjs "$soklet_jar" go
 ```
 
 The individual hooks take only the built JAR:

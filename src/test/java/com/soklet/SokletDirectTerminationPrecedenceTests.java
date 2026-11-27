@@ -33,6 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 /** Direct-owner precedence for the orthogonal unexpected-termination event. */
 @Timeout(value = 60, unit = TimeUnit.SECONDS)
@@ -719,6 +720,13 @@ final class SokletDirectTerminationPrecedenceTests {
 		}
 		@Override @NonNull public Optional<? extends SseBroadcaster> acquireBroadcaster(
 				@Nullable ResourcePath resourcePath) { return Optional.empty(); }
+
+		@Override
+		@NonNull
+		public Long terminateConnections(
+				@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+			return 0L;
+		}
 	}
 
 	public static final class PrecedenceResource {

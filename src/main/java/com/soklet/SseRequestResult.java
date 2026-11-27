@@ -25,8 +25,9 @@ import org.jspecify.annotations.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 import java.time.Instant;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.function.Consumer;
 
 import static java.lang.String.format;
@@ -45,7 +46,9 @@ import static java.util.Objects.requireNonNull;
 @ThreadSafe
 public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccepted, SseRequestResult.HandshakeRejected, SseRequestResult.RequestFailed {
 	/**
-	 * Represents the result of an SSE accepted handshake (connection stays open) when simulated by {@link Simulator#performSseRequest(Request)}.
+	 * Represents the result of an SSE accepted handshake when simulated by {@link Simulator#performSseRequest(Request)}.
+	 * If the application terminates the stream during establishment, this result is returned with the connection
+	 * already closed. The accepted response remains available, and consumer registration fails.
 	 * <p>
 	 * The {@link #registerEventConsumer(Consumer)} and {@link #registerCommentConsumer(Consumer)} methods can be used to "listen" for Server-Sent Events and Comments, respectively.
 	 * <p>
@@ -82,8 +85,6 @@ public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccep
 		private final @NonNull Object lock = new Object();
 		private final @NonNull Channel<@NonNull SseEvent> events = new Channel<>();
 		private final @NonNull Channel<@NonNull SseComment> comments = new Channel<>();
-		private final @NonNull Consumer<@NonNull SseEvent> broadcastEvents = event -> broadcast(this.events, event);
-		private final @NonNull Consumer<@NonNull SseComment> broadcastComments = comment -> broadcast(this.comments, comment);
 		private final @NonNull ManagedSseLifecycle lifecycle;
 		private final @NonNull MockSseUnicaster unicaster;
 		private final StreamLifecycleCoordinator.@NonNull Reservation reservation;
@@ -104,58 +105,92 @@ public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccep
 			this.requestResult = requestResult;
 			this.server = requireNonNull(server);
 			this.reservation = requireNonNull(reservation);
-			this.connectionSnapshot = new SimulatedSseConnection(this.request,
+			this.connectionSnapshot = new SseConnectionSnapshot(this.request,
 					requestResult.getResourceMethod().orElseThrow(), Instant.now(),
 					sseHandshakeResult.getClientContext().orElse(null));
 			this.unicaster = new MockSseUnicaster(this.request,
 					event -> enqueue(this.events, event, false), comment -> enqueue(this.comments, comment, false));
 			// Binding may immediately publish a shutdown elected before construction.
-			// Terminal observation waits for initialize() before reading this lifecycle.
+			// Terminal observation waits for initialization before reading this lifecycle.
+			reservation.bindProducerFailureObserver(failure -> server.safelyLog(LogEvent.with(
+					LogEventType.SSE_SERVER_INTERNAL_ERROR, "SSE initializer failed after stream termination")
+					.throwable(failure).request(this.request).resourceMethod(this.connectionSnapshot.getResourceMethod()).build()));
 			this.lifecycle = new ManagedSseLifecycle(reservation, this::releaseConnection);
 		}
 
-		boolean initialize(@Nullable SseClientInitializer initializer) throws Exception {
-			try {
-				return this.lifecycle.executeInitializer(() -> {
-					this.establishmentEntered = true;
-					notifyWillEstablish();
-					try {
-						this.unicaster.beginInitializer();
-						try {
-							if (initializer != null)
-								initializer.initialize(this.unicaster);
-						} catch (Throwable failure) {
-							// Elect the application failure before a potentially blocking
-							// didEstablish observer or a concurrent shutdown can replace it.
-							this.lifecycle.terminate(StreamTerminationReason.PRODUCER_FAILED, failure);
-							throw failure;
-						} finally {
-							this.unicaster.finishInitializer();
+		@NonNull
+		Runnable publishAcceptance(SseTerminationRegistry.@NonNull Handshake handshake) {
+			return handshake.accept(this.connectionSnapshot, this.lifecycle);
+		}
+
+		void failEstablishment(@NonNull Throwable failure) {
+			this.lifecycle.terminate(StreamTerminationReason.INTERNAL_ERROR, failure);
+			this.establishmentFinished.countDown();
+		}
+
+		void initializeAfterAcceptance(@NonNull Runnable replay) throws Exception {
+			try (var establishmentWork = this.lifecycle.retainWork()) {
+				// Replay after request handling releases its interceptor/transaction scope.
+				this.reservation.runProviderCallback(replay);
+				this.establishmentEntered = true;
+				notifyWillEstablish();
+				try {
+					SseClientInitializer initializer = this.sseHandshakeResult.getClientInitializer().orElse(null);
+					if (this.lifecycle.isOpen() && initializer != null)
+						runInitializer(initializer);
+					this.lifecycle.runIfOpen(() -> {
+						synchronized (this.lock) {
+							this.server.registerConnection(this, this.request.getResourcePath());
+							this.active = true;
 						}
-						try {
-							this.lifecycle.whileOpen(() -> {
-								synchronized (this.lock) {
-									this.server.registerConnection(this, this.request.getResourcePath(),
-											this.broadcastEvents, this.broadcastComments,
-											this.sseHandshakeResult.getClientContext().orElse(null));
-									this.active = true;
-									return true;
-								}
-							});
-						} catch (IllegalStateException closedBeforeActivation) {
-							if (this.lifecycle.isOpen()) {
-								this.lifecycle.terminate(StreamTerminationReason.INTERNAL_ERROR, closedBeforeActivation);
-								throw closedBeforeActivation;
-							}
-						}
-					} finally {
-						// An accepted response still establishes a logical connection when
-						// initialization fails; its elected termination follows this pair.
-						notifyDidEstablish();
-					}
-				});
+					});
+				} finally {
+					notifyDidEstablish();
+				}
+			} catch (Exception | Error failure) {
+				if (this.reservation.reason().orElse(null) != StreamTerminationReason.APPLICATION_CANCELED)
+					throw failure;
+				// Cancellation won. Keep the accepted response and its original termination reason.
 			} finally {
 				this.establishmentFinished.countDown();
+			}
+			if (!this.lifecycle.isOpen() && this.reservation.reason().orElse(null) != StreamTerminationReason.APPLICATION_CANCELED)
+				throw new IllegalStateException("The simulated SSE connection terminated during establishment");
+		}
+
+		private void runInitializer(@NonNull SseClientInitializer initializer) throws Exception {
+			FutureTask<Boolean> task = new FutureTask<>(() -> this.lifecycle.executeInitializer(() -> {
+				this.unicaster.beginInitializer();
+				try {
+					initializer.initialize(this.unicaster);
+				} finally {
+					this.unicaster.finishInitializer();
+				}
+			}));
+			// Interrupting the initializer for stream cancellation targets this worker.
+			// Forced teardown can separately interrupt establishment callbacks on the caller.
+			Thread worker = Thread.ofPlatform().daemon(true).name("soklet-simulated-sse-initializer").start(task);
+			boolean interrupted = false;
+			try {
+				for (;;) {
+					try {
+						task.get();
+						return;
+					} catch (InterruptedException hostInterrupt) {
+						interrupted = true;
+						worker.interrupt();
+					} catch (ExecutionException failure) {
+						Throwable cause = failure.getCause();
+						if (cause instanceof Exception exception)
+							throw exception;
+						if (cause instanceof Error error)
+							throw error;
+						throw new IllegalStateException(cause);
+					}
+				}
+			} finally {
+				if (interrupted)
+					Thread.currentThread().interrupt();
 			}
 		}
 
@@ -163,14 +198,15 @@ public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccep
 			this.server.notifyConnectionLifecycle(this.request, this.connectionSnapshot.getResourceMethod(),
 					LogEventType.LIFECYCLE_OBSERVER_WILL_ESTABLISH_SSE_CONNECTION_FAILED, "willEstablishSseConnection",
 					observer -> observer.willEstablishSseConnection(this.request, this.connectionSnapshot.getResourceMethod()),
-					metrics -> metrics.willEstablishSseConnection(this.request, this.connectionSnapshot.getResourceMethod()));
+					metrics -> metrics.willEstablishSseConnection(this.request, this.connectionSnapshot.getResourceMethod()),
+					this.reservation::runEstablishmentCallback);
 		}
 
 		private void notifyDidEstablish() {
 			this.server.notifyConnectionLifecycle(this.request, this.connectionSnapshot.getResourceMethod(),
 					LogEventType.LIFECYCLE_OBSERVER_DID_ESTABLISH_SSE_CONNECTION_FAILED, "didEstablishSseConnection",
 					observer -> observer.didEstablishSseConnection(this.connectionSnapshot),
-					metrics -> metrics.didEstablishSseConnection(this.connectionSnapshot));
+					metrics -> metrics.didEstablishSseConnection(this.connectionSnapshot), this.reservation::runEstablishmentCallback);
 		}
 
 		private void notifyTermination() {
@@ -181,7 +217,7 @@ public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccep
 					catch (InterruptedException ignored) { interrupted = true; }
 				}
 				if (!this.establishmentEntered) {
-					// Shutdown suppressed initializer entry after the accepted response.
+					// Termination suppressed initializer entry after the accepted response.
 					notifyWillEstablish();
 					notifyDidEstablish();
 				}
@@ -243,6 +279,23 @@ public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccep
 			});
 			if (drain)
 				drain(channel);
+		}
+
+		@NonNull
+		SseConnection getConnectionSnapshot() {
+			return this.connectionSnapshot;
+		}
+
+		boolean isOpen() {
+			return this.lifecycle.isOpen();
+		}
+
+		void broadcastEvent(@NonNull SseEvent event) {
+			broadcast(this.events, event);
+		}
+
+		void broadcastComment(@NonNull SseComment comment) {
+			broadcast(this.comments, comment);
 		}
 
 		private <T> void broadcast(@NonNull Channel<T> channel, T payload) {
@@ -317,7 +370,7 @@ public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccep
 					} catch (IllegalStateException terminated) {
 						return;
 					}
-					if (delivery == null)
+					if (delivery == null || !this.lifecycle.isOpen())
 						return;
 					try {
 						delivery.consumer.accept(delivery.payload);
@@ -329,14 +382,14 @@ public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccep
 		}
 
 		private void releaseConnection() {
+			this.server.removeTerminatedConnection(this.connectionSnapshot);
 			synchronized (this.lock) {
 				this.events.clear();
 				this.comments.clear();
 				this.capturedPayloadCount = 0;
 				this.pendingDeliveryCount = 0;
 				if (this.active) {
-					this.server.unregisterConnection(this, this.request.getResourcePath(),
-							this.broadcastEvents, this.broadcastComments);
+					this.server.unregisterConnection(this, this.request.getResourcePath());
 					this.active = false;
 				}
 			}
@@ -379,23 +432,6 @@ public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccep
 
 		private record Pending<T>(T payload, boolean broadcast, boolean capturedBeforeReading) {}
 		private record Delivery<T>(@NonNull Consumer<T> consumer, T payload, boolean broadcast) {}
-		private static final class SimulatedSseConnection implements SseConnection {
-			private final @NonNull Request request;
-			private final @NonNull ResourceMethod resourceMethod;
-			private final @NonNull Instant establishedAt;
-			private final @Nullable Object clientContext;
-			private SimulatedSseConnection(@NonNull Request request, @NonNull ResourceMethod resourceMethod,
-					@NonNull Instant establishedAt, @Nullable Object clientContext) {
-				this.request = request;
-				this.resourceMethod = resourceMethod;
-				this.establishedAt = establishedAt;
-				this.clientContext = clientContext;
-			}
-			@Override public @NonNull Request getRequest() { return this.request; }
-			@Override public @NonNull ResourceMethod getResourceMethod() { return this.resourceMethod; }
-			@Override public @NonNull Instant getEstablishedAt() { return this.establishedAt; }
-			@Override public @NonNull Optional<@NonNull Object> getClientContext() { return Optional.ofNullable(this.clientContext); }
-		}
 		private static final class QueueCapacityExceededException extends IllegalStateException {
 			private QueueCapacityExceededException() { super("The simulated SSE connection queue is full"); }
 		}

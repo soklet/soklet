@@ -20,6 +20,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 /**
  * Kinds of {@link LogEvent} instances that Soklet can produce.
@@ -242,7 +243,10 @@ public enum LogEventType {
 	 */
 	SSE_SERVER_WRITING_HANDSHAKE_RESPONSE_FAILED,
 	/**
-	 * Indicates that the {@link SseServer} encountered an error when executing application-provided code while performing a memoized broadcast via {@link SseBroadcaster#broadcastEvent(Function, Function)} or {@link SseBroadcaster#broadcastComment(Function, Function)}.
+	 * Indicates a failure while selecting recipients or generating payloads for a broadcast
+	 * via {@link SseBroadcaster#broadcastEventBy(Function, Function)} or
+	 * {@link SseBroadcaster#broadcastCommentBy(Function, Function)}, including recipient selection in
+	 * {@link SseBroadcaster#broadcastEvent(Predicate, SseEvent)} and {@link SseBroadcaster#broadcastComment(Predicate, SseComment)}.
 	 */
 	SSE_SERVER_BROADCAST_GENERATION_FAILED,
 	/**
@@ -250,7 +254,7 @@ public enum LogEventType {
 	 */
 	SSE_SERVER_CONNECTION_REJECTED,
 	/**
-	 * Indicates an internal {@link SseServer} error occurred.
+	 * Indicates an SSE server error, including failures in an initializer, termination predicate, or simulated payload consumer.
 	 */
 	SSE_SERVER_INTERNAL_ERROR,
 	/**

@@ -15,7 +15,9 @@ import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.NotThreadSafe;
+import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
@@ -34,8 +36,22 @@ final class SseBroadcastPayload<T> {
 		this.failure = failure;
 	}
 
+	/** Selects one recipient and looks up its group's payload. Only selector/key failures escape. */
+	@Nullable
+	static <K, P> P select(@NonNull SseConnection connection,
+			@NonNull Function<? super @NonNull SseConnection, ? extends @NonNull Optional<? extends @NonNull K>> keySelector,
+			@NonNull Function<? super @NonNull K, ? extends @NonNull P> provider,
+			@NonNull Map<@NonNull K, @NonNull SseBroadcastPayload<P>> cache) {
+		Optional<? extends K> key = requireNonNull(keySelector.apply(connection), "keySelector returned null");
+		if (key.isEmpty()) return null;
+		SseBroadcastPayload<P> result = cache.computeIfAbsent(key.get(),
+				group -> fromSupplier(() -> provider.apply(group)));
+		if (result.payload == null) result.failedClientCount++;
+		return result.payload;
+	}
+
 	@NonNull
-	static <T> SseBroadcastPayload<T> fromSupplier(@NonNull Supplier<@NonNull T> payloadSupplier) {
+	private static <T> SseBroadcastPayload<T> fromSupplier(@NonNull Supplier<@NonNull T> payloadSupplier) {
 		requireNonNull(payloadSupplier);
 		try {
 			return new SseBroadcastPayload<>(requireNonNull(payloadSupplier.get()), null);
@@ -46,13 +62,8 @@ final class SseBroadcastPayload<T> {
 		}
 	}
 
-	@Nullable
-	T getPayload() { return this.payload; }
-
 	@NonNull
 	Optional<@NonNull Throwable> getFailure() { return Optional.ofNullable(this.failure); }
-
-	void recordFailedClient() { this.failedClientCount++; }
 
 	int getFailedClientCount() { return this.failedClientCount; }
 }

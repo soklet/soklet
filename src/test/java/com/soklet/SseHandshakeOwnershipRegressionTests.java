@@ -166,13 +166,21 @@ class SseHandshakeOwnershipRegressionTests {
 
 	@Test
 	void acceptedSimulationCleanupFailureRetiresReservation() throws Exception {
+		assertCleanupFailureRetiresReservation(new IllegalStateException("channel cleanup failed"));
+	}
+
+	@Test
+	void anUndeclaredCheckedCleanupFailureStillRetiresTheSimulationReservation() throws Exception {
+		assertCleanupFailureRetiresReservation(new Exception("undeclared channel cleanup failure"));
+	}
+
+	private void assertCleanupFailureRetiresReservation(Exception cleanupFailure) throws Exception {
 		Path path = Files.writeString(directory.resolve("failed-close.txt"), "owned");
-		IllegalStateException cleanupFailure = new IllegalStateException("channel cleanup failed");
 		AtomicReference<Object> ownerToken = new AtomicReference<>();
 		AtomicBoolean cleanupMarked = new AtomicBoolean();
 		try (ClosingChannel channel = new ClosingChannel(FileChannel.open(path), () -> {
 			cleanupMarked.set(LifecycleExecutionContext.isMarked(ownerToken.get()));
-			throw cleanupFailure;
+			throwUnchecked(cleanupFailure);
 		})) {
 			Resource resource = new Resource();
 			AtomicInteger initialized = new AtomicInteger();
@@ -182,8 +190,9 @@ class SseHandshakeOwnershipRegressionTests {
 							response.copy().body(channel, 0L, 5L, true).withoutBody().finish()).build()).build();
 			ShutdownResult shutdown = SokletSimulator.run(config, simulator -> {
 				ownerToken.set(simulatorOwnerToken(simulator));
-				assertSame(cleanupFailure, assertThrows(IllegalStateException.class,
-						() -> simulator.performSseRequest(Request.fromPath(HttpMethod.GET, "/events"))));
+				IllegalStateException reported = assertThrows(IllegalStateException.class,
+						() -> simulator.performSseRequest(Request.fromPath(HttpMethod.GET, "/events")));
+				assertSame(cleanupFailure, cleanupFailure instanceof RuntimeException ? reported : reported.getCause());
 				assertTrue(cleanupMarked.get());
 				assertFalse(channel.isOpen());
 				assertEquals(1, channel.closes.get());
@@ -191,6 +200,12 @@ class SseHandshakeOwnershipRegressionTests {
 			});
 			assertTrue(shutdown.isComplete(), shutdown.toString());
 		}
+	}
+
+	// A JVM callback can throw a checked failure outside its Java throws clause.
+	@SuppressWarnings("unchecked")
+	private static <T extends Throwable> void throwUnchecked(Throwable failure) throws T {
+		throw (T) failure;
 	}
 
 	private static Object simulatorOwnerToken(Simulator simulator) throws ReflectiveOperationException {

@@ -51,6 +51,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
 
 import static com.soklet.Utilities.emptyByteArray;
 import static java.util.Objects.requireNonNull;
@@ -872,6 +873,13 @@ public class SokletTests {
 		@Override
 		public Optional<? extends SseBroadcaster> acquireBroadcaster(@Nullable ResourcePath resourcePath) {
 			return Optional.empty();
+		}
+
+		@Override
+		@NonNull
+		public Long terminateConnections(
+				@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+			return 0L;
 		}
 
 		private boolean isRunning() {

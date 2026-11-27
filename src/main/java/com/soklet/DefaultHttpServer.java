@@ -869,6 +869,9 @@ final class DefaultHttpServer implements HttpServer {
 							synchronized (handlerThreadLock) {
 								handlerThreadRef.compareAndSet(Thread.currentThread(), null);
 							}
+							// Timeout delivery is fenced by handlerThreadLock. This worker may now
+							// return to an executor that preserves interrupt status between tasks.
+							lifecycleGeneration.clearHandlerTaskInterrupt();
 						}
 					});
 					if (executedInline.get())
@@ -968,7 +971,7 @@ final class DefaultHttpServer implements HttpServer {
 
 					try {
 						boolean accepted = submitUnparsedRequest(rejection,
-								responseConsumer, admission);
+								responseConsumer, admission, lifecycleGeneration);
 						if (!accepted)
 							admission.close();
 						return accepted;
@@ -1202,7 +1205,8 @@ final class DefaultHttpServer implements HttpServer {
 	private boolean submitUnparsedRequest(
 			@NonNull UnparsedRequestRejection rejection,
 			@NonNull Consumer<byte @NonNull []> responseConsumer,
-			AdmissionFence.@NonNull Admission admission) {
+			AdmissionFence.@NonNull Admission admission,
+			BuiltInTransportLifecycleAdapter.@NonNull Generation generation) {
 		return UnparsedRequestResponseSupport.submit(this.requestHandlerExecutorService,
 				this.requestHandlerTimeoutScheduler, getRequestHandlerTimeout(), () -> UnparsedRequest
 						.withServerTypeAndReason(ServerType.HTTP, unparsedRequestReason(rejection.reason()))
@@ -1211,7 +1215,8 @@ final class DefaultHttpServer implements HttpServer {
 						.observedByteCount(rejection.observedByteCount())
 						.captureTruncated(rejection.captureTruncated()).build(),
 				this.responseMarshaler, getLifecycleObserver(), this::safelyLog,
-				responseConsumer, admission::close, getLifecycleAdapter()::enterCallbackExecution);
+				responseConsumer, admission::close, getLifecycleAdapter()::enterCallbackExecution,
+				generation::clearHandlerTaskInterrupt);
 	}
 
 	@NonNull

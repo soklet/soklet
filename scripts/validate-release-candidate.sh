@@ -3,13 +3,17 @@
 set -euo pipefail
 
 usage() {
-	printf 'Usage: scripts/validate-release-candidate.sh\n'
+	printf 'Usage: scripts/validate-release-candidate.sh [--compatibility]\n'
 	printf '\nRuns the current working tree through Maven tests and artifact packaging.\n'
-	printf 'Use a supported build JDK and set SOKLET_JAVADOC_HOME for Javadoc generation.\n'
+	printf 'Publication builds use Maven on JDK 21. Use --compatibility to test a different supported JDK.\n'
+	printf 'Set SOKLET_JAVADOC_HOME for Javadoc generation.\n'
 	printf 'Signing and publication are separate actions.\n'
 }
 
-if [[ $# -gt 0 ]]; then
+compatibility=false
+if [[ $# -eq 1 && $1 == --compatibility ]]; then
+	compatibility=true
+elif [[ $# -gt 0 ]]; then
 	if [[ $# -eq 1 && ( $1 == --help || $1 == -h ) ]]; then
 		usage
 		exit 0
@@ -44,14 +48,22 @@ else
 fi
 
 cd "$project_root"
+if [[ $compatibility == false ]]; then
+	maven_version=$(LC_ALL=C "$maven_executable" -B --version)
+	if ! grep -Eq '^Java version: 21([.,+ -]|$)' <<< "$maven_version"; then
+		printf 'Validation failed: publication requires Maven running on JDK 21. Check JAVA_HOME and mvn --version.\n' >&2
+		exit 1
+	fi
+fi
+candidate_version=$(sh "$script_directory/soklet-version.sh")
 printf 'Running tests and packaging the current working tree.\n'
 "$maven_executable" -B -ntp -Dgpg.skip=true -DskipTests=false -Dmaven.test.skip=false clean verify
 
 artifacts=(
 	pom.xml
-	target/soklet-4.0.0.jar
-	target/soklet-4.0.0-sources.jar
-	target/soklet-4.0.0-javadoc.jar
+	"target/soklet-$candidate_version.jar"
+	"target/soklet-$candidate_version-sources.jar"
+	"target/soklet-$candidate_version-javadoc.jar"
 )
 for artifact in "${artifacts[@]}"; do
 	[[ -f "$artifact" && -s "$artifact" ]] || {
@@ -63,3 +75,6 @@ done
 printf '\nArtifact SHA-256 values:\n'
 "${sha256_command[@]}" "${artifacts[@]}"
 printf 'Validation passed. Build outputs are in %s/target.\n' "$project_root"
+if [[ $compatibility == true ]]; then
+	printf 'This was a compatibility build. Use the JDK 21 publication build for promotion.\n'
+fi

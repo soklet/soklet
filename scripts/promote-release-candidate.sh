@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-script_directory=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+script_directory=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 
 if [[ $# -eq 0 ]]; then
   exec node "$script_directory/release-promotion.mjs"

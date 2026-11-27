@@ -17,13 +17,16 @@
 package com.soklet;
 
 import org.jspecify.annotations.NonNull;
-import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.ThreadSafe;
+import java.util.Optional;
 import java.util.function.Function;
+import java.util.function.Predicate;
+
+import static java.util.Objects.requireNonNull;
 
 /**
- * Broadcasts a <a href="https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events">Server-Sent Event</a> payload to all clients listening on a {@link ResourcePath}.
+ * Broadcasts a <a href="https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events">Server-Sent Event</a> payload to all or selected clients listening on a {@link ResourcePath}.
  * <p>
  * For example:
  * <pre>{@code // Acquire our SSE broadcaster (sends to anyone listening to "/examples/123")
@@ -40,6 +43,10 @@ import java.util.function.Function;
  *   .ifPresent(broadcaster -> broadcaster.broadcastEvent(event));}</pre>
  * <p>
  * Soklet's default {@link SseServer} implementation guarantees at most one broadcaster is registered per {@link ResourcePath} at a time; instances may be recreated after becoming idle. That implementation is responsible for the creation and management of {@link SseBroadcaster} instances.
+ * <p>
+ * The built-in server queues broadcasts issued sequentially on one thread in call order for each
+ * selected connection. Concurrent broadcasts can interleave differently on different connections.
+ * Publish order-sensitive updates from one ordered feed or include a cursor so clients can detect gaps.
  * <p>
  * You may acquire a broadcaster via {@link SseServer#acquireBroadcaster(ResourcePath)}.
  * <p>
@@ -74,8 +81,10 @@ public interface SseBroadcaster {
 	 * <p>
 	 * For performance reasons, this number may be an estimate, or a snapshot of a recent moment-in-time.
 	 * It's possible for some clients to have already disconnected, but we won't know until we attempt to broadcast to them.
+	 * After {@link SseServer#terminateConnections(Predicate)} returns, the built-in server may still count
+	 * a connection awaiting cleanup. The simulator removes a registered connection during termination.
 	 *
-	 * @return the approximate number of clients who will receive a broadcasted event
+	 * @return the approximate number of clients listening on this path
 	 */
 	@NonNull
 	Long getClientCount();
@@ -92,29 +101,57 @@ public interface SseBroadcaster {
 	void broadcastEvent(@NonNull SseEvent sseEvent);
 
 	/**
-	 * Broadcasts a Server-Sent Event where the payload is dynamically generated and memoized based on a specific trait of the client (e.g. {@link java.util.Locale} or User Role).
-	 * <p>
-	 * This method is designed for high-scale scenarios where generating the payload is expensive (e.g. JSON serialization with localization) and the number of distinct variations (keys) is significantly smaller than the number of clients.
-	 * <p>
-	 * For each broadcast invocation, the implementation guarantees that {@code eventProvider} is called exactly once
-	 * per unique key derived by {@code keySelector} among the currently active clients. The key may be {@code null}.
-	 * Provider and payload-serialization failures are retained for that invocation: affected clients receive no payload,
-	 * other keys continue, and a later broadcast may try the failed key again. The built-in server logs a generation
-	 * failure once per key with its affected client count and cause, without rendering the key or client contexts.
-	 * A key-selector failure remains per client because no key was obtained.
-	 * <p>
-	 * In practice, implementations will generally return "immediately" and broadcast operation[s] will occur on separate threads of execution.
-	 * <p>
-	 * However, mock implementations may wish to block until broadcasts have completed - for example, to simplify automated testing.
+	 * Broadcasts a single Server-Sent Event to connections that satisfy the predicate.
+	 * Selection and failure handling follow {@link #broadcastEventBy(Function, Function)}.
 	 *
-	 * @param <T>           the type of the grouping key (e.g. {@link java.util.Locale} or {@link String})
-	 * @param keySelector   a function that derives a grouping key from the client's associated context object.
-	 *                      (If the client has no context, the implementation passes {@code null})
+	 * @param connectionPredicate selects the connections that receive the event
+	 * @param sseEvent the event payload to broadcast
+	 */
+	default void broadcastEvent(@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate,
+														 @NonNull SseEvent sseEvent) {
+		requireNonNull(connectionPredicate);
+		requireNonNull(sseEvent);
+		Optional<Boolean> selected = Optional.of(Boolean.TRUE);
+		broadcastEventBy(connection -> connectionPredicate.test(connection)
+				? selected : Optional.empty(), key -> sseEvent);
+	}
+
+	/**
+	 * Selects recipients and generates one Server-Sent Event per group.
+	 * <p>
+	 * Selection runs once per open connection encountered on the calling thread. A connection may
+	 * be selected before {@link LifecycleObserver#didEstablishSseConnection(SseConnection)}
+	 * runs. Use the connection's client context or other in-memory state for selection.
+	 * A result of {@link Optional#empty()} skips the connection without queuing a
+	 * payload, counting a delivery attempt, or reporting a failure.
+	 * <p>
+	 * When migrating a 4.0.0 selector, replace casts and {@code instanceof} checks on its argument
+	 * with {@link SseConnection#getClientContext(Class)}. The argument is now the connection.
+	 * A test against an application interface or non-final context class can still compile and
+	 * return false for every connection. Negating that test can select every viewer.
+	 * <p>
+	 * The provider runs on the calling thread once per distinct selected key and is
+	 * skipped for an empty audience. A transport that serializes events does so at most once
+	 * per key. The cache lasts for this invocation only. Keys must have stable equality
+	 * and hash codes during the call. Equal keys must identify the same authorized
+	 * payload, including any differences in visibility and localization.
+	 * A policy change during payload generation does not recheck earlier selections.
+	 * Publish the new policy and call {@link SseServer#terminateConnections(Predicate)}
+	 * to end affected streams and discard their queued frames.
+	 * <p>
+	 * A selector that throws or returns {@code null} excludes that connection and
+	 * is reported as a per-connection failure. A provider that throws or returns
+	 * {@code null}, or a payload serialization failure, is reported once per key.
+	 * Other recipients continue. The built-in server normally queues selected
+	 * payloads for delivery on separate threads.
+	 *
+	 * @param <T> the type of the grouping key
+	 * @param keySelector selects a grouping key or returns empty to skip the connection
 	 * @param eventProvider a function that provides the {@link SseEvent} for a given key
 	 */
-	<T> void broadcastEvent(
-			@NonNull Function<@Nullable Object, @Nullable T> keySelector,
-			@NonNull Function<@Nullable T, @NonNull SseEvent> eventProvider);
+	<T> void broadcastEventBy(
+			@NonNull Function<? super @NonNull SseConnection, ? extends @NonNull Optional<? extends @NonNull T>> keySelector,
+			@NonNull Function<? super @NonNull T, ? extends @NonNull SseEvent> eventProvider);
 
 	/**
 	 * Broadcasts a single Server-Sent Event comment to all clients listening to this broadcaster's {@link ResourcePath}.
@@ -130,26 +167,31 @@ public interface SseBroadcaster {
 	void broadcastComment(@NonNull SseComment sseComment);
 
 	/**
-	 * Broadcasts a Server-Sent Event comment where the payload is dynamically generated and memoized based on a specific trait of the client (e.g. {@link java.util.Locale} or User Role).
-	 * <p>
-	 * This follows the same memoization pattern as {@link #broadcastEvent(Function, Function)}.
-	 * <p>
-	 * For each broadcast invocation, the implementation guarantees that {@code commentProvider} is called exactly once
-	 * per unique key derived by {@code keySelector} among the currently active clients. The key may be {@code null}.
-	 * Provider and payload-serialization failures are retained for that invocation: affected clients receive no payload,
-	 * other keys continue, and a later broadcast may try the failed key again. The built-in server logs a generation
-	 * failure once per key with its affected client count and cause, without rendering the key or client contexts.
-	 * A key-selector failure remains per client because no key was obtained.
-	 * <p>
-	 * In practice, implementations will generally return "immediately" and broadcast operation[s] will occur on separate threads of execution.
-	 * <p>
-	 * However, mock implementations may wish to block until broadcasts have completed - for example, to simplify automated testing.
+	 * Broadcasts a single Server-Sent Event comment to connections that satisfy the predicate.
+	 * Selection and failure handling follow {@link #broadcastCommentBy(Function, Function)}.
 	 *
-	 * @param <T>             the type of the grouping key
-	 * @param keySelector     a function that derives a grouping key from the client's associated context object
+	 * @param connectionPredicate selects the connections that receive the comment
+	 * @param sseComment the comment payload to broadcast
+	 */
+	default void broadcastComment(@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate,
+															 @NonNull SseComment sseComment) {
+		requireNonNull(connectionPredicate);
+		requireNonNull(sseComment);
+		Optional<Boolean> selected = Optional.of(Boolean.TRUE);
+		broadcastCommentBy(connection -> connectionPredicate.test(connection)
+				? selected : Optional.empty(), key -> sseComment);
+	}
+
+	/**
+	 * Selects recipients and generates one Server-Sent Event comment per group.
+	 * The selection, grouping, and failure rules of {@link #broadcastEventBy(Function, Function)}
+	 * also apply here.
+	 *
+	 * @param <T> the type of the grouping key
+	 * @param keySelector selects a grouping key or returns empty to skip the connection
 	 * @param commentProvider a function that provides the comment payload for a given key
 	 */
-	<T> void broadcastComment(
-			@NonNull Function<@Nullable Object, @Nullable T> keySelector,
-			@NonNull Function<@Nullable T, @NonNull SseComment> commentProvider);
+	<T> void broadcastCommentBy(
+			@NonNull Function<? super @NonNull SseConnection, ? extends @NonNull Optional<? extends @NonNull T>> keySelector,
+			@NonNull Function<? super @NonNull T, ? extends @NonNull SseComment> commentProvider);
 }

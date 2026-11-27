@@ -49,22 +49,28 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 @Timeout(value = 60, unit = SECONDS)
 public class SseInitializerRuntimeTests {
 	@Test
-	public void synchronousInitializerQueuesCatchupBeforeBroadcast() throws Exception {
+	public void initializerFramesAreWrittenAfterTheConnectionJoinsItsBroadcaster() throws Exception {
 		AtomicReference<SseUnicaster> initializerHandle = new AtomicReference<>();
-		Fixture fixture = new Fixture(2, null);
+		AtomicReference<SseBroadcaster> broadcaster = new AtomicReference<>();
+		AtomicReference<Long> clientsAtReadyWrite = new AtomicReference<>();
+		Fixture fixture = new Fixture(2, null, Duration.ofSeconds(30), new LifecycleObserver() {
+			@Override public void didReceiveLogEvent(@NonNull LogEvent event) {}
+			@Override public void willWriteSseEvent(SseConnection connection, SseEvent event) {
+				if (event.getEvent().filter("ready"::equals).isPresent())
+					clientsAtReadyWrite.set(broadcaster.get().getClientCount());
+			}
+		});
 		fixture.initializer("catchup", sseUnicaster -> {
 			initializerHandle.set(sseUnicaster);
-			sseUnicaster.unicastEvent(SseEvent.withData("catch-up").build());
+			sseUnicaster.unicastEvent(SseEvent.withEvent("ready").data("").build());
 		});
 		Soklet.run(fixture.config, () -> {
+			broadcaster.set(fixture.server.acquireBroadcaster(ResourcePath.fromPath("/ownership/catchup")).orElseThrow());
 			try (Socket socket = fixture.request("catchup")) {
 				assertStatus(socket, 200);
-				fixture.awaitClients(1);
-				// The fixture has a one-entry write queue. Drain catch-up before
-				// broadcasting so legitimate queue backpressure cannot close the client.
-				Assertions.assertEquals("data: catch-up\n\n", readUntil(socket, "\n\n"));
-				fixture.server.acquireBroadcaster(ResourcePath.fromPath("/ownership/catchup")).orElseThrow()
-						.broadcastEvent(SseEvent.withData("live").build());
+				Assertions.assertEquals("event: ready\ndata: \n\n", readUntil(socket, "\n\n"));
+				Assertions.assertEquals(1L, clientsAtReadyWrite.get());
+				broadcaster.get().broadcastEvent(SseEvent.withData("live").build());
 				Assertions.assertEquals("data: live\n\n", readUntil(socket, "\n\n"));
 				Assertions.assertThrows(IllegalStateException.class,
 						() -> initializerHandle.get().unicastEvent(SseEvent.withData("late").build()));

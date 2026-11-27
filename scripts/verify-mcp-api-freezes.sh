@@ -55,7 +55,7 @@ done < "$FROZEN_PHASES"
   exit 1
 }
 
-"$SCRIPT_DIR/api-diff/verify.sh"
+"$SCRIPT_DIR/api-diff/verify.sh" --historical-3.5.1
 
 "$NODE_EXECUTABLE" "$SCRIPT_DIR/api-diff/japicmp-symbols.mjs" \
   --verify-inventory \

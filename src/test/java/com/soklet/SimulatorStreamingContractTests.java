@@ -31,6 +31,7 @@ import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -65,6 +66,39 @@ public class SimulatorStreamingContractTests {
 			Assertions.assertEquals(1, calls.get());
 			Assertions.assertEquals(1, observation.calls.get(), "The admitted observer must finish before the call returns");
 			Assertions.assertEquals(StreamTerminationReason.COMPLETED, observation.termination.get().getReason());
+		});
+	}
+
+	@Test
+	void aHostInterruptAfterStreamCancellationSurvivesOnTheCallingThread() throws Exception {
+		Observation observation = new Observation();
+		CountDownLatch entered = new CountDownLatch(1), canceled = new CountDownLatch(1);
+		AtomicReference<Thread> caller = new AtomicReference<>();
+		Resource resource = new Resource(responseStream -> {
+			caller.set(Thread.currentThread());
+			entered.countDown();
+			try {
+				new CountDownLatch(1).await(5, TimeUnit.SECONDS);
+			} catch (InterruptedException cancellation) {
+				canceled.countDown();
+			}
+			long stop = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+			while (!Thread.currentThread().isInterrupted() && System.nanoTime() < stop)
+				Thread.onSpinWait();
+		});
+		var config = config(HttpServer.withPort(0).build(), resource, observation);
+		SokletSimulator.run(SimulatorConfig.fromSokletConfig(config), simulator -> {
+			try (var worker = Executors.newSingleThreadExecutor()) {
+				var pending = worker.submit(() -> {
+					Assertions.assertThrows(IllegalStateException.class, () -> simulator.performHttpRequest(request()));
+					return Thread.currentThread().isInterrupted();
+				});
+				Assertions.assertTrue(entered.await(5, TimeUnit.SECONDS));
+				((Soklet.DefaultSimulator) simulator).forceHttpScope();
+				Assertions.assertTrue(canceled.await(5, TimeUnit.SECONDS));
+				caller.get().interrupt();
+				Assertions.assertTrue(pending.get(5, TimeUnit.SECONDS), "The fresh host interrupt must survive the request");
+			}
 		});
 	}
 

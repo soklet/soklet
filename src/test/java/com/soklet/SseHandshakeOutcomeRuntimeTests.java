@@ -197,7 +197,7 @@ class SseHandshakeOutcomeRuntimeTests {
 
 	@TestFactory
 	Stream<DynamicTest> initializerFailuresReportEstablishedThenElectedTerminationWithoutInternalRejection() {
-		return Stream.of("checked", "overflow", "caught").map(mode -> DynamicTest.dynamicTest(mode, () -> Assertions.assertTimeoutPreemptively(Duration.ofSeconds(60), () -> {
+		return Stream.of("checked", "overflow", "caught", "wrapped").map(mode -> DynamicTest.dynamicTest(mode, () -> Assertions.assertTimeoutPreemptively(Duration.ofSeconds(60), () -> {
 			Fixture f = new Fixture(8, 0, ResponseMarshaler.defaultInstance());
 			ShutdownResult result = Soklet.run(f.config, () -> {
 				try (Socket socket = f.request(HttpMethod.GET, mode)) {
@@ -212,7 +212,7 @@ class SseHandshakeOutcomeRuntimeTests {
 					assertTrue(f.logs.stream().noneMatch(e -> e.getLogEventType() == LogEventType.SERVER_TRANSPORT_FAILURE), f.logs.toString());
 					if (mode.equals("checked")) assertSame(f.resource.failure, f.terminations.get(0).getCause().orElseThrow());
 					assertEquals(reason, f.terminations.get(0).getReason().name());
-					await(() -> f.logs.stream().anyMatch(e -> e.getLogEventType() == LogEventType.SSE_SERVER_INTERNAL_ERROR));
+					await(() -> f.server.getStreamLifecycleCoordinatorForTests().orElseThrow().snapshot().reservations() == 0);
 					List<LogEvent> diagnostics = f.logs.stream().filter(e -> e.getLogEventType() == LogEventType.SSE_SERVER_INTERNAL_ERROR).toList();
 					assertEquals(1, diagnostics.size());
 					LogEvent diagnostic = diagnostics.get(0);
@@ -225,7 +225,6 @@ class SseHandshakeOutcomeRuntimeTests {
 					assertSame(established.getRequest(), diagnostic.getRequest().orElseThrow());
 					assertEquals("/events/" + mode, diagnostic.getRequest().orElseThrow().getPath());
 					assertSame(established.getResourceMethod(), diagnostic.getResourceMethod().orElseThrow());
-					await(() -> f.server.getStreamLifecycleCoordinatorForTests().orElseThrow().snapshot().reservations() == 0);
 					assertEquals(0, f.server.getActiveConnectionCount());
 				}
 			});
@@ -524,13 +523,13 @@ class SseHandshakeOutcomeRuntimeTests {
 						initializers.incrementAndGet();
 						if (mode.equals("checked"))
 							throw failure;
-						if (mode.equals("overflow") || mode.equals("caught")) {
+						if (mode.equals("overflow") || mode.equals("caught") || mode.equals("wrapped")) {
 							unicaster.unicastEvent(SseEvent.withData("first").build());
-							if (mode.equals("caught")) {
-								try { unicaster.unicastEvent(SseEvent.withData("second").build()); }
-								catch (IllegalStateException expected) { /* Termination must survive a caught overflow. */ }
-							} else {
+							try {
 								unicaster.unicastEvent(SseEvent.withData("second").build());
+							} catch (IllegalStateException overflow) {
+								if (mode.equals("wrapped")) throw new IllegalStateException("initializer failed", overflow);
+								if (!mode.equals("caught")) throw overflow;
 							}
 						}
 					}).build();

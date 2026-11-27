@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { sokletPomVersion } from './soklet-artifact.mjs';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import {
@@ -509,7 +510,8 @@ async function produce(options) {
     gate: contract.id,
   });
 
-  const candidateJar = resolve(candidateRoot, 'target/soklet-4.0.0.jar');
+  const version = sokletPomVersion(readFileSync(resolve(candidateRoot, 'pom.xml')));
+  const candidateJar = resolve(candidateRoot, `target/soklet-${version}.jar`);
   if (!existsSync(candidateJar))
     fail(`Missing exact candidate main JAR: ${candidateJar}`);
   mkdirSync(workRoot, { recursive: false, mode: 0o700 });

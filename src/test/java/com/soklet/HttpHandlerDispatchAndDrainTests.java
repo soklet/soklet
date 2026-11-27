@@ -56,6 +56,7 @@ class HttpHandlerDispatchAndDrainTests {
 				try (Socket rejected = fixture.open("/health?secret=http-dispatch-canary")) {
 					assertUnavailable(readResponse(rejected));
 					assertEquals(0, fixture.resource.healthCalls.get());
+					assertTrue(executor.callerInterruptPreserved.get(), "Inline rejection must leave the selector's interrupt alone");
 					assertEquals(List.of(RequestRejectionReason.REQUEST_HANDLER_QUEUE_FULL), fixture.rejections);
 					assertEquals(List.of("Request handler executor must dispatch asynchronously"), fixture.rejectionMessages,
 							"The rejection exception must not render request-controlled input");
@@ -236,6 +237,7 @@ class HttpHandlerDispatchAndDrainTests {
 
 	private static final class SwitchableExecutor extends ThreadPoolExecutor {
 		final AtomicBoolean inline = new AtomicBoolean(true);
+		final AtomicBoolean callerInterruptPreserved = new AtomicBoolean();
 		SwitchableExecutor() {
 			super(1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(2), runnable -> {
 				Thread thread = new Thread(runnable, "http-dispatch-test-handler");
@@ -244,8 +246,13 @@ class HttpHandlerDispatchAndDrainTests {
 			});
 		}
 		@Override public void execute(Runnable runnable) {
-			if (this.inline.get()) runnable.run();
-			else super.execute(runnable);
+			if (this.inline.get()) {
+				Thread.currentThread().interrupt();
+				try { runnable.run(); }
+				finally { this.callerInterruptPreserved.set(Thread.interrupted()); }
+			} else {
+				super.execute(runnable);
+			}
 		}
 	}
 

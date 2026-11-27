@@ -61,7 +61,7 @@ final class UnparsedRequestResponseSupport {
 						  @NonNull Consumer<@NonNull LogEvent> logger, @NonNull Consumer<byte @NonNull []> responseConsumer,
 						  @NonNull Runnable completion) {
 		return submit(executor, scheduler, timeout, requestSupplier, responseMarshaler, observer,
-				logger, responseConsumer, completion, () -> null);
+				logger, responseConsumer, completion, () -> null, Thread::interrupted);
 	}
 
 	static boolean submit(@Nullable ExecutorService executor, @Nullable TimeoutScheduler scheduler,
@@ -69,8 +69,10 @@ final class UnparsedRequestResponseSupport {
 			@Nullable ResponseMarshaler responseMarshaler, @NonNull LifecycleObserver observer,
 			@NonNull Consumer<@NonNull LogEvent> logger, @NonNull Consumer<byte @NonNull []> responseConsumer,
 			@NonNull Runnable completion,
-			@NonNull Supplier<LifecycleExecutionContext.@Nullable Scope> callbackExecution) {
+			@NonNull Supplier<LifecycleExecutionContext.@Nullable Scope> callbackExecution,
+			@NonNull Runnable clearHandlerTaskInterrupt) {
 		requireNonNull(callbackExecution);
+		requireNonNull(clearHandlerTaskInterrupt);
 		if (executor == null || executor.isShutdown() || scheduler == null || scheduler.isShutdown())
 			return false;
 		AtomicBoolean responseClaimed = new AtomicBoolean();
@@ -109,7 +111,13 @@ final class UnparsedRequestResponseSupport {
 					executedInline.set(true);
 					return;
 				}
-				task.run();
+				try {
+					task.run();
+				} finally {
+					// FutureTask.run fences any in-flight cancel(true) interrupt before it
+					// returns. Only the owning runtime's forced interrupt may survive.
+					clearHandlerTaskInterrupt.run();
+				}
 			});
 			if (executedInline.get()) {
 				cancel(timeoutReference.getAndSet(null));

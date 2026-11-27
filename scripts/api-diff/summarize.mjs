@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 
+import { isMainModule } from '../soklet-artifact.mjs';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical);
@@ -65,14 +64,35 @@ export function incompatibilitySummary(delta) {
   return lines.join('\n');
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+export function releaseSummary(baseline, currentText) {
+  const current = records(currentText, 'current');
+  const lines = [
+    `## Public API compatibility with Soklet ${baseline}`, '',
+    `${current.size} incompatible public or protected ${current.size === 1 ? 'symbol' : 'symbols'}.`, '',
+  ];
+  if (current.size) {
+    lines.push('| Symbol | Changes |', '| --- | --- |');
+    for (const id of [...current.keys()].sort().slice(0, 100)) {
+      const types = [...new Set(current.get(id).changes.map(change => change.type))];
+      lines.push(`| <code>${html(id)}</code> | ${types.map(html).join(', ')} |`);
+    }
+    if (current.size > 100) lines.push('', 'The full JSONL report includes all symbols.');
+    lines.push('');
+  }
+  return lines.join('\n');
+}
+
+if (isMainModule(import.meta.url)) {
   try {
-    const [referencePath, currentPath, outputPath, ...extra] = process.argv.slice(2);
-    if (!referencePath || !currentPath || extra.length)
-      throw new Error('Usage: summarize.mjs <reference-jsonl> <current-jsonl> [output-markdown]');
-    const summary = incompatibilitySummary(compareIncompatibilities(
-      readFileSync(referencePath, 'utf8'), readFileSync(currentPath, 'utf8'),
-    ));
+    const args = process.argv.slice(2);
+    const since = args[0] === '--since';
+    if (since) args.shift();
+    const [reference, currentPath, outputPath, ...extra] = args;
+    if (!reference || !currentPath || extra.length)
+      throw new Error('Usage: summarize.mjs (--since <version> | <reference-jsonl>) <current-jsonl> [output-markdown]');
+    const current = readFileSync(currentPath, 'utf8');
+    const summary = since ? releaseSummary(reference, current)
+      : incompatibilitySummary(compareIncompatibilities(readFileSync(reference, 'utf8'), current));
     if (outputPath) writeFileSync(outputPath, summary);
     process.stdout.write(summary);
   } catch (error) {

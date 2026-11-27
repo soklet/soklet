@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { isMainModule, requireSokletReleaseVersion, sokletJarVersion, sokletPomVersion, verifySokletClassifier } from './soklet-artifact.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -28,15 +29,6 @@ const FINGERPRINT_PATTERN = /^(?:[0-9A-F]{40}|[0-9A-F]{64})$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const TOKEN_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
-const COORDINATES = Object.freeze({
-  artifactId: 'soklet',
-  groupId: 'com.soklet',
-  packaging: 'jar',
-  version: '4.0.0',
-});
-
-const MAVEN_DIRECTORY = 'com/soklet/soklet/4.0.0';
-const BUNDLE_NAME = 'soklet-4.0.0-central-bundle.zip';
 const PREPARATION_NAME = 'promotion-preparation.json';
 const PUBLISHED_EVIDENCE_NAME = 'central-published-evidence.json';
 const PROMOTION_HELPER_PATH = fileURLToPath(import.meta.url);
@@ -46,35 +38,30 @@ export const CENTRAL_UPLOAD_URL =
   'https://central.sonatype.com/api/v1/publisher/upload?publishingType=USER_MANAGED';
 export const CENTRAL_STATUS_BASE_URL =
   'https://central.sonatype.com/api/v1/publisher/status?id=';
-export const CENTRAL_REPOSITORY_BASE_URL =
-  'https://repo1.maven.org/maven2/com/soklet/soklet/4.0.0/';
+const CENTRAL_REPOSITORY_ROOT = 'https://repo1.maven.org/maven2/';
 
-const ARTIFACTS = Object.freeze({
-  pom: Object.freeze({
-    option: 'pom',
-    evidenceName: 'pom.xml',
-    bundleName: 'soklet-4.0.0.pom',
-    kind: 'pom',
-  }),
-  mainJar: Object.freeze({
-    option: 'main-jar',
-    evidenceName: 'soklet-4.0.0.jar',
-    bundleName: 'soklet-4.0.0.jar',
-    kind: 'jar',
-  }),
-  sourcesJar: Object.freeze({
-    option: 'sources-jar',
-    evidenceName: 'soklet-4.0.0-sources.jar',
-    bundleName: 'soklet-4.0.0-sources.jar',
-    kind: 'jar',
-  }),
-  javadocJar: Object.freeze({
-    option: 'javadoc-jar',
-    evidenceName: 'soklet-4.0.0-javadoc.jar',
-    bundleName: 'soklet-4.0.0-javadoc.jar',
-    kind: 'jar',
-  }),
-});
+function releaseLayout(version) {
+  requireSokletReleaseVersion(version);
+  const prefix = `soklet-${version}`;
+  const directory = `com/soklet/soklet/${version}`;
+  const files = {
+    pom: `${prefix}.pom`,
+    mainJar: `${prefix}.jar`,
+    sourcesJar: `${prefix}-sources.jar`,
+    javadocJar: `${prefix}-javadoc.jar`,
+  };
+  const artifacts = Object.fromEntries(Object.entries(files).map(([key, bundleName]) => [key, {
+    bundleName,
+    evidenceName: key === 'pom' ? 'pom.xml' : bundleName,
+    url: `${CENTRAL_REPOSITORY_ROOT}${directory}/${bundleName}`,
+  }]));
+  return {
+    coordinates: { artifactId: 'soklet', groupId: 'com.soklet', packaging: 'jar', version },
+    directory,
+    bundleName: `${prefix}-central-bundle.zip`,
+    artifacts,
+  };
+}
 
 const CHECKSUM_ALGORITHMS = Object.freeze([
   Object.freeze({ extension: 'md5', nodeName: 'md5' }),
@@ -92,12 +79,6 @@ const ZIP_VERSION_MADE_BY = (3 << 8) | ZIP_VERSION;
 const ZIP_EXTERNAL_ATTRIBUTES = (0o100644 << 16) >>> 0;
 const MAX_RESPONSE_BYTES = 64 * 1024;
 const MAX_BUNDLE_BYTES = 1024 * 1024 * 1024;
-const CENTRAL_ARTIFACT_URLS = new Set(
-  Object.values(ARTIFACTS).map(
-    (specification) => `${CENTRAL_REPOSITORY_BASE_URL}${specification.bundleName}`,
-  ),
-);
-
 function fail(message) {
   throw new Error(message);
 }
@@ -285,48 +266,39 @@ function compareAscii(left, right) {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-function requireCoordinates(value, description) {
+function requireCoordinates(value, description, version = value?.version) {
   requireExactKeys(value, ['artifactId', 'groupId', 'packaging', 'version'], description);
-  if (JSON.stringify(value) !== JSON.stringify(COORDINATES))
-    fail(`${description} must be exactly com.soklet:soklet:4.0.0 with JAR packaging`);
-}
-
-function verifyCandidatePom(bytes) {
-  const text = bytes.toString('utf8');
-  if (Buffer.from(text, 'utf8').compare(bytes) !== 0)
-    fail('Candidate POM must be UTF-8');
-
-  const coordinates = /<project\b[^>]*>\s*<modelVersion>\s*4\.0\.0\s*<\/modelVersion>\s*<groupId>\s*com\.soklet\s*<\/groupId>\s*<artifactId>\s*soklet\s*<\/artifactId>\s*<version>\s*4\.0\.0\s*<\/version>\s*<packaging>\s*jar\s*<\/packaging>/s;
-  if (!coordinates.test(text))
-    fail('Candidate POM must declare direct com.soklet:soklet:4.0.0 JAR coordinates');
-}
-
-function verifyJar(bytes, description) {
-  if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b)
-    fail(`${description} is not a JAR/ZIP file`);
+  const layout = releaseLayout(version);
+  if (JSON.stringify(value) !== JSON.stringify(layout.coordinates))
+    fail(`${description} must be com.soklet:soklet:${version} with JAR packaging`);
+  return layout;
 }
 
 function loadCandidateArtifacts(paths) {
+  const pom = readRegularFile(paths.pom, 'candidate pom');
+  const layout = releaseLayout(sokletPomVersion(pom.bytes));
   const seenIdentities = new Set();
   const artifacts = {};
 
-  for (const [key, specification] of Object.entries(ARTIFACTS)) {
-    const file = readRegularFile(paths[key], `candidate ${key}`);
+  for (const [key, specification] of Object.entries(layout.artifacts)) {
+    const file = key === 'pom' ? pom : readRegularFile(paths[key], `candidate ${key}`);
     if (basename(file.absolutePath) !== specification.evidenceName)
       fail(`Candidate ${key} file name must be exactly ${specification.evidenceName}`);
     if (seenIdentities.has(file.identity))
       fail('The four candidate artifact paths must identify four distinct files');
     seenIdentities.add(file.identity);
 
-    if (specification.kind === 'pom')
-      verifyCandidatePom(file.bytes);
-    else
-      verifyJar(file.bytes, `Candidate ${key}`);
+    if (key === 'mainJar') {
+      if (sokletJarVersion(file.bytes, { publishingBuild: true, expectedPom: pom.bytes }) !== layout.coordinates.version)
+        fail('Soklet main JAR Maven coordinates do not match the candidate POM');
+    } else if (key !== 'pom') {
+      verifySokletClassifier(file.bytes, key, pom.bytes);
+    }
 
     artifacts[key] = Object.freeze({ ...file, specification });
   }
 
-  return Object.freeze(artifacts);
+  return { artifacts, layout };
 }
 
 // Record the tools actually used without pinning later operations to this source revision.
@@ -334,6 +306,7 @@ function observedPromotionTools() {
   return Object.freeze(Object.fromEntries([
     ['helper', PROMOTION_HELPER_PATH],
     ['wrapper', PROMOTION_WRAPPER_PATH],
+    ['artifacts', join(dirname(PROMOTION_HELPER_PATH), 'soklet-artifact.mjs')],
   ].map(([name, path]) => {
     const file = readRegularFile(path, `promotion ${name}`);
     return [name, Object.freeze({
@@ -676,7 +649,7 @@ export function preparePromotion({
     fail('Signing fingerprint must be a full 40- or 64-character hexadecimal fingerprint');
   const signer = validateSignerPath(gpgPath);
   const promotionTool = observedPromotionTools();
-  const sources = loadCandidateArtifacts(artifactPaths);
+  const { artifacts: sources, layout } = loadCandidateArtifacts(artifactPaths);
 
   const output = resolve(outputDirectory);
   const outputParent = dirname(output);
@@ -699,7 +672,7 @@ export function preparePromotion({
     const records = {};
 
     for (const [key, source] of Object.entries(sources)) {
-      const basePath = `${MAVEN_DIRECTORY}/${source.specification.bundleName}`;
+      const basePath = `${layout.directory}/${source.specification.bundleName}`;
       const stagedArtifact = join(stageRoot, ...basePath.split('/'));
       writeNewFile(stagedArtifact, source.bytes);
       const baseEntry = Object.freeze({ path: basePath, bytes: source.bytes });
@@ -739,7 +712,7 @@ export function preparePromotion({
     if (bundleBytes.length > MAX_BUNDLE_BYTES)
       fail('Central bundle exceeds the 1 GiB Portal limit');
     const parsedEntries = readDeterministicZip(bundleBytes);
-    const bundlePath = join(temporary, BUNDLE_NAME);
+    const bundlePath = join(temporary, layout.bundleName);
     writeNewFile(bundlePath, bundleBytes);
 
     const preparation = Object.freeze({
@@ -747,7 +720,7 @@ export function preparePromotion({
       bundle: Object.freeze({
         bytes: bundleBytes.length,
         entries: parsedEntries.map(entryEvidence),
-        fileName: BUNDLE_NAME,
+        fileName: layout.bundleName,
         sha256: sha256(bundleBytes),
       }),
       candidateCommit,
@@ -756,7 +729,7 @@ export function preparePromotion({
         publishingType: 'USER_MANAGED',
         uploadUrl: CENTRAL_UPLOAD_URL,
       }),
-      coordinates: COORDINATES,
+      coordinates: layout.coordinates,
       formatVersion: 2,
       mode: 'OFFLINE_PREPARE',
       promotionTool,
@@ -768,12 +741,12 @@ export function preparePromotion({
 
     writeCanonicalJson(join(temporary, PREPARATION_NAME), preparation);
     rmSync(stageRoot, { force: true, recursive: true });
-    renameSync(bundlePath, join(output, BUNDLE_NAME));
+    renameSync(bundlePath, join(output, layout.bundleName));
     renameSync(join(temporary, PREPARATION_NAME), join(output, PREPARATION_NAME));
     rmSync(temporary, { force: true, recursive: true });
     completed = true;
     return Object.freeze({
-      bundlePath: join(output, BUNDLE_NAME),
+      bundlePath: join(output, layout.bundleName),
       preparation,
       preparationPath: join(output, PREPARATION_NAME),
     });
@@ -813,19 +786,17 @@ export function validatePreparationRecord(value, bundleBytes) {
       || (value.candidateCommit !== null && !COMMIT_PATTERN.test(value.candidateCommit))) {
     fail('Promotion preparation identity is invalid');
   }
-  requireCoordinates(value.coordinates, 'promotion preparation coordinates');
-  requireExactKeys(value.promotionTool, ['helper', 'wrapper'], 'promotion tool');
+  const layout = requireCoordinates(value.coordinates, 'promotion preparation coordinates');
+  const toolFiles = { helper: 'release-promotion.mjs', wrapper: 'promote-release-candidate.sh' };
+  // Preparations written before the validator was shared record only the helper and wrapper.
+  if (Object.hasOwn(value.promotionTool ?? {}, 'artifacts'))
+    toolFiles.artifacts = 'soklet-artifact.mjs';
+  requireExactKeys(value.promotionTool, Object.keys(toolFiles), 'promotion tool');
   for (const [name, tool] of Object.entries(value.promotionTool)) {
     requireExactKeys(tool, ['bytes', 'fileName', 'sha256'], `promotion tool ${name}`);
     requirePositiveSafeInteger(tool.bytes, `promotion tool ${name} byte count`);
-    if (!new Set(['release-promotion.mjs', 'promote-release-candidate.sh']).has(tool.fileName)
-        || !SHA256_PATTERN.test(tool.sha256)) {
+    if (tool.fileName !== toolFiles[name] || !SHA256_PATTERN.test(tool.sha256))
       fail(`Promotion tool ${name} identity is invalid`);
-    }
-  }
-  if (value.promotionTool.helper.fileName !== 'release-promotion.mjs'
-      || value.promotionTool.wrapper.fileName !== 'promote-release-candidate.sh') {
-    fail('Promotion tool file-name mapping is invalid');
   }
   requireExactKeys(
     value.centralPolicy,
@@ -856,7 +827,9 @@ export function validatePreparationRecord(value, bundleBytes) {
   }
 
   requireExactKeys(value.bundle, ['bytes', 'entries', 'fileName', 'sha256'], 'promotion bundle');
-  if (value.bundle.fileName !== BUNDLE_NAME || value.bundle.bytes !== bundleBytes.length
+  if (value.bundle.fileName !== layout.bundleName)
+    fail('Promotion preparation bundle name does not match its coordinates');
+  if (value.bundle.bytes !== bundleBytes.length
       || value.bundle.sha256 !== sha256(bundleBytes) || bundleBytes.length > MAX_BUNDLE_BYTES) {
     fail('Promotion preparation bundle identity does not match the supplied bundle');
   }
@@ -873,14 +846,15 @@ export function validatePreparationRecord(value, bundleBytes) {
   );
   const entryMap = new Map(parsedEntries.map((entry) => [entry.path, entry.bytes]));
   const consumed = new Set();
-  for (const [key, specification] of Object.entries(ARTIFACTS)) {
+  let candidatePom;
+  for (const [key, specification] of Object.entries(layout.artifacts)) {
     const artifact = value.artifacts[key];
     requireExactKeys(
       artifact,
       ['bundlePath', 'bytes', 'checksums', 'sha256', 'signature', 'sourceFileName'],
       `promotion ${key}`,
     );
-    const expectedBasePath = `${MAVEN_DIRECTORY}/${specification.bundleName}`;
+    const expectedBasePath = `${layout.directory}/${specification.bundleName}`;
     if (artifact.bundlePath !== expectedBasePath
         || artifact.sourceFileName !== specification.evidenceName) {
       fail(`Promotion ${key} names are invalid`);
@@ -889,6 +863,14 @@ export function validatePreparationRecord(value, bundleBytes) {
     if (baseBytes === undefined || artifact.bytes !== baseBytes.length
         || artifact.sha256 !== sha256(baseBytes)) {
       fail(`Promotion ${key} bytes do not match the Central bundle`);
+    }
+    if (key === 'pom') {
+      if (sokletPomVersion(baseBytes) !== layout.coordinates.version)
+        fail('Bundled POM coordinates do not match the preparation');
+      candidatePom = baseBytes;
+    } else if (key === 'sourcesJar' || key === 'javadocJar') {
+      // Older preparation tools could sign a classifier copied from another release.
+      verifySokletClassifier(baseBytes, key, candidatePom);
     }
     consumed.add(artifact.bundlePath);
 
@@ -942,9 +924,9 @@ function readPreparation(preparationPath, preparationSha256, bundlePath) {
     'promotion preparation',
   );
   const bundleFile = readRegularFile(bundlePath, 'Central bundle');
-  if (basename(bundleFile.absolutePath) !== BUNDLE_NAME)
-    fail(`Central bundle file name must be exactly ${BUNDLE_NAME}`);
   validatePreparationRecord(preparationFile.value, bundleFile.bytes);
+  if (basename(bundleFile.absolutePath) !== preparationFile.value.bundle.fileName)
+    fail(`Central bundle file name must be exactly ${preparationFile.value.bundle.fileName}`);
   return Object.freeze({ preparationFile, bundleFile });
 }
 
@@ -1002,13 +984,14 @@ async function boundedResponseBytes(response, maximum) {
   return Buffer.concat(chunks, length);
 }
 
-export async function centralTransport(request) {
+export async function centralTransport(request, releaseVersion) {
   const allowedUpload = request?.method === 'POST' && request.url === CENTRAL_UPLOAD_URL;
   const allowedStatus = request?.method === 'POST'
     && typeof request.url === 'string'
     && request.url.startsWith(CENTRAL_STATUS_BASE_URL)
     && UUID_PATTERN.test(request.url.slice(CENTRAL_STATUS_BASE_URL.length));
-  const allowedArtifact = request?.method === 'GET' && CENTRAL_ARTIFACT_URLS.has(request.url);
+  const allowedArtifact = request?.method === 'GET' && releaseVersion !== undefined
+    && Object.values(releaseLayout(releaseVersion).artifacts).some(file => file.url === request.url);
   if (!allowedUpload && !allowedStatus && !allowedArtifact)
     fail('Central transport refused a URL or method outside the promotion allowlist');
 
@@ -1131,7 +1114,7 @@ function deploymentEvidenceRecord({
   return Object.freeze({
     bundle: Object.freeze({
       bytes: bundleFile.bytes.length,
-      fileName: BUNDLE_NAME,
+      fileName: preparationFile.value.bundle.fileName,
       sha256: sha256(bundleFile.bytes),
     }),
     candidateCommit: preparationFile.value.candidateCommit,
@@ -1143,7 +1126,7 @@ function deploymentEvidenceRecord({
       statusUrl: `${CENTRAL_STATUS_BASE_URL}${deploymentId}`,
       uploadUrl: CENTRAL_UPLOAD_URL,
     }),
-    coordinates: COORDINATES,
+    coordinates: preparationFile.value.coordinates,
     formatVersion: 1,
     mode,
     preparation: preparationReference(preparationFile, preparationSha256),
@@ -1174,7 +1157,7 @@ export async function uploadUserManaged({
     bundlePath,
   );
   const deadline = now() + timeoutSeconds * 1000;
-  const multipart = createMultipartBody(BUNDLE_NAME, bundleFile.bytes);
+  const multipart = createMultipartBody(preparationFile.value.bundle.fileName, bundleFile.bytes);
   const upload = await requestWithinDeadline(
     transport,
     {
@@ -1252,9 +1235,9 @@ function validateDeploymentEvidence(
       || value.candidateCommit !== preparationFile.value.candidateCommit) {
     fail(`${description} identity is invalid`);
   }
-  requireCoordinates(value.coordinates, `${description} coordinates`);
+  requireCoordinates(value.coordinates, `${description} coordinates`, preparationFile.value.coordinates.version);
   requireExactKeys(value.bundle, ['bytes', 'fileName', 'sha256'], `${description} bundle`);
-  if (value.bundle.fileName !== BUNDLE_NAME || value.bundle.bytes !== bundleFile.bytes.length
+  if (value.bundle.fileName !== preparationFile.value.bundle.fileName || value.bundle.bytes !== bundleFile.bytes.length
       || value.bundle.sha256 !== sha256(bundleFile.bytes)) {
     fail(`${description} bundle identity is invalid`);
   }
@@ -1428,7 +1411,7 @@ async function downloadPublishedArtifact({
   specification,
   transport,
 }) {
-  const url = `${CENTRAL_REPOSITORY_BASE_URL}${specification.bundleName}`;
+  const url = specification.url;
   const transientStatuses = new Set([404, 408, 425, 429, 500, 502, 503, 504]);
   while (true) {
     const response = await requestWithinDeadline(
@@ -1471,7 +1454,7 @@ export async function verifyPublished({
   authorization,
   timeoutSeconds,
   pollIntervalSeconds,
-  transport = centralTransport,
+  transport,
   now = () => performance.now(),
   sleep = (milliseconds) => new Promise((resolvePromise) => setTimeout(resolvePromise, milliseconds)),
 }) {
@@ -1484,6 +1467,8 @@ export async function verifyPublished({
     preparationSha256,
     bundlePath,
   );
+  const layout = releaseLayout(preparationFile.value.coordinates.version);
+  transport ??= request => centralTransport(request, layout.coordinates.version);
   const uploadFile = parseCanonicalJson(
     uploadEvidencePath,
     uploadEvidenceSha256,
@@ -1512,7 +1497,7 @@ export async function verifyPublished({
   });
 
   const artifacts = {};
-  for (const [key, specification] of Object.entries(ARTIFACTS)) {
+  for (const [key, specification] of Object.entries(layout.artifacts)) {
     const expected = preparationFile.value.artifacts[key];
     artifacts[key] = await downloadPublishedArtifact({
       deadline,
@@ -1534,7 +1519,7 @@ export async function verifyPublished({
       state: terminal.state,
       statusUrl: terminal.statusUrl,
     }),
-    coordinates: COORDINATES,
+    coordinates: preparationFile.value.coordinates,
     formatVersion: 1,
     mode: 'CENTRAL_PUBLISHED_VERIFICATION',
     preparation: preparationReference(preparationFile, preparationSha256),
@@ -1753,8 +1738,7 @@ async function main(args) {
   process.exitCode = 64;
 }
 
-const invokedPath = process.argv[1] === undefined ? undefined : resolve(process.argv[1]);
-if (invokedPath === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   main(process.argv.slice(2)).catch((error) => {
     console.error(`Promotion failed: ${error instanceof Error ? error.message : 'unknown error'}`);
     process.exitCode = 1;

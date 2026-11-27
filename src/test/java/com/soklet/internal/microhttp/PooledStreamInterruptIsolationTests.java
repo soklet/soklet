@@ -35,6 +35,7 @@ import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 
@@ -94,6 +95,67 @@ class PooledStreamInterruptIsolationTests {
 			caller.interrupt();
 			caller.join(5_000);
 			assertFalse(caller.isAlive());
+			coordinator.force();
+			assertTrue(coordinator.awaitTermination(deadline()));
+		}
+	}
+
+	@Test
+	void transportExecutionClearsTheInterruptItsCancelationDelivered() throws Exception {
+		assertInlineCancelationInterrupt(false);
+	}
+
+	@Test
+	void transportExecutionKeepsAnInterruptThatPredatesItsCancelation() throws Exception {
+		assertInlineCancelationInterrupt(true);
+	}
+
+	private static void assertInlineCancelationInterrupt(boolean interruptedOnEntry) throws Exception {
+		StreamLifecycleCoordinator coordinator = coordinator();
+		var reservation = coordinator.tryReserve();
+		assertNotNull(reservation);
+		reservation.bindTermination((reason, cause) -> reservation.complete());
+		CountDownLatch entered = new CountDownLatch(1);
+		AtomicInteger interrupts = new AtomicInteger();
+		AtomicBoolean delivered = new AtomicBoolean(), interruptedAfterReturn = new AtomicBoolean();
+		Thread caller = new Thread("inline-cancelation-owner") {
+			@Override public void interrupt() {
+				interrupts.incrementAndGet();
+				super.interrupt();
+			}
+
+			@Override public void run() {
+				try {
+					if (interruptedOnEntry)
+						interrupt();
+					int expected = interrupts.get() + 1;
+					reservation.executeOnTransportThread(() -> {
+						entered.countDown();
+						// Leave the cancelation interrupt unconsumed, as busy application code would.
+						long stop = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+						while (interrupts.get() < expected && System.nanoTime() < stop)
+							Thread.onSpinWait();
+						delivered.set(interrupts.get() >= expected);
+					});
+					interruptedAfterReturn.set(isInterrupted());
+				} finally {
+					Thread.interrupted();
+				}
+			}
+		};
+		caller.setDaemon(true);
+		try {
+			caller.start();
+			await(entered);
+			assertTrue(reservation.cancel(StreamTerminationReason.CLIENT_DISCONNECTED, null));
+			caller.join(5_000);
+			assertFalse(caller.isAlive());
+			assertTrue(delivered.get(), "Cancelation must interrupt the running inline producer");
+			assertEquals(interruptedOnEntry, interruptedAfterReturn.get(), interruptedOnEntry
+					? "An interrupt that predates cancelation belongs to the caller"
+					: "The cancelation interrupt must not outlive its producer");
+		} finally {
+			caller.join(5_000);
 			coordinator.force();
 			assertTrue(coordinator.awaitTermination(deadline()));
 		}

@@ -72,6 +72,54 @@ class StreamInterruptDeliveryTests {
 	}
 
 	@Test
+	void forcedEstablishmentInterruptSkipsACompletedCallbackOnAReusedCallerThread() throws Exception {
+		CountDownLatch deliveryEntered = new CountDownLatch(1), releaseDelivery = new CountDownLatch(1);
+		StreamLifecycleCoordinator coordinator = StreamLifecycleCoordinator.withCallbackExecution(1, 1,
+				Duration.ofSeconds(5), ignored -> {}, action -> {
+					if (Thread.currentThread().getName().startsWith("stream-interrupt-")) {
+						deliveryEntered.countDown();
+						awaitUninterruptibly(releaseDelivery);
+					}
+					action.run();
+				});
+		var reservation = coordinator.tryReserve();
+		assertNotNull(reservation);
+		reservation.bindTermination((reason, cause) -> reservation.complete());
+		CountDownLatch callbackEntered = new CountDownLatch(1), releaseCallback = new CountDownLatch(1);
+		CountDownLatch unrelatedEntered = new CountDownLatch(1), releaseUnrelated = new CountDownLatch(1);
+		AtomicBoolean unrelatedInterrupted = new AtomicBoolean();
+		try (var caller = Executors.newSingleThreadExecutor()) {
+			try {
+				caller.submit(() -> reservation.runEstablishmentCallback(() -> {
+					callbackEntered.countDown();
+					awaitUninterruptibly(releaseCallback);
+				}));
+				await(callbackEntered);
+				assertTrue(reservation.cancel(StreamTerminationReason.APPLICATION_CANCELED, null));
+				coordinator.force();
+				coordinator.interruptEstablishmentCallbacks();
+				await(deliveryEntered);
+				releaseCallback.countDown();
+				caller.submit(() -> {
+					unrelatedEntered.countDown();
+					try { releaseUnrelated.await(); }
+					catch (InterruptedException unexpected) { unrelatedInterrupted.set(true); }
+				});
+				await(unrelatedEntered);
+				assertEquals(1, coordinator.snapshot().reservations());
+				releaseDelivery.countDown();
+				assertTrue(coordinator.awaitTermination(deadline()));
+			} finally {
+				releaseDelivery.countDown();
+				releaseCallback.countDown();
+				releaseUnrelated.countDown();
+				coordinator.force();
+			}
+		}
+		assertFalse(unrelatedInterrupted.get());
+	}
+
+	@Test
 	void enteredDeliveryRetainsItsTargetAndDoesNotBlockAnotherReservation() throws Exception {
 		StreamLifecycleCoordinator coordinator = new StreamLifecycleCoordinator(2, 1, Duration.ofSeconds(5), ignored -> {});
 		CountDownLatch interruptEntered = new CountDownLatch(1), releaseInterrupt = new CountDownLatch(1);

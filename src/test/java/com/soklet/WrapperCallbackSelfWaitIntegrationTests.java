@@ -2,6 +2,7 @@ package com.soklet;
 
 import com.soklet.annotation.GET;
 import com.soklet.annotation.SseEventSource;
+import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -19,6 +20,7 @@ import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -314,6 +316,13 @@ class WrapperCallbackSelfWaitIntegrationTests {
 			@Override public TransportIdentity getTransportIdentity() { return delegate.getTransportIdentity(); }
 			@Override public Optional<? extends SseBroadcaster> acquireBroadcaster(ResourcePath path) {
 				return delegate.acquireBroadcaster(path);
+			}
+
+			@Override
+			@NonNull
+			public Long terminateConnections(
+					@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+				return delegate.terminateConnections(connectionPredicate);
 			}
 			@Override public TransportRuntime attach(SseTransportAttachmentContext context, StartupContext startup) {
 				SseServer.RequestHandler upstream = context.getAdmissionFencedRequestHandler();

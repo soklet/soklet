@@ -39,6 +39,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 /** Direct-owner integration coverage for late attachment and start returns. */
 @Timeout(value = 60, unit = TimeUnit.SECONDS)
@@ -1579,6 +1580,13 @@ final class SokletDirectLateStartupIntegrationTests {
 		public Optional<? extends SseBroadcaster> acquireBroadcaster(
 				@Nullable ResourcePath resourcePath) {
 			return Optional.empty();
+		}
+
+		@Override
+		@NonNull
+		public Long terminateConnections(
+				@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+			return 0L;
 		}
 	}
 

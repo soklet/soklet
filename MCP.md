@@ -768,24 +768,20 @@ matches the programmatic surface: `rateLimiterName`, `toolRateLimiterName`,
 `cacheTimeToLiveInMilliseconds` family. The time-to-live elements use whole
 milliseconds because Java annotations cannot accept `Duration` values.
 
-For 4.0.0, `@McpTool` declarations cannot publish tool icons or the
-`readOnly`, `destructive`, `idempotent`, and `openWorld` behavioral hints.
-Those values are intentionally deferred on the annotation surface until 4.1.
-When a client needs them for presentation or approval policy, declare that
-tool with `McpToolRegistration`, which supports `icons(List)` and
-`toolAnnotations(...)`, and add the registration to a programmatic endpoint.
+To publish tool icons or the `readOnly`, `destructive`, `idempotent`, and
+`openWorld` behavioral hints, declare the tool with `McpToolRegistration`.
+Set `icons(List)` and `toolAnnotations(...)` on the registration and add it
+to a programmatic endpoint. These properties are unavailable on `@McpTool`.
 Annotations on inherited methods are not MCP operations: place each MCP
 operation annotation directly on a method declared by the endpoint class.
 
 The annotation surface also derives schemas only from its documented Java
 shape family: it does not translate validation annotations into numeric,
 string, collection, or format constraints, and it does not derive UUID or
-`java.time` scalar formats. Invalid annotated shapes fail deterministically,
-but richer source-location diagnostics are deferred to 4.1. An annotated
-`@McpTool` cannot simultaneously publish a typed output schema and return an
-inline structured result with an explicit `isError` value; use the
-programmatic typed-output `inlineOperationHandler(...)` path when that
-combination is required. An annotation-native equivalent is deferred to 4.1.
+`java.time` scalar formats. Invalid annotated shapes fail schema derivation.
+To publish a typed output schema and return an inline structured result with
+an explicit `isError` value, use the programmatic typed-output
+`inlineOperationHandler(...)` API.
 
 ### Programmatic registration
 
@@ -1388,11 +1384,9 @@ declaration exposes the selected type through `getInputRequestType()`, the
 derived wire method through `getJsonRpcMethod()`, and the complete derived
 capability set through `getCapabilities()`.
 
-This multi-round input path is available on the explicitly selected MCP
-`2026-07-28` revision. Soklet 4.0.0 supports MCP
-`2026-07-28`. Soklet neither selects an automatic
-"latest" profile nor falls back to another revision. Form and URL elicitation
-are the supported client input operations on that revision.
+Select the MCP `2026-07-28` revision explicitly to use multi-round input.
+Soklet uses the selected revision throughout the exchange. Form and URL
+elicitation are the supported client input operations on that revision.
 
 Those client operations are embedded values, not standalone JSON-RPC
 requests. Soklet writes each `method`/`params` pair only inside the
@@ -3402,8 +3396,10 @@ Use lifecycle observers for request tracing and audit hooks, and metrics
 collectors for bounded counters, gauges and histograms. `McpHandlerInterceptor`
 is an application-handler hook, not a replacement for either observation API.
 
-Pair `com.soklet:soklet:4.0.0` with `com.soklet:soklet-otel:2.0.0` when using
-the official OpenTelemetry integration.
+`com.soklet:soklet-otel:2.0.0` is the supported OpenTelemetry integration for
+Soklet 4.0.0 and 4.1.0. Its POM declares core as a provided dependency.
+Declare the core version directly in your application. For the development
+build of 4.1.0, use `com.soklet:soklet:4.1.0-SNAPSHOT`.
 
 ### Request and server lifecycle
 

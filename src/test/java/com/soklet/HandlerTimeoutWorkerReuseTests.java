@@ -76,6 +76,7 @@ class HandlerTimeoutWorkerReuseTests {
 						fixture.resource.releaseB.countDown();
 						assertTrue(fixture.finishedB.await(3, TimeUnit.SECONDS));
 						assertSame(fixture.resource.workerA.get(), fixture.resource.workerB.get(), "Exercise actual pooled worker reuse");
+						assertEquals(Boolean.FALSE, fixture.interruptedOnFirstReturn.get(), "Worker must return clean before the executor can reset it");
 						assertFalse(fixture.resource.interruptedB.get(), "A's timeout must never interrupt B");
 						assertNull(fixture.timerFailure.get());
 					}
@@ -107,6 +108,7 @@ class HandlerTimeoutWorkerReuseTests {
 		final CountDownLatch finishedA = new CountDownLatch(1);
 		final CountDownLatch finishedB = new CountDownLatch(1);
 		final AtomicReference<Throwable> timerFailure = new AtomicReference<>();
+		final AtomicReference<Boolean> interruptedOnFirstReturn = new AtomicReference<>();
 		final ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
 				new ArrayBlockingQueue<>(4), runnable -> new Thread(runnable, "timeout-reuse-worker") {
 			@Override public void interrupt() {
@@ -116,7 +118,11 @@ class HandlerTimeoutWorkerReuseTests {
 				}
 				super.interrupt();
 			}
-		});
+		}) {
+			@Override protected void afterExecute(Runnable command, Throwable failure) {
+				interruptedOnFirstReturn.compareAndSet(null, Thread.currentThread().isInterrupted());
+			}
+		};
 		final DefaultSseServer sseServer;
 		final SokletConfig config;
 		Thread timeoutThread;

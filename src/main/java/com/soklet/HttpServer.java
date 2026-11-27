@@ -587,6 +587,11 @@ public interface HttpServer {
 		 * closure. Use a throwing rejection policy when executor capacity is
 		 * exhausted. Custom executor concurrency and queue
 		 * limits remain the application's responsibility.
+		 * <p>
+		 * Before a request-handler or unparsed-rejection task returns its worker to this
+		 * executor, Soklet clears any interrupt the task left pending, including one from a
+		 * handler timeout or application code. During forced shutdown it leaves the stop
+		 * interrupt pending so the executor's workers can observe it.
 		 *
 		 * @param requestHandlerExecutorServiceSupplier executor supplier, or
 		 * {@code null} for the default

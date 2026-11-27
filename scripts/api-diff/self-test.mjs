@@ -467,120 +467,123 @@ assert.throws(
   /At least one phase API include inventory is required/,
 );
 
-const phase0RemovalSet = readUtf8(resolve(
-  projectRoot,
-  'api/mcp/phase-0-incompatibilities.jsonl',
-));
-const currentRemovalSet = readUtf8(resolve(
-  projectRoot,
-  'api/mcp/current-incompatibilities.jsonl',
-));
-const mcpApiIncludeTexts = [
-  'phase-4.includes',
-  'phase-5.includes',
-  'phase-6.includes',
-  'provisional.includes',
-].map((filename) => readUtf8(resolve(projectRoot, 'api/mcp', filename)));
-assert.equal(assertCurrentMatchesPhase0WhileInventoryEmpty(
-  mcpApiIncludeTexts,
-  phase0RemovalSet,
-  currentRemovalSet,
-), false);
-assert.equal(assertCurrentMatchesPhase0WhileInventoryEmpty(
-	['# phase 4\n', '\n# phase 5\n', '', '   # provisional\n'],
-	phase0RemovalSet,
-	phase0RemovalSet,
-), true);
-assert.equal(assertCurrentMatchesPhase0WhileInventoryEmpty(
-  ['com.soklet.McpFutureType\n', '', '', ''],
-  phase0RemovalSet,
-  changed,
-), false);
+// Historical ledger checks are available locally. CI exercises the parser fixtures.
+if (!process.argv.slice(2).includes('--fixtures-only')) {
+  const phase0RemovalSet = readUtf8(resolve(
+    projectRoot,
+    'api/mcp/phase-0-incompatibilities.jsonl',
+  ));
+  const currentRemovalSet = readUtf8(resolve(
+    projectRoot,
+    'api/mcp/current-incompatibilities.jsonl',
+  ));
+  const mcpApiIncludeTexts = [
+    'phase-4.includes',
+    'phase-5.includes',
+    'phase-6.includes',
+    'provisional.includes',
+  ].map((filename) => readUtf8(resolve(projectRoot, 'api/mcp', filename)));
+  assert.equal(assertCurrentMatchesPhase0WhileInventoryEmpty(
+    mcpApiIncludeTexts,
+    phase0RemovalSet,
+    currentRemovalSet,
+  ), false);
+  assert.equal(assertCurrentMatchesPhase0WhileInventoryEmpty(
+    ['# phase 4\n', '\n# phase 5\n', '', '   # provisional\n'],
+    phase0RemovalSet,
+    phase0RemovalSet,
+  ), true);
+  assert.equal(assertCurrentMatchesPhase0WhileInventoryEmpty(
+    ['com.soklet.McpFutureType\n', '', '', ''],
+    phase0RemovalSet,
+    changed,
+  ), false);
 
-const phase0RemovalRecords = phase0RemovalSet
-  .trimEnd()
-  .split('\n')
-  .map((line) => JSON.parse(line));
-assert.equal(phase0RemovalRecords.length, 566);
-const phase0KindCounts = new Map([
-  ['class', 0],
-  ['constructor', 0],
-  ['field', 0],
-  ['method', 0],
-]);
-for (const record of phase0RemovalRecords) {
-  assert.ok(phase0KindCounts.has(record.kind), `Unexpected Phase 0 symbol kind ${record.kind}`);
-  phase0KindCounts.set(record.kind, phase0KindCounts.get(record.kind) + 1);
-}
-assert.deepEqual(Object.fromEntries(phase0KindCounts), {
-  class: 75,
-  constructor: 23,
-  field: 38,
-  method: 430,
-});
-
-const sharedHostRationaleText = readUtf8(resolve(
-  projectRoot,
-  'api/mcp/phase-0-shared-host-rationales.jsonl',
-));
-assert.doesNotThrow(() => verifySharedHostRationales(sharedHostRationaleText, phase0RemovalRecords));
-const sharedHostRationaleLines = sharedHostRationaleText.trimEnd().split('\n');
-assert.throws(
-  () => verifySharedHostRationales(`${sharedHostRationaleLines.slice(1).join('\n')}\n`, phase0RemovalRecords),
-  /exactly 60 rows/,
-);
-assert.throws(
-  () => verifySharedHostRationales(`${sharedHostRationaleLines.join('\n')}\n` +
-    '{"id":"M:com/soklet/Zzz#legacy()V","rationale":"Unexpected ownership expansion must fail closed during review."}\n',
-  phase0RemovalRecords),
-  /exactly 60 rows/,
-);
-const duplicateSharedHostRationaleLines = [...sharedHostRationaleLines];
-duplicateSharedHostRationaleLines[1] = duplicateSharedHostRationaleLines[0];
-assert.throws(
-  () => verifySharedHostRationales(`${duplicateSharedHostRationaleLines.join('\n')}\n`, phase0RemovalRecords),
-  /Duplicate shared-host rationale ID/,
-);
-const blankSharedHostRationale = JSON.parse(sharedHostRationaleLines[0]);
-blankSharedHostRationale.rationale = '';
-assert.throws(
-  () => verifySharedHostRationales(
-    `${[JSON.stringify(blankSharedHostRationale), ...sharedHostRationaleLines.slice(1)].join('\n')}\n`,
-    phase0RemovalRecords,
-  ),
-  /must be nonblank and specific/,
-);
-assert.throws(
-  () => verifySharedHostRationales(`${[...sharedHostRationaleLines].reverse().join('\n')}\n`,
-    phase0RemovalRecords),
-  /not in canonical bytewise ID order/,
-);
-
-const directRemovalByKind = new Map([
-  ['class', { type: 'CLASS_REMOVED', site: 'class' }],
-  ['constructor', { type: 'CONSTRUCTOR_REMOVED', site: 'constructor' }],
-  ['field', { type: 'FIELD_REMOVED', site: 'field' }],
-  ['method', { type: 'METHOD_REMOVED', site: 'method' }],
-]);
-const compatibleDirectRemovals = [];
-for (const record of phase0RemovalRecords) {
-  for (const change of record.changes) {
-    if (!change.binaryCompatible || !change.sourceCompatible) continue;
-    const expected = directRemovalByKind.get(record.kind);
-    assert.deepEqual(
-      { type: change.type, site: change.site },
-      expected,
-      `Compatible Phase 0 change on ${record.id} is not its direct symbol removal`,
-    );
-    compatibleDirectRemovals.push(record.id);
+  const phase0RemovalRecords = phase0RemovalSet
+    .trimEnd()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  assert.equal(phase0RemovalRecords.length, 566);
+  const phase0KindCounts = new Map([
+    ['class', 0],
+    ['constructor', 0],
+    ['field', 0],
+    ['method', 0],
+  ]);
+  for (const record of phase0RemovalRecords) {
+    assert.ok(phase0KindCounts.has(record.kind), `Unexpected Phase 0 symbol kind ${record.kind}`);
+    phase0KindCounts.set(record.kind, phase0KindCounts.get(record.kind) + 1);
   }
+  assert.deepEqual(Object.fromEntries(phase0KindCounts), {
+    class: 75,
+    constructor: 23,
+    field: 38,
+    method: 430,
+  });
+
+  const sharedHostRationaleText = readUtf8(resolve(
+    projectRoot,
+    'api/mcp/phase-0-shared-host-rationales.jsonl',
+  ));
+  assert.doesNotThrow(() => verifySharedHostRationales(sharedHostRationaleText, phase0RemovalRecords));
+  const sharedHostRationaleLines = sharedHostRationaleText.trimEnd().split('\n');
+  assert.throws(
+    () => verifySharedHostRationales(`${sharedHostRationaleLines.slice(1).join('\n')}\n`, phase0RemovalRecords),
+    /exactly 60 rows/,
+  );
+  assert.throws(
+    () => verifySharedHostRationales(`${sharedHostRationaleLines.join('\n')}\n` +
+      '{"id":"M:com/soklet/Zzz#legacy()V","rationale":"Unexpected ownership expansion must fail closed during review."}\n',
+    phase0RemovalRecords),
+    /exactly 60 rows/,
+  );
+  const duplicateSharedHostRationaleLines = [...sharedHostRationaleLines];
+  duplicateSharedHostRationaleLines[1] = duplicateSharedHostRationaleLines[0];
+  assert.throws(
+    () => verifySharedHostRationales(`${duplicateSharedHostRationaleLines.join('\n')}\n`, phase0RemovalRecords),
+    /Duplicate shared-host rationale ID/,
+  );
+  const blankSharedHostRationale = JSON.parse(sharedHostRationaleLines[0]);
+  blankSharedHostRationale.rationale = '';
+  assert.throws(
+    () => verifySharedHostRationales(
+      `${[JSON.stringify(blankSharedHostRationale), ...sharedHostRationaleLines.slice(1)].join('\n')}\n`,
+      phase0RemovalRecords,
+    ),
+    /must be nonblank and specific/,
+  );
+  assert.throws(
+    () => verifySharedHostRationales(`${[...sharedHostRationaleLines].reverse().join('\n')}\n`,
+      phase0RemovalRecords),
+    /not in canonical bytewise ID order/,
+  );
+
+  const directRemovalByKind = new Map([
+    ['class', { type: 'CLASS_REMOVED', site: 'class' }],
+    ['constructor', { type: 'CONSTRUCTOR_REMOVED', site: 'constructor' }],
+    ['field', { type: 'FIELD_REMOVED', site: 'field' }],
+    ['method', { type: 'METHOD_REMOVED', site: 'method' }],
+  ]);
+  const compatibleDirectRemovals = [];
+  for (const record of phase0RemovalRecords) {
+    for (const change of record.changes) {
+      if (!change.binaryCompatible || !change.sourceCompatible) continue;
+      const expected = directRemovalByKind.get(record.kind);
+      assert.deepEqual(
+        { type: change.type, site: change.site },
+        expected,
+        `Compatible Phase 0 change on ${record.id} is not its direct symbol removal`,
+      );
+      compatibleDirectRemovals.push(record.id);
+    }
+  }
+  assert.deepEqual(compatibleDirectRemovals, [
+    'M:com/soklet/McpRequestResult$ResponseCompleted#getHttpRequestResult()Lcom/soklet/HttpRequestResult;',
+    'M:com/soklet/McpRequestResult$StreamOpened#getHttpRequestResult()Lcom/soklet/HttpRequestResult;',
+    'M:com/soklet/Soklet#handleMcpRequest(Lcom/soklet/Request;Ljava/util/function/Consumer;)V',
+    'M:com/soklet/Soklet#handleSimulatedMcpStreamDisconnect(Lcom/soklet/Request;Ljava/lang/String;)V',
+  ]);
 }
-assert.deepEqual(compatibleDirectRemovals, [
-  'M:com/soklet/McpRequestResult$ResponseCompleted#getHttpRequestResult()Lcom/soklet/HttpRequestResult;',
-  'M:com/soklet/McpRequestResult$StreamOpened#getHttpRequestResult()Lcom/soklet/HttpRequestResult;',
-  'M:com/soklet/Soklet#handleMcpRequest(Lcom/soklet/Request;Ljava/util/function/Consumer;)V',
-  'M:com/soklet/Soklet#handleSimulatedMcpStreamDisconnect(Lcom/soklet/Request;Ljava/lang/String;)V',
-]);
 
 assert.throws(
   () => verifyReviewedSet(removalsXml, ''),

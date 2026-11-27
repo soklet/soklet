@@ -23,10 +23,10 @@ on:
         type: string
         default: feature/mcp-v2
       toystore_ref:
-        description: Git ref for ToyStore
+        description: Git ref containing the ToyStore SSE broadcast port
         required: false
         type: string
-        default: feature/mcp-v2
+        default: feature/soklet-4.1
       barebones_ref:
         description: Git ref for barebones
         required: false
@@ -74,8 +74,16 @@ jobs:
           cache: maven
 
       - name: Run functional verification
+        id: candidate
         shell: bash
-        run: scripts/validate-release-candidate.sh | tee "${RUNNER_TEMP}/build-verification.log"
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$BUILD_JDK" != 21 ]]; then args+=(--compatibility); fi
+          scripts/validate-release-candidate.sh "${args[@]}" | tee "${RUNNER_TEMP}/build-verification.log"
+          printf 'version=%s\n' "$(sh scripts/soklet-version.sh)" >> "$GITHUB_OUTPUT"
+        env:
+          BUILD_JDK: ${{ matrix.jdk }}
 
       - name: Retain build log
         if: always()
@@ -108,9 +116,9 @@ jobs:
           retention-days: 30
           path: |
             pom.xml
-            target/soklet-4.0.0.jar
-            target/soklet-4.0.0-sources.jar
-            target/soklet-4.0.0-javadoc.jar
+            target/soklet-${{ steps.candidate.outputs.version }}.jar
+            target/soklet-${{ steps.candidate.outputs.version }}-sources.jar
+            target/soklet-${{ steps.candidate.outputs.version }}-javadoc.jar
             target/build-verification.log
 
   sibling-projects:
@@ -154,7 +162,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: soklet/toystore-app
-          ref: ${{ inputs.toystore_ref || 'feature/mcp-v2' }}
+          ref: ${{ inputs.toystore_ref || 'feature/soklet-4.1' }}
           persist-credentials: false
           path: toystore-app
 
@@ -193,7 +201,8 @@ jobs:
       - name: Check sibling builds and barebones HTTP behavior
         run: >-
           node soklet/scripts/verify-sibling-projects.mjs
-          publication-inputs/target/soklet-4.0.0.jar --workspace "${GITHUB_WORKSPACE}"
+          "publication-inputs/target/soklet-$(sh soklet/scripts/soklet-version.sh publication-inputs/pom.xml).jar"
+          --workspace "${GITHUB_WORKSPACE}"
 
   sdk-interoperability:
     name: TypeScript and Go MCP interoperability
@@ -232,4 +241,4 @@ jobs:
       - name: Check real SDK roundtrips
         run: >-
           node scripts/verify-mcp-interoperability.mjs
-          publication-inputs/target/soklet-4.0.0.jar
+          "publication-inputs/target/soklet-$(sh scripts/soklet-version.sh publication-inputs/pom.xml).jar"

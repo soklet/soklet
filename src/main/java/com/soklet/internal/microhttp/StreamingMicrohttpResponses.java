@@ -25,6 +25,7 @@ import com.soklet.StreamingResponseBody;
 import com.soklet.StreamingResponseCanceledException;
 import com.soklet.internal.streaming.ManagedResponseStream;
 import com.soklet.internal.streaming.PublisherResponseStream;
+import com.soklet.internal.streaming.StreamProducerFailures;
 import com.soklet.internal.streaming.StateChangeWaiters;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
@@ -46,7 +47,6 @@ import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
@@ -614,8 +614,8 @@ public final class StreamingMicrohttpResponses {
 				failProducer(t);
 				StreamTerminationReason electedReason = this.cancelationToken.getCancelationReason().orElse(null);
 				if (electedReason != null && electedReason != StreamTerminationReason.PRODUCER_FAILED) {
-					Throwable evidence = competingProducerFailure(t,
-							this.cancelationToken.getCancelationCause().orElse(null), new IdentityHashMap<>());
+					Throwable evidence = StreamProducerFailures.competingFailure(t,
+							this.cancelationToken.getCancelationCause().orElse(null), StreamingResponseCanceledException.class);
 					if (evidence != null && this.reservation != null)
 						this.reservation.reportProducerFailure(evidence);
 				}
@@ -645,69 +645,6 @@ public final class StreamingMicrohttpResponses {
 			}
 		}
 
-		@Nullable
-		private static Throwable competingProducerFailure(@NonNull Throwable throwable, @Nullable Throwable electedCause,
-				@NonNull IdentityHashMap<@NonNull Throwable, @NonNull Boolean> visited) {
-			ArrayDeque<Throwable> pending = new ArrayDeque<>();
-			pending.add(throwable);
-			int remaining = 64;
-			while (!pending.isEmpty() && remaining-- > 0) {
-				Throwable current = pending.removeFirst();
-				if (sameInstance(current, electedCause) || visited.put(current, Boolean.TRUE) != null)
-					continue;
-				if (!hasRoutineCancelationCause(current))
-					return current;
-				// Managed lexical scopes preserve a later body failure as suppression
-				// on the elected cancellation. The wrapper is routine exit evidence.
-				for (Throwable suppressed : current.getSuppressed()) {
-					if (remaining-- <= 0)
-						return null;
-					if (!visited.containsKey(suppressed))
-						pending.addLast(suppressed);
-				}
-			}
-			return null;
-		}
-
-		private static boolean hasRoutineCancelationCause(@NonNull Throwable throwable) {
-			IdentityHashMap<Throwable, Boolean> visited = new IdentityHashMap<>();
-			int remaining = 64;
-			for (Throwable cause = throwable; cause != null && visited.put(cause, Boolean.TRUE) == null;
-					 cause = cause.getCause()) {
-				if (remaining-- <= 0)
-					return true; // Beyond the evidence budget, independence cannot be established.
-				if (cause instanceof InterruptedException || cause instanceof java.io.InterruptedIOException
-						|| cause instanceof java.nio.channels.ClosedByInterruptException
-						|| isInterruptedClassicSocketOperation(cause)
-						|| cause instanceof StreamingResponseCanceledException)
-					return true;
-			}
-			return false;
-		}
-
-		private static boolean isInterruptedClassicSocketOperation(@NonNull Throwable cause) {
-			if (!(cause instanceof java.net.SocketException) || !Thread.currentThread().isInterrupted())
-				return false;
-			// On virtual threads the JDK Socket facade translates its interrupted IO
-			// into a SocketException without preserving the InterruptedIOException.
-			// Recognize that throwing boundary, not OS text or arbitrary socket failures.
-			StackTraceElement[] frames = cause.getStackTrace();
-			if (frames.length == 0)
-				return false;
-			StackTraceElement origin = frames[0];
-			// Unlike the stream facades, connect also throws unrelated socket errors
-			// from these methods. Require the JDK's own interruption translation, not
-			// arbitrary OS error text, before treating that connect failure as routine.
-			if ("java.base".equals(origin.getModuleName()) && origin.getMethodName().equals("connect")
-					&& "Closed by interrupt".equals(cause.getMessage())
-					&& (origin.getClassName().equals("java.net.Socket")
-							|| origin.getClassName().equals("sun.nio.ch.NioSocketImpl")))
-				return true;
-			return (origin.getClassName().equals("java.net.Socket$SocketInputStream")
-					&& (origin.getMethodName().equals("read") || origin.getMethodName().equals("implRead")))
-					|| (origin.getClassName().equals("java.net.Socket$SocketOutputStream")
-						&& (origin.getMethodName().equals("write") || origin.getMethodName().equals("implWrite")));
-		}
 
 		private void reportCleanupFailure(@NonNull Throwable throwable) {
 			if (this.reservation != null)

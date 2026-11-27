@@ -1,18 +1,15 @@
 #!/usr/bin/env node
 
+import { isMainModule, visitJarEntries } from './soklet-artifact.mjs';
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { delimiter, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 const MAXIMUM_REPORT_BYTES = 16 * 1024 * 1024;
 const COUNT_NAMES = ['tests', 'errors', 'skipped', 'failures'];
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const SOKLET_CORE_MARKER = 'com/soklet/Soklet.class';
 const JAR_MANIFEST = 'META-INF/MANIFEST.MF';
-const ZIP_END_SIGNATURE = 0x06054b50;
-const ZIP_CENTRAL_SIGNATURE = 0x02014b50;
-const ZIP_LOCAL_SIGNATURE = 0x04034b50;
 
 function fail(message) {
   throw new Error(message);
@@ -42,18 +39,6 @@ function decodeXmlAttribute(value, fileName) {
   return decoded;
 }
 
-function findEndOfCentralDirectory(bytes, fileName) {
-  const minimumOffset = Math.max(0, bytes.length - 65_557);
-  for (let offset = bytes.length - 22; offset >= minimumOffset; offset -= 1) {
-    if (bytes.readUInt32LE(offset) !== ZIP_END_SIGNATURE)
-      continue;
-    const commentLength = bytes.readUInt16LE(offset + 20);
-    if (offset + 22 + commentLength === bytes.length)
-      return offset;
-  }
-  fail(`${fileName} is not a valid non-ZIP64 JAR: end record is missing`);
-}
-
 function inspectJar(path, fileName, cache) {
   const absolutePath = resolve(path);
   const cached = cache.get(absolutePath);
@@ -70,81 +55,12 @@ function inspectJar(path, fileName, cache) {
     fail(`${fileName} classpath JAR is not a regular file: ${absolutePath}`);
 
   const bytes = readFileSync(absolutePath);
-  if (bytes.length < 22)
-    fail(`${fileName} classpath JAR is too small to be valid: ${absolutePath}`);
-
-  let endOffset;
-  try {
-    endOffset = findEndOfCentralDirectory(bytes, fileName);
-  } catch (error) {
-    if (error instanceof RangeError)
-      fail(`${fileName} classpath JAR is structurally invalid: ${absolutePath}`);
-    throw error;
-  }
-
-  const disk = bytes.readUInt16LE(endOffset + 4);
-  const centralDisk = bytes.readUInt16LE(endOffset + 6);
-  const diskEntries = bytes.readUInt16LE(endOffset + 8);
-  const entryCount = bytes.readUInt16LE(endOffset + 10);
-  const centralSize = bytes.readUInt32LE(endOffset + 12);
-  const centralOffset = bytes.readUInt32LE(endOffset + 16);
-  if (disk !== 0 || centralDisk !== 0 || diskEntries !== entryCount
-      || entryCount === 0 || entryCount === 0xffff
-      || centralSize === 0xffffffff || centralOffset === 0xffffffff
-      || centralOffset + centralSize !== endOffset) {
-    fail(`${fileName} classpath JAR has an unsupported or invalid central directory: ${absolutePath}`);
-  }
-
-  let cursor = centralOffset;
   let markerCount = 0;
   let manifestCount = 0;
-  try {
-    for (let index = 0; index < entryCount; index += 1) {
-      if (cursor + 46 > endOffset || bytes.readUInt32LE(cursor) !== ZIP_CENTRAL_SIGNATURE)
-        fail(`${fileName} classpath JAR has an invalid central entry: ${absolutePath}`);
-      const flags = bytes.readUInt16LE(cursor + 8);
-      const method = bytes.readUInt16LE(cursor + 10);
-      const compressedSize = bytes.readUInt32LE(cursor + 20);
-      const nameLength = bytes.readUInt16LE(cursor + 28);
-      const extraLength = bytes.readUInt16LE(cursor + 30);
-      const commentLength = bytes.readUInt16LE(cursor + 32);
-      const localOffset = bytes.readUInt32LE(cursor + 42);
-      const nextCursor = cursor + 46 + nameLength + extraLength + commentLength;
-      if ((flags & 0x0001) !== 0 || (method !== 0 && method !== 8)
-          || nextCursor > endOffset || localOffset + 30 > centralOffset
-          || bytes.readUInt32LE(localOffset) !== ZIP_LOCAL_SIGNATURE) {
-        fail(`${fileName} classpath JAR has an invalid or unsupported entry: ${absolutePath}`);
-      }
-      const localFlags = bytes.readUInt16LE(localOffset + 6);
-      const localMethod = bytes.readUInt16LE(localOffset + 8);
-      const localNameLength = bytes.readUInt16LE(localOffset + 26);
-      const localExtraLength = bytes.readUInt16LE(localOffset + 28);
-      const localDataOffset = localOffset + 30 + localNameLength + localExtraLength;
-      const centralName = bytes.subarray(cursor + 46, cursor + 46 + nameLength);
-      const localName = bytes.subarray(
-        localOffset + 30,
-        localOffset + 30 + localNameLength,
-      );
-      if (localFlags !== flags || localMethod !== method
-          || !centralName.equals(localName)
-          || localDataOffset + compressedSize > centralOffset) {
-        fail(`${fileName} classpath JAR local entry does not match its central entry: ${absolutePath}`);
-      }
-      const entryName = centralName.toString('utf8');
-      if (entryName === SOKLET_CORE_MARKER)
-        markerCount += 1;
-      if (entryName === JAR_MANIFEST)
-        manifestCount += 1;
-      cursor = nextCursor;
-    }
-  } catch (error) {
-    if (error instanceof RangeError)
-      fail(`${fileName} classpath JAR is structurally invalid: ${absolutePath}`);
-    throw error;
-  }
-  if (cursor !== endOffset)
-    fail(`${fileName} classpath JAR central directory size is inconsistent: ${absolutePath}`);
-
+  visitJarEntries(bytes, `${fileName} classpath JAR at ${absolutePath}`, name => {
+    if (name === SOKLET_CORE_MARKER) markerCount++;
+    if (name === JAR_MANIFEST) manifestCount++;
+  });
   const result = Object.freeze({
     markerCount,
     manifestCount,
@@ -359,8 +275,7 @@ function main(args) {
   );
 }
 
-if (process.argv[1] !== undefined
-    && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   try {
     main(process.argv.slice(2));
   } catch (error) {

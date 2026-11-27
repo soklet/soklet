@@ -69,6 +69,62 @@ class UnparsedRequestTransportTests {
 					.build();
 
 	@Test
+	void aTimedOutUnparsedResponseLeavesItsWorkerReadyForTheNextTask() throws Exception {
+		HoldingExecutorService executor = new HoldingExecutorService();
+		TimeoutScheduler scheduler = new TimeoutScheduler(Thread.ofPlatform().daemon().factory());
+		CountDownLatch release = new CountDownLatch(1);
+		AtomicBoolean interruptedByTimeout = new AtomicBoolean();
+		AtomicInteger fallbackResponses = new AtomicInteger();
+		try {
+			LifecycleObserver observer = new LifecycleObserver() {
+				@Override public void didRejectUnparsedRequest(@NonNull UnparsedRequest request) {
+					try {
+						release.await();
+					} catch (InterruptedException timeout) {
+						interruptedByTimeout.set(true);
+						Thread.currentThread().interrupt();
+					}
+				}
+			};
+			Assertions.assertTrue(UnparsedRequestResponseSupport.submit(executor, scheduler, Duration.ofSeconds(1),
+					() -> UnparsedRequest.withServerTypeAndReason(ServerType.SSE, UnparsedRequestReason.REQUEST_READ_TIMEOUT).build(),
+					null, observer, event -> {}, response -> {
+						if (response == null) fallbackResponses.incrementAndGet();
+					}, () -> {}));
+			Future<Boolean> next = executor.submit(() -> Thread.currentThread().isInterrupted());
+			// Run consecutive tasks on one worker without changing its interrupt status between tasks.
+			Thread.ofPlatform().daemon().start(() -> executor.commands.forEach(Runnable::run));
+			Assertions.assertFalse(next.get(5, TimeUnit.SECONDS), "The next task inherited the response timeout interrupt");
+			Assertions.assertTrue(interruptedByTimeout.get());
+			Assertions.assertEquals(1, fallbackResponses.get());
+		} finally {
+			release.countDown();
+			executor.shutdown();
+			scheduler.shutdownNow();
+			Assertions.assertTrue(scheduler.awaitTermination(3, TimeUnit.SECONDS));
+		}
+	}
+
+	@Test
+	void rejectedInlineUnparsedSubmissionPreservesTheCallersInterrupt() throws Exception {
+		TimeoutScheduler scheduler = new TimeoutScheduler(Thread.ofPlatform().daemon().factory());
+		try (ExecutorService inline = new DirectExecutorService()) {
+			Thread.currentThread().interrupt();
+			try {
+				Assertions.assertFalse(UnparsedRequestResponseSupport.submit(inline, scheduler, Duration.ofSeconds(30),
+						() -> Assertions.fail("An inline request supplier cannot run"), null, LifecycleObserver.defaultInstance(),
+						event -> {}, response -> {}, () -> {}));
+				Assertions.assertTrue(Thread.currentThread().isInterrupted());
+			} finally {
+				Thread.interrupted();
+			}
+		} finally {
+			scheduler.shutdownNow();
+			Assertions.assertTrue(scheduler.awaitTermination(3, TimeUnit.SECONDS));
+		}
+	}
+
+	@Test
 	void directlySerializedUnparsedResponsesAddDateAndPreserveExplicitDate() throws Exception {
 		String explicitDate = "Thu, 01 Jan 1970 00:00:00 GMT";
 		for (boolean explicit : List.of(false, true)) {

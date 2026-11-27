@@ -66,7 +66,8 @@ public enum StreamTerminationReason {
 	 */
 	CLEANUP_TIMEOUT,
 	/**
-	 * Producer code intentionally aborted the stream.
+	 * Application code intentionally canceled the stream, including through
+	 * {@link SseServer#terminateConnections(java.util.function.Predicate)}.
 	 */
 	APPLICATION_CANCELED,
 	/**

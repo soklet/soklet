@@ -259,10 +259,10 @@ public class SseTests {
 	}
 
 	@Test
-	public void targetedSimulatorBroadcastsUnwrapAbsentClientContext() {
+	public void targetedSimulatorBroadcastsCanGroupAConnectionWithoutClientContext() {
 		AtomicReference<SseServer> capturedServer = new AtomicReference<>();
-		AtomicReference<Object> eventContext = new AtomicReference<>(new Object());
-		AtomicReference<Object> commentContext = new AtomicReference<>(new Object());
+		AtomicReference<Optional<Object>> eventContext = new AtomicReference<>();
+		AtomicReference<Optional<Object>> commentContext = new AtomicReference<>();
 		List<SseEvent> events = new ArrayList<>();
 		List<SseComment> comments = new ArrayList<>();
 
@@ -279,18 +279,18 @@ public class SseTests {
 			SseBroadcaster broadcaster = capturedServer.get().acquireBroadcaster(
 					ResourcePath.fromPath("/sse")).orElseThrow();
 
-			broadcaster.broadcastEvent(context -> {
-				eventContext.set(context);
-				return "event-key";
+			broadcaster.broadcastEventBy(connection -> {
+				eventContext.set(connection.getClientContext());
+				return Optional.of("event-key");
 			}, key -> SseEvent.withData(key).build());
-			broadcaster.broadcastComment(context -> {
-				commentContext.set(context);
-				return "comment-key";
+			broadcaster.broadcastCommentBy(connection -> {
+				commentContext.set(connection.getClientContext());
+				return Optional.of("comment-key");
 			}, SseComment::fromComment);
 		});
 
-		Assertions.assertNull(eventContext.get());
-		Assertions.assertNull(commentContext.get());
+		Assertions.assertEquals(Optional.empty(), eventContext.get());
+		Assertions.assertEquals(Optional.empty(), commentContext.get());
 		Assertions.assertEquals("event-key",
 				events.get(0).getData().orElseThrow());
 		Assertions.assertEquals("comment-key",
@@ -1458,9 +1458,11 @@ public class SseTests {
 			ResourceMethod method = resolver.resourceMethodForRequest(request, ServerType.SSE).orElseThrow();
 			Class<?> connectionClass = Class.forName("com.soklet.DefaultSseServer$DefaultSseConnection");
 			Constructor<?> constructor = connectionClass.getDeclaredConstructor(Request.class, ResourceMethod.class,
-					Object.class, Integer.class, SocketChannel.class, StreamLifecycleCoordinator.Reservation.class);
+					Object.class, Integer.class, SocketChannel.class, StreamLifecycleCoordinator.Reservation.class,
+					SseTerminationRegistry.class);
 			constructor.setAccessible(true);
-			Object connection = constructor.newInstance(request, method, null, 4, channel, coordinator.tryReserve());
+			Object connection = constructor.newInstance(request, method, null, 4, channel, coordinator.tryReserve(),
+					new SseTerminationRegistry(ignored -> {}));
 			if (monitorClose) {
 				Method monitor = DefaultSseServer.class.getDeclaredMethod("monitorClientDisconnect", connectionClass);
 				monitor.setAccessible(true);
@@ -1560,9 +1562,10 @@ public class SseTests {
 				ResourceMethod.class,
 				Object.class,
 				Integer.class,
-				SocketChannel.class, StreamLifecycleCoordinator.Reservation.class);
+				SocketChannel.class, StreamLifecycleCoordinator.Reservation.class, SseTerminationRegistry.class);
 		connectionConstructor.setAccessible(true);
-		Object connection = connectionConstructor.newInstance(request, resourceMethod, null, 4, socketChannel, coordinator.tryReserve());
+		Object connection = connectionConstructor.newInstance(request, resourceMethod, null, 4, socketChannel,
+				coordinator.tryReserve(), new SseTerminationRegistry(ignored -> {}));
 
 		Method registerMethod = DefaultSseServer.class.getDeclaredMethod(
 				"registerConnectionWithBroadcaster",
@@ -3510,9 +3513,9 @@ public class SseTests {
 		requestReaderExecutorServiceField.set(server, requestReaderExecutorService);
 
 		Class<?> handshakeContextClass = Class.forName("com.soklet.DefaultSseServer$HandshakeContext");
-		Constructor<?> constructor = handshakeContextClass.getDeclaredConstructor(InetSocketAddress.class);
+		Constructor<?> constructor = handshakeContextClass.getDeclaredConstructor(Runnable.class);
 		constructor.setAccessible(true);
-		Object handshakeContext = constructor.newInstance((InetSocketAddress) null);
+		Object handshakeContext = constructor.newInstance((Runnable) Thread::interrupted);
 
 		Method method = DefaultSseServer.class.getDeclaredMethod("handleClientSocketChannel",
 				SocketChannel.class,
@@ -3993,9 +3996,9 @@ public class SseTests {
 		Class<?> contextClass = Class.forName(
 				"com.soklet.DefaultSseServer$HandshakeContext");
 		Constructor<?> contextConstructor = contextClass
-				.getDeclaredConstructor(InetSocketAddress.class);
+				.getDeclaredConstructor(Runnable.class);
 		contextConstructor.setAccessible(true);
-		Object context = contextConstructor.newInstance((InetSocketAddress) null);
+		Object context = contextConstructor.newInstance((Runnable) Thread::interrupted);
 
 		Class<?> ownerClass = Class.forName(
 				"com.soklet.DefaultSseServer$HandshakeResponseOwner");
@@ -4039,9 +4042,9 @@ public class SseTests {
 		Class<?> contextClass = Class.forName(
 				"com.soklet.DefaultSseServer$HandshakeContext");
 		Constructor<?> contextConstructor = contextClass
-				.getDeclaredConstructor(InetSocketAddress.class);
+				.getDeclaredConstructor(Runnable.class);
 		contextConstructor.setAccessible(true);
-		Object context = contextConstructor.newInstance((InetSocketAddress) null);
+		Object context = contextConstructor.newInstance((Runnable) Thread::interrupted);
 
 		Class<?> ownerClass = Class.forName(
 				"com.soklet.DefaultSseServer$HandshakeResponseOwner");

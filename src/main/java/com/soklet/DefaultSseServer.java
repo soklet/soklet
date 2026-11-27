@@ -87,6 +87,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -284,8 +285,13 @@ final class DefaultSseServer implements SseServer {
 		private final AtomicReference<@Nullable ResourceMethod> resourceMethodRef;
 		@NonNull
 		private final AtomicReference<@Nullable InetSocketAddress> remoteAddressRef;
+		private final @NonNull AtomicReference<SseTerminationRegistry.@Nullable Handshake> terminationHandshake =
+				new AtomicReference<>();
 
-		private HandshakeContext(@Nullable InetSocketAddress remoteAddress) {
+		private final @NonNull Runnable clearHandlerTaskInterrupt;
+
+		private HandshakeContext(@NonNull Runnable clearHandlerTaskInterrupt) {
+			this.clearHandlerTaskInterrupt = requireNonNull(clearHandlerTaskInterrupt);
 			this.deadlineLock = new Object();
 			this.channelLock = new ReentrantLock();
 			this.handshakeResponseOwner = new AtomicReference<>(HandshakeResponseOwner.UNCLAIMED);
@@ -296,7 +302,7 @@ final class DefaultSseServer implements SseServer {
 			this.handlerThreadLock = new Object();
 			this.requestRef = new AtomicReference<>();
 			this.resourceMethodRef = new AtomicReference<>();
-			this.remoteAddressRef = new AtomicReference<>(remoteAddress);
+			this.remoteAddressRef = new AtomicReference<>();
 		}
 	}
 
@@ -337,6 +343,7 @@ final class DefaultSseServer implements SseServer {
 	@NonNull
 	private final ConcurrentHashMap<@NonNull SocketChannel,
 			@NonNull SseHandshakeAdmission> activeHandshakes;
+	private final @NonNull SseTerminationRegistry terminationRegistry = new SseTerminationRegistry(this::safelyLog);
 	@NonNull
 	private final AtomicInteger activeConnectionCount;
 	@NonNull
@@ -402,6 +409,7 @@ final class DefaultSseServer implements SseServer {
 	private RequestHandler requestHandler;
 	@NonNull
 	private volatile LifecycleObserver lifecycleObserver = LifecycleObserver.defaultInstance();
+	private volatile @NonNull List<@NonNull LifecycleObserver> lifecycleObservers = List.of(this.lifecycleObserver);
 	@Nullable
 	private MetricsCollector metricsCollector;
 	@Nullable
@@ -488,138 +496,108 @@ final class DefaultSseServer implements SseServer {
 
 		@Override
 		public void broadcastEvent(@NonNull SseEvent sseEvent) {
-			requireNonNull(sseEvent);
-
-			DefaultSseConnection.PreSerializedPayload preSerializedPayload = preSerializeSseEvent(sseEvent);
-
-			// We can broadcast from the current thread because putting elements onto blocking queues is reasonably fast.
-			// The blocking queues are consumed by separate per-socket-channel threads
-			int attempted = 0;
-			int enqueued = 0;
-			int dropped = 0;
-
-			for (DefaultSseConnection sseConnection : getSseConnections()) {
-				attempted++;
-				if (enqueuePreSerializedPayload(this, sseConnection, preSerializedPayload, getBackpressureHandler()))
-					enqueued++;
-				else
-					dropped++;
-			}
-
-			recordBroadcastOutcome(attempted, enqueued, dropped, null);
+			broadcast(preSerializeSseEvent(requireNonNull(sseEvent)), null);
 		}
 
 		@Override
 		public void broadcastComment(@NonNull SseComment sseComment) {
-			requireNonNull(sseComment);
+			broadcast(preSerializeSseComment(requireNonNull(sseComment)), sseComment.getCommentType());
+		}
 
-			DefaultSseConnection.PreSerializedPayload preSerializedPayload = preSerializeSseComment(sseComment);
-
-			// We can broadcast from the current thread because putting elements onto blocking queues is reasonably fast.
-			// The blocking queues are consumed by separate per-socket-channel threads
-			int attempted = 0;
-			int enqueued = 0;
-			int dropped = 0;
-
-			for (DefaultSseConnection sseConnection : getSseConnections()) {
-				attempted++;
-				if (enqueuePreSerializedPayload(this, sseConnection, preSerializedPayload, getBackpressureHandler()))
-					enqueued++;
-				else
-					dropped++;
+		private void broadcast(DefaultSseConnection.@NonNull PreSerializedPayload payload,
+				SseComment.@Nullable CommentType commentType) {
+			BroadcastCounts counts = new BroadcastCounts();
+			for (DefaultSseConnection connection : getSseConnections()) {
+				if (connection.lifecycle.isOpen())
+					enqueueForBroadcast(connection, payload, counts);
 			}
-
-			recordBroadcastOutcome(attempted, enqueued, dropped, sseComment.getCommentType());
+			recordBroadcastOutcome(counts, commentType);
 		}
 
 		@Override
-		public <T> void broadcastEvent(@NonNull Function<@Nullable Object, @Nullable T> keySelector,
-																	 @NonNull Function<@Nullable T, @NonNull SseEvent> eventProvider) {
-			requireNonNull(keySelector);
+		public <T> void broadcastEventBy(
+				@NonNull Function<? super @NonNull SseConnection, ? extends @NonNull Optional<? extends @NonNull T>> keySelector,
+				@NonNull Function<? super @NonNull T, ? extends @NonNull SseEvent> eventProvider) {
 			requireNonNull(eventProvider);
-
-			Map<T, SseBroadcastPayload<DefaultSseConnection.PreSerializedPayload>> payloadCache = new HashMap<>();
-			int attempted = 0;
-			int enqueued = 0;
-			int dropped = 0;
-
-			for (DefaultSseConnection connection : getSseConnections()) {
-				Object clientContext = connection.getClientContext().orElse(null);
-
-				try {
-					// Ask client code to generate a key given the context object
-					T key = keySelector.apply(clientContext);
-
-					SseBroadcastPayload<DefaultSseConnection.PreSerializedPayload> generation = payloadCache.computeIfAbsent(key,
-							cacheKey -> SseBroadcastPayload.fromSupplier(() -> preSerializeSseEvent(eventProvider.apply(cacheKey))));
-					DefaultSseConnection.PreSerializedPayload preSerializedPayload = generation.getPayload();
-					if (preSerializedPayload == null) {
-						generation.recordFailedClient();
-						continue;
-					}
-					attempted++;
-					if (enqueuePreSerializedPayload(this, connection, preSerializedPayload, getBackpressureHandler()))
-						enqueued++;
-					else
-						dropped++;
-				} catch (Throwable t) {
-					this.getLogEventConsumer().accept(LogEvent.with(LogEventType.SSE_SERVER_BROADCAST_GENERATION_FAILED,
-									format("Failed to generate Server-Sent-Event for connection on %s", getResourcePath()))
-							.throwable(t)
-							.build());
-				}
-			}
-
-			payloadCache.values().forEach(generation -> logGenerationFailure(generation, false));
-			recordBroadcastOutcome(attempted, enqueued, dropped, null);
+			broadcastBy(requireNonNull(keySelector), key -> preSerializeSseEvent(eventProvider.apply(key)), false);
 		}
 
 		@Override
-		public <T> void broadcastComment(@NonNull Function<@Nullable Object, @Nullable T> keySelector,
-																		 @NonNull Function<@Nullable T, @NonNull SseComment> commentProvider) {
-			requireNonNull(keySelector);
+		public <T> void broadcastCommentBy(
+				@NonNull Function<? super @NonNull SseConnection, ? extends @NonNull Optional<? extends @NonNull T>> keySelector,
+				@NonNull Function<? super @NonNull T, ? extends @NonNull SseComment> commentProvider) {
 			requireNonNull(commentProvider);
+			broadcastBy(requireNonNull(keySelector), key -> preSerializeSseComment(commentProvider.apply(key)), true);
+		}
 
-			Map<T, SseBroadcastPayload<DefaultSseConnection.PreSerializedPayload>> payloadCache = new HashMap<>();
-			EnumMap<SseComment.CommentType, int[]> countsByType =
-					new EnumMap<>(SseComment.CommentType.class);
-
+		private <T> void broadcastBy(
+				@NonNull Function<? super @NonNull SseConnection, ? extends @NonNull Optional<? extends @NonNull T>> keySelector,
+				@NonNull Function<@NonNull T, DefaultSseConnection.@NonNull PreSerializedPayload> provider, boolean comment) {
+			Map<T, SseBroadcastPayload<DefaultSseConnection.PreSerializedPayload>> cache = new HashMap<>();
+			BroadcastCounts events = new BroadcastCounts();
+			EnumMap<SseComment.CommentType, BroadcastCounts> comments = new EnumMap<>(SseComment.CommentType.class);
 			for (DefaultSseConnection connection : getSseConnections()) {
-				Object clientContext = connection.getClientContext().orElse(null);
-
+				if (!connection.lifecycle.isOpen()) continue;
+				DefaultSseConnection.PreSerializedPayload payload;
 				try {
-					// Ask client code to generate a key given the context object
-					T key = keySelector.apply(clientContext);
-
-					SseBroadcastPayload<DefaultSseConnection.PreSerializedPayload> generation = payloadCache.computeIfAbsent(key,
-							cacheKey -> SseBroadcastPayload.fromSupplier(() -> preSerializeSseComment(commentProvider.apply(cacheKey))));
-					DefaultSseConnection.PreSerializedPayload preSerializedPayload = generation.getPayload();
-					if (preSerializedPayload == null) {
-						generation.recordFailedClient();
-						continue;
-					}
-					SseComment comment = preSerializedPayload.getSseComment();
-					if (comment == null)
-						throw new IllegalStateException("Server-Sent Event comment payload missing");
-
-					SseComment.CommentType commentType = comment.getCommentType();
-					int[] counts = countsByType.computeIfAbsent(commentType, ignored -> new int[3]);
-					counts[0]++;
-					if (enqueuePreSerializedPayload(this, connection, preSerializedPayload, getBackpressureHandler()))
-						counts[1]++;
-					else
-						counts[2]++;
-				} catch (Throwable t) {
-					this.getLogEventConsumer().accept(LogEvent.with(LogEventType.SSE_SERVER_BROADCAST_GENERATION_FAILED,
-									format("Failed to generate Server-Sent Event comment for connection on %s", getResourcePath()))
-							.throwable(t)
-							.build());
+					payload = SseBroadcastPayload.select(connection.getSnapshot(), keySelector, provider, cache);
+				} catch (Throwable failure) {
+					getLogEventConsumer().accept(LogEvent.with(LogEventType.SSE_SERVER_BROADCAST_GENERATION_FAILED,
+							format("Failed to select a connection for broadcast on %s", getResourcePath()))
+							.throwable(failure).build());
+					continue;
 				}
+				if (payload == null) continue;
+				SseComment sseComment = payload.getSseComment();
+				BroadcastCounts counts = sseComment == null ? events :
+						comments.computeIfAbsent(sseComment.getCommentType(), ignored -> new BroadcastCounts());
+				enqueueForBroadcast(connection, payload, counts);
 			}
+			cache.values().forEach(generation -> logGenerationFailure(generation, comment));
+			recordBroadcastOutcome(events, null);
+			comments.forEach((type, counts) -> recordBroadcastOutcome(counts, type));
+		}
 
-			payloadCache.values().forEach(generation -> logGenerationFailure(generation, true));
-			countsByType.forEach((commentType, counts) ->
-					recordBroadcastOutcome(counts[0], counts[1], counts[2], commentType));
+		private static final class BroadcastCounts {
+			private int enqueued;
+			private int dropped;
+		}
+
+		private enum EnqueueResult { ENQUEUED, QUEUE_FULL, CLOSED }
+
+		private void enqueueForBroadcast(@NonNull DefaultSseConnection connection,
+				DefaultSseConnection.@NonNull PreSerializedPayload payload, @NonNull BroadcastCounts counts) {
+			try {
+				BlockingQueue<DefaultSseConnection.WriteQueueElement> queue = connection.getWriteQueue();
+				DefaultSseConnection.WriteQueueElement element =
+						DefaultSseConnection.WriteQueueElement.withPreSerializedPayload(payload, System.nanoTime());
+				EnqueueResult outcome = connection.lifecycle.runIfOpen(
+						() -> queue.offer(element) ? EnqueueResult.ENQUEUED : EnqueueResult.QUEUE_FULL, EnqueueResult.CLOSED);
+				switch (outcome) {
+					case ENQUEUED -> counts.enqueued++;
+					case QUEUE_FULL -> {
+						counts.dropped++;
+						handleFullQueue(connection, payload, queue.size());
+					}
+					case CLOSED -> { /* No queue offer occurred. */ }
+				}
+			} catch (Throwable failure) {
+				getLogEventConsumer().accept(LogEvent.with(LogEventType.SSE_SERVER_INTERNAL_ERROR,
+						format("Failed to enqueue an SSE broadcast on %s", getResourcePath()))
+						.throwable(failure).build());
+			}
+		}
+
+		private void handleFullQueue(@NonNull DefaultSseConnection connection,
+				DefaultSseConnection.@NonNull PreSerializedPayload payload, int queueDepth) {
+			connection.lifecycle.terminate(StreamTerminationReason.BACKPRESSURE, null);
+			if (payload.getSseEvent() != null) {
+				recordDroppedEvent(connection, payload, queueDepth);
+				getBackpressureHandler().onBackpressure(this, connection, "event");
+			} else {
+				recordDroppedComment(connection, payload, queueDepth);
+				getBackpressureHandler().onBackpressure(this, connection, "comment");
+			}
 		}
 
 		private void logGenerationFailure(@NonNull SseBroadcastPayload<?> generation, boolean comment) {
@@ -670,11 +648,11 @@ final class DefaultSseServer implements SseServer {
 				unregisterSseConnection(sseConnection, sendPoisonPill);
 		}
 
-		private void recordBroadcastOutcome(int attempted,
-																		 int enqueued,
-																		 int dropped,
-																		 SseComment.@Nullable CommentType commentType) {
-			if (attempted == 0 && enqueued == 0 && dropped == 0)
+		private void recordBroadcastOutcome(@NonNull BroadcastCounts counts, SseComment.@Nullable CommentType commentType) {
+			int enqueued = counts.enqueued;
+			int dropped = counts.dropped;
+			int attempted = enqueued + dropped;
+			if (attempted == 0)
 				return;
 
 			ResourcePathDeclaration route = getResourceMethod().getResourcePathDeclaration();
@@ -808,21 +786,23 @@ final class DefaultSseServer implements SseServer {
 		}
 
 		@Override
-		public <T> void broadcastEvent(@NonNull Function<@Nullable Object, @Nullable T> keySelector,
-																	 @NonNull Function<@Nullable T, @NonNull SseEvent> eventProvider) {
+		public <T> void broadcastEventBy(
+				@NonNull Function<? super @NonNull SseConnection, ? extends @NonNull Optional<? extends @NonNull T>> keySelector,
+				@NonNull Function<? super @NonNull T, ? extends @NonNull SseEvent> eventProvider) {
 			requireNonNull(keySelector);
 			requireNonNull(eventProvider);
 			DefaultSseBroadcaster b = getBroadcastersByResourcePath().get(resourcePath);
-			if (b != null) b.broadcastEvent(keySelector, eventProvider);
+			if (b != null) b.broadcastEventBy(keySelector, eventProvider);
 		}
 
 		@Override
-		public <T> void broadcastComment(@NonNull Function<@Nullable Object, @Nullable T> keySelector,
-																		 @NonNull Function<@Nullable T, @NonNull SseComment> commentProvider) {
+		public <T> void broadcastCommentBy(
+				@NonNull Function<? super @NonNull SseConnection, ? extends @NonNull Optional<? extends @NonNull T>> keySelector,
+				@NonNull Function<? super @NonNull T, ? extends @NonNull SseComment> commentProvider) {
 			requireNonNull(keySelector);
 			requireNonNull(commentProvider);
 			DefaultSseBroadcaster b = getBroadcastersByResourcePath().get(resourcePath);
-			if (b != null) b.broadcastComment(keySelector, commentProvider);
+			if (b != null) b.broadcastCommentBy(keySelector, commentProvider);
 		}
 	}
 
@@ -1032,6 +1012,7 @@ final class DefaultSseServer implements SseServer {
 		requireNonNull(requestHandler);
 
 		this.lifecycleObserver = sokletConfig.getAggregateLifecycleObserver();
+		this.lifecycleObservers = sokletConfig.getLifecycleObservers();
 		this.lifecyclePolicy = sokletConfig.getLifecyclePolicy();
 		this.metricsCollector = sokletConfig.getMetricsCollector();
 		this.responseMarshaler = sokletConfig.getResponseMarshaler();
@@ -1194,9 +1175,13 @@ final class DefaultSseServer implements SseServer {
 		catch (IOException failure) { throw new SseSocketIoException(failure); }
 	}
 
-	private static int writeSocket(@NonNull SocketChannel channel, @NonNull ByteBuffer buffer) throws IOException {
-		try { return channel.write(buffer); }
-		catch (IOException failure) { throw new SseSocketIoException(failure); }
+	private static void writeFully(@NonNull SocketChannel channel, @NonNull ByteBuffer buffer) throws IOException {
+		try {
+			while (buffer.hasRemaining())
+				channel.write(buffer);
+		} catch (IOException failure) {
+			throw new SseSocketIoException(failure);
+		}
 	}
 
 	private static @Nullable Throwable socketFailureCause(@Nullable Throwable failure) {
@@ -1233,42 +1218,6 @@ final class DefaultSseServer implements SseServer {
 		}
 	}
 
-	@NonNull
-	private static Boolean enqueuePreSerializedPayload(@NonNull DefaultSseBroadcaster owner,
-																										 @NonNull DefaultSseConnection connection,
-																										 DefaultSseConnection.@NonNull PreSerializedPayload preSerializedPayload,
-																										 @NonNull BackpressureHandler handler) {
-		requireNonNull(owner);
-		requireNonNull(connection);
-		requireNonNull(preSerializedPayload);
-		requireNonNull(handler);
-
-		BlockingQueue<DefaultSseConnection.WriteQueueElement> writeQueue = connection.getWriteQueue();
-		DefaultSseConnection.WriteQueueElement e =
-				DefaultSseConnection.WriteQueueElement.withPreSerializedPayload(preSerializedPayload, System.nanoTime());
-
-		try {
-			if (connection.lifecycle.whileOpen(() -> writeQueue.offer(e)))
-				return true;
-		} catch (IllegalStateException terminated) {
-			return false;
-		}
-
-		Integer queueDepth = writeQueue.size();
-		connection.lifecycle.terminate(StreamTerminationReason.BACKPRESSURE, null);
-		String cause;
-		if (preSerializedPayload.getSseEvent() != null) {
-			owner.recordDroppedEvent(connection, preSerializedPayload, queueDepth);
-			cause = "event";
-		} else {
-			owner.recordDroppedComment(connection, preSerializedPayload, queueDepth);
-			cause = "comment";
-		}
-
-		// Queue full — delegate to handler: log + close + unregister.
-		handler.onBackpressure(owner, connection, cause);
-		return false;
-	}
 
 	@NonNull
 	private static Boolean enqueuePoisonPill(@NonNull DefaultSseBroadcaster owner,
@@ -1438,7 +1387,7 @@ final class DefaultSseServer implements SseServer {
 		requireNonNull(executorService);
 		requireNonNull(adapterGeneration);
 
-		HandshakeContext handshakeContext = new HandshakeContext(null);
+		HandshakeContext handshakeContext = new HandshakeContext(adapterGeneration::clearHandlerTaskInterrupt);
 		InetSocketAddress remoteAddress = null;
 		boolean submitted = false;
 		synchronized (this.headerPhaseMonitor) {
@@ -1652,6 +1601,10 @@ final class DefaultSseServer implements SseServer {
 		}
 
 		@Override public void close() {
+			// Forced closure retires admission even when the resource handler ignores interruption.
+			SseTerminationRegistry.Handshake token = this.context.terminationHandshake.getAndSet(null);
+			if (token != null)
+				token.close();
 			try {
 				if (this.outer != null) this.outer.close();
 			} finally {
@@ -1743,6 +1696,9 @@ final class DefaultSseServer implements SseServer {
 					HandshakeResponseOwner.UNCLAIMED, HandshakeResponseOwner.TIMEOUT))
 				return;
 		}
+		SseTerminationRegistry.Handshake terminationHandshake = handshakeContext.terminationHandshake.getAndSet(null);
+		if (terminationHandshake != null)
+			terminationHandshake.close();
 
 		// Publish timeout classification before interrupting the handler. If the
 		// interrupt makes application code fail immediately, the handler must see
@@ -1860,6 +1816,7 @@ final class DefaultSseServer implements SseServer {
 		AtomicReference<SseConnection.HandshakeFailureReason> handshakeFailureReason =
 				new AtomicReference<>(SseConnection.HandshakeFailureReason.HANDSHAKE_REJECTED);
 		AtomicReference<Throwable> handshakeFailureCause = new AtomicReference<>();
+		AtomicReference<Runnable> deferredTermination = new AtomicReference<>();
 		boolean connectionProcessingStarted = false;
 		HandshakeRequestCapture requestCapture = new HandshakeRequestCapture();
 
@@ -2097,7 +2054,15 @@ final class DefaultSseServer implements SseServer {
 					try {
 						ExecutorService handlerExecutor = getRequestHandlerExecutorService()
 								.orElseThrow(() -> new RejectedExecutionException("SSE request handler unavailable"));
-						handlerExecutor.submit(() -> handleClientSocketChannel(clientSocketChannel, handshakeContext));
+						handlerExecutor.submit(() -> {
+							try {
+								handleClientSocketChannel(clientSocketChannel, handshakeContext);
+							} finally {
+								// This server owns the task. Its initializer, observers and timeout
+								// delivery have finished before the worker can run another handshake.
+								handshakeContext.clearHandlerTaskInterrupt.run();
+							}
+						});
 						applicationPhaseQueued = true;
 						return;
 					} catch (RejectedExecutionException rejected) {
@@ -2205,7 +2170,23 @@ final class DefaultSseServer implements SseServer {
 			// To write the handshake response, we delegate to the Soklet instance, handing it the request we just parsed
 			// and receiving a MarshaledResponse to write.  This lets the normal Soklet request processing flow occur.
 			// Subsequent writes to the open socket (those following successful transmission of the "accepted" handshake response) are done via a SseBroadcaster and sidestep the Soklet request processing flow.
-			try (HttpTransportResponseFeedback feedback = HttpTransportResponseFeedback.create()) {
+			SseTerminationRegistry.Handshake terminationHandshake = this.terminationRegistry.beginHandshake();
+			handshakeContext.terminationHandshake.set(terminationHandshake);
+			try (terminationHandshake; HttpTransportResponseFeedback feedback = HttpTransportResponseFeedback.create()) {
+				// Timeout or forced socket closure can win before this invocation publishes its tracking token.
+				if (handshakeResponseOwner.get() != HandshakeResponseOwner.UNCLAIMED)
+					return;
+				if (!clientSocketChannel.isOpen()) {
+					// Forced closure leaves the parsed handshake for this worker to report.
+					// A timeout that claims it first delivers its own failure instead.
+					if (claimHandshakeResponseForHandler(handshakeContext)) {
+						acceptanceFinalized.set(true);
+						if (establishmentFailureNotified.compareAndSet(false, true))
+							notifyDidFailToEstablishSseConnection(request, resourceMethod,
+									SseConnection.HandshakeFailureReason.HANDSHAKE_REJECTED, null);
+					}
+					return;
+				}
 				final Request requestForHandler = request;
 				InetSocketAddress remoteAddressSnapshotForHandler = remoteAddress;
 				requiredRequestHandler().handleRequest(requestForHandler, HttpTransportResponseFeedback.fromWriter(feedback, (@NonNull HttpRequestResult requestResult) -> {
@@ -2243,7 +2224,7 @@ final class DefaultSseServer implements SseServer {
 
 					try {
 						// Store a reference to the accepted handshake if we have it and there is capacity
-						if (sseHandshakeResult != null && sseHandshakeResult instanceof SseHandshakeResult.Accepted accepted) {
+						if (sseHandshakeResult instanceof SseHandshakeResult.Accepted accepted) {
 							StreamLifecycleCoordinator coordinator = this.streamLifecycleCoordinator;
 							StreamLifecycleCoordinator.Reservation reservation = coordinator == null
 									? null : coordinator.tryReserve();
@@ -2253,6 +2234,7 @@ final class DefaultSseServer implements SseServer {
 								handshakeWork.set(reservation.retainWork());
 								handshakeAcceptedReference.set(accepted);
 							} else {
+								terminationHandshake.close();
 								boolean shuttingDown = isStopping();
 								handshakeFailureReason.set(shuttingDown ? SseConnection.HandshakeFailureReason.HANDSHAKE_REJECTED
 										: SseConnection.HandshakeFailureReason.CAPACITY_EXCEEDED);
@@ -2275,18 +2257,27 @@ final class DefaultSseServer implements SseServer {
 										.sseHandshakeResult(null)
 										.finish();
 							}
+						} else {
+							terminationHandshake.close();
 						}
 
 						handshakeHttpResponse = createHandshakeHttpResponse(effectiveRequestResult,
 								requestForHandler.getHttpMethod() == HttpMethod.HEAD);
 						SseHandshakeResult.Accepted accepted = handshakeAcceptedReference.get();
-						if (accepted != null)
+						if (accepted != null) {
+							StreamLifecycleCoordinator.Reservation reservation = requireNonNull(pendingReservation.get());
+							Request acceptedRequest = requestResult.getEffectiveSseRequest().orElse(requestForHandler);
+							ResourceMethod acceptedMethod = requestResult.getResourceMethod().orElseThrow();
+							reservation.bindProducerFailureObserver(failure -> safelyLog(LogEvent.with(
+									LogEventType.SSE_SERVER_INTERNAL_ERROR, "SSE initializer failed after stream termination")
+									.throwable(failure).request(acceptedRequest).resourceMethod(acceptedMethod).build()));
 							pendingConnection.set(new DefaultSseConnection(
-									requestResult.getEffectiveSseRequest().orElse(requestForHandler),
-									requestResult.getResourceMethod().orElseThrow(),
+									acceptedRequest, acceptedMethod,
 									accepted.getClientContext().orElse(null), getConnectionQueueCapacity(),
-									clientSocketChannel, requireNonNull(pendingReservation.get())));
+									clientSocketChannel, reservation, this.terminationRegistry));
+						}
 					} catch (Throwable t) {
+						terminationHandshake.close();
 						preparationFailure = t;
 						// Preparation may fail before materialization takes ownership, including
 						// while generating a late capacity replacement. Retire the selected
@@ -2327,12 +2318,8 @@ final class DefaultSseServer implements SseServer {
 							channelLock.unlock();
 						}
 						acceptedResponseWritten.set(handshakeAcceptedReference.get() != null);
-						if (acceptedResponseWritten.get())
-							// Initialization can block in application code. Observe peer closure
-							// as soon as accepted headers are delivered so cancelation can
-							// interrupt it, or prevent a not-yet-entered initializer entirely.
-							startClientDisconnectMonitor(requireNonNull(pendingConnection.get()));
 					} catch (Throwable t) {
+						terminationHandshake.close();
 						Throwable failureCause = socketFailureCause(t);
 						boolean routineClose = isRemoteClose(t) || t instanceof HandshakeWriterStoppedException;
 						responseWriteFailure = failureCause;
@@ -2355,11 +2342,32 @@ final class DefaultSseServer implements SseServer {
 						if (acceptanceFinalized.compareAndSet(false, true) && !routineClose)
 							notifyDidFailToAcceptConnection(remoteAddressSnapshotForHandler, ConnectionRejectionReason.INTERNAL_ERROR, failureCause);
 					}
+					if (acceptedResponseWritten.get()) {
+						DefaultSseConnection connection = requireNonNull(pendingConnection.get());
+						try {
+							startClientDisconnectMonitor(connection);
+							deferredTermination.set(terminationHandshake.accept(connection.getSnapshot(), connection.lifecycle));
+						} catch (RuntimeException | Error failure) {
+							// The 200 is already on the wire. Stop the stream here even if a
+							// post-write observer blocks or request handling absorbs the failure.
+							connection.lifecycle.terminate(StreamTerminationReason.INTERNAL_ERROR, failure);
+							safelyLog(LogEvent.with(LogEventType.SSE_SERVER_INTERNAL_ERROR,
+									"Unable to publish accepted SSE connection").throwable(failure).build());
+						}
+					}
 					if (!sameInstance(effectiveRequestResult, requestResult) || responseWriteFailure != null)
 						return HttpTransportResponseOutcome.replaced(effectiveRequestResult.getMarshaledResponse(),
 								preparationFailure, responseWriteFailure);
 					return HttpTransportResponseOutcome.accepted();
 				}));
+				Runnable replay = deferredTermination.get();
+				if (replay != null) {
+					// Application predicates must run outside the handshake's interceptor scope.
+					// Preserve lifecycle ownership so a predicate cannot wait for its own worker.
+					try (LifecycleExecutionContext.Scope ignored = getLifecycleAdapter().enterCallbackExecution()) {
+						replay.run();
+					}
+				}
 			} catch (Throwable t) {
 				HandshakeResponseOwner responseOwner = handshakeResponseOwner.get();
 				boolean writeFailsafeResponse = false;
@@ -2391,6 +2399,8 @@ final class DefaultSseServer implements SseServer {
 					notifyDidFailToAcceptConnection(remoteAddress, ConnectionRejectionReason.INTERNAL_ERROR, t);
 
 				throw t;
+			} finally {
+				handshakeContext.terminationHandshake.compareAndSet(terminationHandshake, null);
 			}
 
 			// Happy path: register the channel for future SseEvent writes and keep it open.
@@ -2408,41 +2418,19 @@ final class DefaultSseServer implements SseServer {
 			SseHandshakeResult.Accepted handshakeAccepted = handshakeAcceptedReference.get();
 
 			if (handshakeAccepted != null) {
-				DefaultSseConnection acceptedConnection = requireNonNull(pendingConnection.get());
-				request = acceptedConnection.getSnapshot().getRequest();
-				resourceMethod = acceptedConnection.getSnapshot().getResourceMethod();
-				try (LifecycleExecutionContext.Scope ignored = getLifecycleAdapter().enterCallbackExecution()) {
-					getLifecycleObserver().willEstablishSseConnection(request, resourceMethod);
-				} catch (Throwable t) {
-					safelyLog(LogEvent.with(
-									LogEventType.LIFECYCLE_OBSERVER_WILL_ESTABLISH_SSE_CONNECTION_FAILED,
-									format("An exception occurred while invoking %s::willEstablishSseConnection",
-											LifecycleObserver.class.getSimpleName()))
-							.throwable(t)
-							.build());
-				}
-
-				Request willEstablishRequest = request;
-				ResourceMethod willEstablishResourceMethod = resourceMethod;
-
-				safelyCollectMetrics(
-						format("An exception occurred while invoking %s::willEstablishSseConnection", MetricsCollector.class.getSimpleName()),
-						willEstablishRequest,
-						willEstablishResourceMethod,
-						(metricsCollector) -> metricsCollector.willEstablishSseConnection(willEstablishRequest, willEstablishResourceMethod));
-
 				DefaultSseConnection connection = requireNonNull(pendingConnection.get());
+				notifyWillEstablishSseConnection(connection);
+				if (deferredTermination.get() == null)
+					return; // A failed publication never authorizes initializer entry or activation.
 				try {
 					clientSocketChannelRegistration = registerClientSocketChannel(connection, handshakeAccepted, connectionSlotReserved)
 							.orElse(null);
 				} catch (Throwable failure) {
 					// The accepted response is already on the wire. An initializer or
 					// shutdown winner supplies a stream termination, not a rejected handshake.
-					if (connection.lifecycle.termination().isPresent()) {
-						if (failure instanceof InterruptedException)
-							Thread.currentThread().interrupt();
+					StreamTermination termination = connection.lifecycle.termination().orElse(null);
+					if (termination != null)
 						return;
-					}
 					throw failure;
 				}
 				if (clientSocketChannelRegistration == null) {
@@ -2561,7 +2549,7 @@ final class DefaultSseServer implements SseServer {
 							.captureTruncated(captured.observedLength() > captured.bytes().length).build(),
 					getResponseMarshaler().orElse(null), getLifecycleObserver(), this::safelyLog,
 					responseConsumer, () -> { /* Channel delivery owns admission retirement. */ },
-					getLifecycleAdapter()::enterCallbackExecution);
+					getLifecycleAdapter()::enterCallbackExecution, context.clearHandlerTaskInterrupt);
 		} finally {
 			if (!accepted && responseQueued.compareAndSet(false, true)) {
 				// No application task was admitted. The existing handshake worker can
@@ -2757,29 +2745,42 @@ final class DefaultSseServer implements SseServer {
 		}
 	}
 
+	private void notifyWillEstablishSseConnection(@NonNull DefaultSseConnection connection) {
+		Request request = connection.getSnapshot().getRequest();
+		ResourceMethod resourceMethod = connection.getSnapshot().getResourceMethod();
+		notifyEstablishmentCallbacks(connection, LogEventType.LIFECYCLE_OBSERVER_WILL_ESTABLISH_SSE_CONNECTION_FAILED,
+				"willEstablishSseConnection", observer -> observer.willEstablishSseConnection(request, resourceMethod),
+				metrics -> metrics.willEstablishSseConnection(request, resourceMethod));
+	}
+
 	private void notifyDidEstablishSseConnection(@NonNull DefaultSseConnection connection) {
 		if (!connection.establishmentNotified.compareAndSet(false, true))
 			return;
 		SseConnection connectionSnapshot = connection.getSnapshot();
-		Request connectionRequest = connectionSnapshot.getRequest();
-		ResourceMethod connectionResourceMethod = connectionSnapshot.getResourceMethod();
+		notifyEstablishmentCallbacks(connection, LogEventType.LIFECYCLE_OBSERVER_DID_ESTABLISH_SSE_CONNECTION_FAILED,
+				"didEstablishSseConnection", observer -> observer.didEstablishSseConnection(connectionSnapshot),
+				metrics -> metrics.didEstablishSseConnection(connectionSnapshot));
+	}
 
+	private void notifyEstablishmentCallbacks(@NonNull DefaultSseConnection connection,
+			@NonNull LogEventType failureType, @NonNull String callbackName,
+			@NonNull Consumer<@NonNull LifecycleObserver> notifyObserver,
+			@NonNull Consumer<@NonNull MetricsCollector> notifyMetrics) {
 		try (LifecycleExecutionContext.Scope ignored = getLifecycleAdapter().enterCallbackExecution()) {
-			getLifecycleObserver().didEstablishSseConnection(connectionSnapshot);
+			LifecycleObservers.notifyEach(this.lifecycleObservers, observer -> {
+				connection.lifecycle.restoreForcedEstablishmentInterrupt();
+				notifyObserver.accept(observer);
+			});
 		} catch (Throwable t) {
-			safelyLog(LogEvent.with(
-							LogEventType.LIFECYCLE_OBSERVER_DID_ESTABLISH_SSE_CONNECTION_FAILED,
-							format("An exception occurred while invoking %s::didEstablishSseConnection",
-									LifecycleObserver.class.getSimpleName()))
-					.throwable(t)
-					.build());
+			safelyLog(LogEvent.with(failureType, "An exception occurred while invoking LifecycleObserver::" + callbackName)
+					.throwable(t).build());
 		}
 
-		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::didEstablishSseConnection", MetricsCollector.class.getSimpleName()),
-				connectionRequest,
-				connectionResourceMethod,
-				(metricsCollector) -> metricsCollector.didEstablishSseConnection(connectionSnapshot));
+		safelyCollectMetrics("An exception occurred while invoking MetricsCollector::" + callbackName,
+				connection.getSnapshot().getRequest(), connection.getSnapshot().getResourceMethod(), metrics -> {
+					connection.lifecycle.restoreForcedEstablishmentInterrupt();
+					notifyMetrics.accept(metrics);
+				});
 	}
 
 	private record SseWriteOutcome(@Nullable SocketTimeoutException timeoutFailure) {
@@ -2847,10 +2848,8 @@ final class DefaultSseServer implements SseServer {
 				if (writeQueueElement == null)
 					writeQueueElement = DefaultSseConnection.WriteQueueElement.withPreSerializedPayload(HEARTBEAT_PRE_SERIALIZED_COMMENT, System.nanoTime());
 
-				if (writeQueueElement.isPoisonPill()) {
-					// Encountered poison pill, exit...
+				if (writeQueueElement.isPoisonPill() || !sseConnection.lifecycle.isOpen())
 					break;
-				}
 
 				DefaultSseConnection.PreSerializedPayload preSerializedPayload =
 						writeQueueElement.getPreSerializedPayload();
@@ -2913,7 +2912,10 @@ final class DefaultSseServer implements SseServer {
 				AtomicReference<SseWriteOutcome> writeOutcome = new AtomicReference<>();
 				TimeoutScheduler.ScheduledTask writeTimeoutTask = null;
 
-				if (!getWriteTimeout().isZero() && requestHandlerTimeoutScheduler != null && !requestHandlerTimeoutScheduler.isShutdown()) {
+				// The final open check orders frame admission with terminal election.
+				// Only an admitted frame can start a write deadline or reach the socket.
+				boolean frameAdmitted = sseConnection.lifecycle.isOpen();
+				if (frameAdmitted && !getWriteTimeout().isZero() && requestHandlerTimeoutScheduler != null && !requestHandlerTimeoutScheduler.isShutdown()) {
 					writeTimeoutTask = requestHandlerTimeoutScheduler.schedule(() -> {
 						// Canceling a task cannot retract a callback already selected by
 						// the scheduler. Only the winning deadline may close this socket.
@@ -2927,9 +2929,10 @@ final class DefaultSseServer implements SseServer {
 				}
 
 				try {
-					while (byteBuffer.hasRemaining()) {
-						writeSocket(clientSocketChannel, byteBuffer);
-					}
+					if (frameAdmitted)
+						writeFully(clientSocketChannel, byteBuffer);
+					else
+						writeThrowable = new ClosedChannelException();
 				} catch (Throwable t) {
 					writeThrowable = t;
 				} finally {
@@ -2944,7 +2947,7 @@ final class DefaultSseServer implements SseServer {
 					Duration writeDuration = Duration.ofNanos(Math.max(0L,
 							System.nanoTime() - writeStartedNanos));
 					Throwable writeThrowableSnapshot = socketFailureCause(writeThrowable);
-					if (writeThrowableSnapshot != null)
+					if (frameAdmitted && writeThrowableSnapshot != null)
 						terminateAfterWriteFailure(sseConnection, requireNonNull(writeThrowable));
 					Duration deliveryLagSnapshot = deliveryLag;
 					Integer payloadByteCountSnapshot = payloadByteCount;
@@ -3038,7 +3041,7 @@ final class DefaultSseServer implements SseServer {
 						}
 					}
 
-					if (writeThrowableSnapshot != null)
+					if (frameAdmitted && writeThrowableSnapshot != null)
 						recordWriteTransportFailure(requireNonNull(writeThrowable));
 				}
 
@@ -3474,9 +3477,7 @@ final class DefaultSseServer implements SseServer {
 		requireNonNull(socketChannel);
 		requireNonNull(bytes);
 
-		ByteBuffer buffer = ByteBuffer.wrap(bytes);
-		while (buffer.hasRemaining())
-			writeSocket(socketChannel, buffer);
+		writeFully(socketChannel, ByteBuffer.wrap(bytes));
 	}
 
 	private void writeHandshakeResponseToChannel(@NonNull SocketChannel socketChannel,
@@ -3624,49 +3625,9 @@ final class DefaultSseServer implements SseServer {
 		return sb.toString();
 	}
 
-	// Internal snapshot - the only implementation users ever see
-	private record SseConnectionSnapshot(
-			@NonNull Request request,
-			@NonNull ResourceMethod resourceMethod,
-			@NonNull Instant establishedAt,
-			@Nullable Object clientContext
-	) implements SseConnection {
-		public SseConnectionSnapshot {
-			requireNonNull(request);
-			requireNonNull(resourceMethod);
-			requireNonNull(establishedAt);
-		}
-
-		@Override
-		@NonNull
-		public Request getRequest() {
-			return this.request;
-		}
-
-		@Override
-		@NonNull
-		public ResourceMethod getResourceMethod() {
-			return this.resourceMethod;
-		}
-
-		@Override
-		@NonNull
-		public Instant getEstablishedAt() {
-			return this.establishedAt;
-		}
-
-		@NonNull
-		@Override
-		public Optional<@NonNull Object> getClientContext() {
-			return Optional.ofNullable(clientContext);
-		}
-	}
-
 	// We deliberately don't explicitly implement the SseConnection interface - we never want a direct ref to this to leak out to clients.
 	@ThreadSafe
 	private static final class DefaultSseConnection /* implements SseConnection */ {
-		@Nullable
-		private final Object clientContext;
 		@NonNull
 		private final BlockingQueue<@NonNull WriteQueueElement> writeQueue;
 		@NonNull
@@ -3779,13 +3740,13 @@ final class DefaultSseServer implements SseServer {
 																						@Nullable Object clientContext,
 																						@NonNull Integer connectionQueueCapacity,
 																						@NonNull SocketChannel socketChannel,
-				StreamLifecycleCoordinator.@NonNull Reservation reservation) {
+																	StreamLifecycleCoordinator.@NonNull Reservation reservation,
+																	@NonNull SseTerminationRegistry terminationRegistry) {
 			requireNonNull(request);
 			requireNonNull(resourceMethod);
 			requireNonNull(connectionQueueCapacity);
 			requireNonNull(socketChannel);
 
-			this.clientContext = clientContext;
 			this.writeQueue = connectionQueueCapacity <= 8192
 					? new ArrayBlockingQueue<>(connectionQueueCapacity)
 					: new LinkedBlockingQueue<>(connectionQueueCapacity);
@@ -3799,6 +3760,7 @@ final class DefaultSseServer implements SseServer {
 			this.lifecycle = new ManagedSseLifecycle(reservation, () -> {
 				// No application code, channel lock, or wait for an initializer/finalizer.
 				this.closing.set(true);
+				terminationRegistry.remove(this.snapshot);
 				this.writeQueue.clear();
 				boolean poisonQueued = this.writeQueue.offer(WriteQueueElement.poisonPill());
 				try {
@@ -3809,11 +3771,6 @@ final class DefaultSseServer implements SseServer {
 				if (!poisonQueued)
 					throw new IllegalStateException("Unable to signal terminated SSE connection writer");
 			});
-		}
-
-		@NonNull
-		public Optional<@NonNull Object> getClientContext() {
-			return Optional.ofNullable(this.clientContext);
 		}
 
 		@NonNull
@@ -3880,26 +3837,28 @@ final class DefaultSseServer implements SseServer {
 		boolean initialized;
 		try {
 			initialized = lifecycle.executeInitializer(() -> {
-			sseUnicaster.beginInitializer();
-			try {
-				SseClientInitializer clientInitializer = handshakeAccepted.getClientInitializer().orElse(null);
-				if (clientInitializer != null)
-					clientInitializer.initialize(sseUnicaster);
-			} finally {
-				sseUnicaster.finishInitializer();
-			}
+				sseUnicaster.beginInitializer();
+				try {
+					SseClientInitializer clientInitializer = handshakeAccepted.getClientInitializer().orElse(null);
+					if (clientInitializer != null)
+						clientInitializer.initialize(sseUnicaster);
+				} finally {
+					sseUnicaster.finishInitializer();
+				}
 			});
-		} catch (Exception | Error failure) {
-			logInitializerTermination(sseConnection);
-			throw failure;
+		} finally {
+			// The stream's interrupt delivery has been fenced by executeInitializer.
+			// The termination log can call application code before establishment callbacks run.
+			Thread.interrupted();
+			lifecycle.restoreForcedEstablishmentInterrupt();
+			if (!lifecycle.isOpen())
+				logInitializerTermination(sseConnection);
 		}
-		if (!initialized) {
-			logInitializerTermination(sseConnection);
+		if (!initialized)
 			return Optional.empty();
-		}
 
-		// Activation and terminal-state election share the lifecycle guard. A late
-		// initializer cannot publish a broadcaster after shutdown has won.
+		// Admit activation only while open. Broadcasts skip any connection
+		// canceled concurrently with registration.
 		ClientSocketChannelRegistration registration = lifecycle.whileOpen(() -> {
 			int initialApplicationWriteCount = sseConnection.getWriteQueue().size();
 			DefaultSseBroadcaster broadcaster = registerConnectionWithBroadcaster(
@@ -4854,6 +4813,11 @@ final class DefaultSseServer implements SseServer {
 		public void force() {
 			quiesce();
 			SseRuntimeSnapshot snapshot = retained();
+			// A callback entering after executor interruption must still see the forced phase,
+			// even if the initializer or a preceding callback already consumed the interrupt.
+			StreamLifecycleCoordinator coordinator = snapshot.streamLifecycleCoordinator();
+			if (coordinator != null)
+				coordinator.interruptEstablishmentCallbacks();
 			for (SocketChannel pendingHandshake : new ArrayList<>(DefaultSseServer.this.activeHandshakes.keySet()))
 				closePendingHandshake(pendingHandshake);
 			forceCloseConnections(snapshot.establishedConnections());
@@ -4870,11 +4834,17 @@ final class DefaultSseServer implements SseServer {
 			if (requestReaderExecutor != null)
 				requestReaderExecutor.shutdownNow();
 			ExecutorService connectionExecutor = snapshot.connectionExecutor();
-			if (connectionExecutor != null) {
-				for (Runnable removed : connectionExecutor.shutdownNow()) {
-					if (removed instanceof DefaultSseServer.ConnectionTask task)
-						task.discard(StreamTerminationReason.SERVER_STOPPING);
-				}
+			List<Runnable> removedConnectionTasks = List.of();
+			// Close timeout delivery under the same fence as awaitTermination: a timeout
+			// either submits its writer before this shutdown or never claims the response.
+			synchronized (handshakeTimeoutDeliveryMonitor) {
+				handshakeTimeoutDeliveryClosed = true;
+				if (connectionExecutor != null)
+					removedConnectionTasks = connectionExecutor.shutdownNow();
+			}
+			for (Runnable removed : removedConnectionTasks) {
+				if (removed instanceof DefaultSseServer.ConnectionTask task)
+					task.discard(StreamTerminationReason.SERVER_STOPPING);
 			}
 		}
 
@@ -5037,6 +5007,13 @@ final class DefaultSseServer implements SseServer {
 			return Optional.empty();
 
 		return Optional.of(new StableBroadcasterHandle(resourcePath));
+	}
+
+	@NonNull
+	@Override
+	public Long terminateConnections(@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+		requireNonNull(connectionPredicate);
+		return this.started ? this.terminationRegistry.terminateConnections(connectionPredicate) : 0L;
 	}
 
 	@NonNull

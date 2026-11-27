@@ -44,6 +44,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 
 /** Regression coverage for direct-owner race linearization and containment. */
 @Timeout(value = 60, unit = TimeUnit.SECONDS)
@@ -1249,6 +1250,13 @@ final class SokletDirectLifecycleRaceTests {
 		public Optional<? extends SseBroadcaster> acquireBroadcaster(
 				@Nullable ResourcePath resourcePath) {
 			return Optional.empty();
+		}
+
+		@Override
+		@NonNull
+		public Long terminateConnections(
+				@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+			return 0L;
 		}
 		private void terminate() {
 			TransportTerminationSignal signal = this.terminationSignal.get();

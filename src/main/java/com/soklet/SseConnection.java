@@ -22,10 +22,14 @@ import javax.annotation.concurrent.ThreadSafe;
 import java.time.Instant;
 import java.util.Optional;
 
+import static java.util.Objects.requireNonNull;
+
 /**
  * Represents characteristics of a long-running connection that has been established with a {@link SseServer}.
  * <p>
- * Instances are exposed via {@link LifecycleObserver}, which enables you to monitor events that occur on the connection over time (established, SSE payload written, terminated, etc.)
+ * Implementations use identity equality. A given connection is represented by the same
+ * instance in broadcast selectors, termination predicates,
+ * {@link LifecycleObserver lifecycle observers}, and {@link MetricsCollector metrics collectors}.
  * <p>
  * See <a href="https://www.soklet.com/docs/server-sent-events">https://www.soklet.com/docs/server-sent-events</a> for general Server-Sent Event documentation and <a href="https://www.soklet.com/docs/request-lifecycle#server-sent-events">https://www.soklet.com/docs/request-lifecycle#server-sent-events</a> for lifecycle-specific documentation.
  *
@@ -60,12 +64,28 @@ public interface SseConnection {
 	/**
 	 * Returns the connection-specific context as provided by an accepted handshake.
 	 * <p>
-	 * This will always be the value returned by {@link SseHandshakeResult.Accepted#getClientContext()}.
+	 * This is the same object instance supplied to the accepted handshake. The application owns its state.
 	 *
 	 * @return the connection-specific context, or {@link Optional#empty()} if none was specified
 	 */
 	@NonNull
 	Optional<@NonNull Object> getClientContext();
+
+	/**
+	 * Returns the accepted handshake's client context if it is an instance of the requested type.
+	 *
+	 * @param <T> the requested context type
+	 * @param contextType the reference type to check, including a superclass or interface of the context
+	 * @return the typed context, or empty if absent or not an instance of the requested type
+	 * @throws IllegalArgumentException if the class represents a primitive type or {@code void}
+	 */
+	@NonNull
+	default <T> Optional<@NonNull T> getClientContext(@NonNull Class<@NonNull T> contextType) {
+		requireNonNull(contextType);
+		if (contextType.isPrimitive())
+			throw new IllegalArgumentException("Use a reference type for SSE client context: " + contextType.getTypeName());
+		return getClientContext().filter(contextType::isInstance).map(contextType::cast);
+	}
 
 	/**
 	 * Categorizes why a Server-Sent Event handshake failed.
@@ -79,7 +99,11 @@ public interface SseConnection {
 		 */
 		HANDSHAKE_TIMEOUT,
 		/**
-		 * The SSE handshake completed with a non-accepted result.
+		 * The SSE handshake completed with a non-accepted result, or shutdown prevented an
+		 * accepted handshake from establishing a stream. Shutdown cases include an accepted result
+		 * that could not reserve a connection while the server was stopping, and a handshake worker
+		 * that found forced shutdown had already closed the connection of its parsed request before
+		 * resource invocation.
 		 */
 		HANDSHAKE_REJECTED,
 		/**
@@ -90,7 +114,10 @@ public interface SseConnection {
 		 */
 		INTERNAL_ERROR,
 		/**
-		 * The server could not admit the stream because its connection or lifecycle capacity was reached.
+		 * The server could not admit the stream because its connection or lifecycle capacity was
+		 * reached, or because the handshake-handler executor rejected the handshake's dispatch.
+		 * A dispatch rejection has no resource method, including during forced shutdown when a
+		 * parsed request reaches dispatch after that executor has stopped.
 		 */
 		CAPACITY_EXCEEDED
 	}

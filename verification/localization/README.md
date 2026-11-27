@@ -19,7 +19,7 @@ Build the jar first, then run:
 
 ```sh
 verification/localization/verify.sh \
-  target/soklet-4.0.0.jar
+  "target/soklet-$(sh scripts/soklet-version.sh).jar"
 ```
 
 `SOKLET_CANDIDATE_ARTIFACT` may replace the argument. The verifier downloads

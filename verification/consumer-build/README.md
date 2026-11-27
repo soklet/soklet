@@ -13,9 +13,10 @@ the build, runs the packaged application, and retains logs and a development-onl
 result (never an immutable release receipt):
 
 ```sh
+soklet_version=$(sh scripts/soklet-version.sh)
 node verification/consumer-build/verify.mjs --mode maven \
   --java-home /absolute/jdk --maven /absolute/maven/bin/mvn \
-  --jar /absolute/soklet-4.0.0.jar --sha256 EXACT_MAIN_JAR_SHA256 \
+  --jar "target/soklet-$soklet_version.jar" --sha256 EXACT_MAIN_JAR_SHA256 \
   --repository /absolute/rehearsal/repository --output /absolute/new-output-directory
 ```
 
@@ -25,6 +26,8 @@ for macOS/Linux classpath recipes and runs Maven with `-o` and Gradle with
 `--offline`; pre-provision their dependencies in the isolated repository.
 Gradle resolves the candidate directly from that file-based Maven repository,
 even with a fresh `GRADLE_USER_HOME` for each run.
+The Maven and Gradle modes use the core POM version by default. Pass
+`--soklet-version` to verify a candidate installed under a different version.
 
 The driver requires Java 21 or later and copies the HTTP, MCP, and SSE sources
 from `src/main/java` into the prepared fixture's ordinary main source root.
@@ -33,11 +36,12 @@ reflective `fromClasses` resolver substitutes for generated-index discovery.
 
 For a manual repeat, use the driver's prepared `output/fixture` directory,
 not a raw copy of the source fixture. Run `mvn -o -B -ntp clean package` or
-`gradle --offline --no-daemon clean jar` with the repository properties above.
+`gradle --offline --no-daemon clean jar` with the repository properties above
+and `-Dsoklet.version` set to the installed candidate version.
 Then run:
 
 ```sh
-java -cp /absolute/consumer-build-1.0.0.jar:/absolute/soklet-4.0.0.jar example.ConsumerSmoke
+java -cp "/absolute/consumer-build-1.0.0.jar:/absolute/soklet-$soklet_version.jar" example.ConsumerSmoke
 ```
 
 Repeat using Java 21 and 25. Gradle 9.1.0 supports both runtimes;

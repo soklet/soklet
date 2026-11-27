@@ -4,7 +4,7 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.soklet</groupId>
     <artifactId>soklet</artifactId>
-    <version>4.0.0</version>
+    <version>4.1.0-SNAPSHOT</version>
     <packaging>jar</packaging>
     <name>Soklet</name>
     <description>A zero-dependency HTTP/1.1 server and routing library for Java, well-suited for building RESTful APIs, broadcasting Server-Sent Events, and serving Model Context Protocol endpoints.</description>
@@ -407,15 +407,14 @@
         </profile>
 
         <!--
-            The compatibility gate compares the complete public/protected API
-            with the released 3.5.1 artifact. The repository-owned verifier,
-            rather than japicmp's coarse break/no-break switches, adjudicates
-            the generated XML against the exact reviewed current MCP removal
-            and incompatibility set. The immutable Phase 0 set remains
-            separate historical evidence.
+            Compare the current public/protected API with the latest published
+            release. Differences are reported for review.
         -->
         <profile>
             <id>api-diff</id>
+            <properties>
+                <soklet.apiDiff.baseline>4.0.0</soklet.apiDiff.baseline>
+            </properties>
             <build>
                 <plugins>
                     <plugin>
@@ -448,7 +447,7 @@
                                 <dependency>
                                     <groupId>com.soklet</groupId>
                                     <artifactId>soklet</artifactId>
-                                    <version>3.5.1</version>
+                                    <version>${soklet.apiDiff.baseline}</version>
                                     <type>jar</type>
                                 </dependency>
                             </oldVersion>

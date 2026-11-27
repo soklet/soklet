@@ -1,21 +1,18 @@
 # MCP API reports and convention checks
 
-API comparisons are advisory. Normal CI generates japicmp reports, compares the
-extracted incompatibilities with `current-incompatibilities.jsonl`, and writes
-added, removed, and changed symbols to the job summary. Differences do not fail
-CI and do not require a ledger or signature-snapshot refresh.
+Normal CI compares the current public and protected API with the published
+`com.soklet:soklet:4.0.0` JAR. Its advisory summary lists removed or incompatible symbols
+and the changes japicmp found. Run the same comparison locally with
+`sh scripts/api-diff/verify.sh`.
 
-To summarize an existing generated report locally:
+To summarize an extracted report:
 
 ```sh
-node scripts/api-diff/summarize.mjs api/mcp/current-incompatibilities.jsonl \
+node scripts/api-diff/summarize.mjs --since 4.0.0 \
   target/japicmp/mcp-api-diff.incompatibilities.jsonl
 ```
 
-The comparison artifact remains released `com.soklet:soklet:3.5.1` while 4.0.0 is
-unreleased. After 4.0.0 is published, move the Maven `api-diff` profile's old
-artifact to 4.0.0 and choose an appropriate advisory reference ledger for later
-4.x work. Do not change the baseline to an unpublished artifact.
+The 3.5.1 incompatibility ledger records the earlier 4.0 migration.
 
 Public MCP convention tests discover current exported types directly. They
 check nullability annotations, reference-type scalars, Javadoc coverage, and

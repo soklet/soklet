@@ -38,8 +38,8 @@ reflection, and heap sampling. The measured lifecycle then records:
    memory held by the probe's own stopped-runtime references as a leak.
 
 The writer latch proves the first event has left each queue before filling it.
-For each further event, `SseBroadcaster.broadcastEvent` uses each client's
-context to make distinct payloads. Read-only inspection of private queue
+For each further event, `SseBroadcaster.broadcastEventBy` uses each client's
+Integer context to make distinct payloads. Read-only inspection of private queue
 carriers verifies exact depth, order, client-specific content, and distinct
 `SseEvent`, data `String`, and serialized byte-array identities. The reflective
 adapter fails if those internal carriers change; it never mutates production

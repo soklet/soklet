@@ -13,6 +13,7 @@ package com.soklet;
 
 import com.soklet.annotation.GET;
 import com.soklet.annotation.SseEventSource;
+import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -34,6 +35,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import static com.soklet.TestSupport.findFreePort;
 import static org.junit.jupiter.api.Assertions.*;
@@ -137,6 +139,13 @@ class HttpTransportResponseFeedbackIsolationTests {
 			@Override public TransportIdentity getTransportIdentity() { return delegate.getTransportIdentity(); }
 			@Override public Optional<? extends SseBroadcaster> acquireBroadcaster(ResourcePath path) {
 				return delegate.acquireBroadcaster(path);
+			}
+
+			@Override
+			@NonNull
+			public Long terminateConnections(
+					@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+				return delegate.terminateConnections(connectionPredicate);
 			}
 			@Override public TransportRuntime attach(SseTransportAttachmentContext context, StartupContext startup) {
 				RequestHandler upstream = context.getAdmissionFencedRequestHandler();

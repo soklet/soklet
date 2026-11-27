@@ -26,6 +26,7 @@ import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
@@ -129,6 +130,64 @@ public interface SseServer {
 			@Nullable ResourcePath resourcePath);
 
 	/**
+	 * Terminates selected connections across this server's SSE endpoints. A decorator
+	 * must forward the operation to its delegate.
+	 * <p>
+	 * When calling after a policy change, make that policy visible to new
+	 * handshakes before calling so ordinary admission uses the current policy.
+	 * <p>
+	 * The call captures a cutoff when it begins. It covers accepted connections and
+	 * handshakes that entered application request handling before that cutoff. A
+	 * covered handshake that is still unresolved can finish the HTTP response. If
+	 * accepted, Soklet checks it before initializing the stream. A connection
+	 * canceled before it is admitted for activation closes without joining its
+	 * broadcaster. Later handshakes go through ordinary admission. A call from an
+	 * SSE resource method also covers that request if it is accepted. To exclude this handshake,
+	 * pass a fresh context to {@link SseHandshakeResult#acceptWithClientContext(Object)} and exclude
+	 * that exact instance by reference. Other matching handshakes can overlap and terminate each other.
+	 * Use an endpoint-specific context or resource method to limit the scope. A native
+	 * {@code EventSource} reconnects after its stream ends, so granting ownership on every handshake
+	 * can let two clients repeatedly evict each other. For replacement, assign a fresh page ID when
+	 * ownership changes, terminate the superseded ID, and check the current owner on every handshake.
+	 * Reject superseded clients with HTTP {@code 204} to stop automatic reconnection.
+	 * A predicate using {@link SseConnection#getClientContext(Class)} and {@link Optional#isPresent()}
+	 * skips missing or incompatible contexts. Match those explicitly when the policy requires it.
+	 * <p>
+	 * By the time this method returns, a selected connection cannot admit another
+	 * event, comment, or heartbeat. The built-in server admits a frame at the final
+	 * open check after the write observers run and before the write deadline is
+	 * scheduled. Its single writer may finish all or part of one already admitted
+	 * frame. Queued frames are discarded. Bytes already accepted by the transport can still arrive.
+	 * <p>
+	 * The first termination reason wins. When this operation wins, observers and
+	 * metrics collectors receive {@link StreamTerminationReason#APPLICATION_CANCELED}
+	 * with an empty cause through the usual lifecycle callbacks. This method can
+	 * be called from a callback and does not wait for establishment or termination
+	 * callbacks, initializers, socket writers, or peers to finish. The built-in
+	 * server requests interruption of an initializer running on another thread. Each canceled
+	 * connection retains its lifecycle slot until outstanding work and termination callbacks finish.
+	 * A reconnect during that interval can receive HTTP {@code 503} at capacity.
+	 * <p>
+	 * The predicate runs on the calling thread for accepted connections and can
+	 * run later on a handshake thread for a covered handshake. Deferred predicates run after the
+	 * handshake's request interceptor scope exits and before its initializer. Keep the predicate
+	 * nonblocking. Capture the values it needs before calling, or read current in-memory state.
+	 * The built-in server has already retired the handshake deadline and a peer disconnect does
+	 * not interrupt a deferred predicate. Simulator teardown does not interrupt it either.
+	 * The predicate runs outside framework locks and must be safe to call concurrently.
+	 * If it throws, Soklet selects that
+	 * connection for termination. Each scan that has failures logs one internal error
+	 * with the failure count and the first exception as its cause, without rendering
+	 * client contexts.
+	 *
+	 * @param connectionPredicate selects the connections to terminate
+	 * @return the number of terminations this call elected during its scan, excluding
+	 *         deferred handshake decisions. Returns zero before startup or after termination
+	 */
+	@NonNull
+	Long terminateConnections(@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate);
+
+	/**
 	 * Request/response processing contract for {@link SseServer} implementations.
 	 * <p>
 	 * This is used internally by {@link com.soklet.Soklet} instances to "talk" to a {@link SseServer}.
@@ -165,9 +224,10 @@ public interface SseServer {
 		 * must perform that terminal close themselves.
 		 * <p>
 		 * For an actually accepted connection, the transport preserves the
-		 * {@link SseHandshakeResult.Accepted#getClientContext() client context} and invokes
-		 * any {@link SseHandshakeResult.Accepted#getClientInitializer() initializer} once
-		 * after writing the accepted response. Initialization is bounded; queued catch-up
+		 * {@link SseHandshakeResult.Accepted#getClientContext() client context}. After writing
+		 * the accepted response and checking deferred termination predicates, it invokes any
+		 * {@link SseHandshakeResult.Accepted#getClientInitializer() initializer} once if the stream
+		 * is still open. Initialization is bounded; queued catch-up
 		 * writes and broadcaster activation wait for successful return. Initializer failure,
 		 * admission failure or prior termination prevents activation. The transport owns
 		 * connection lifetime, queue bounds, shutdown and honest termination proof.
@@ -502,6 +562,12 @@ public interface SseServer {
 		 * and caller-runs rejection policies can block connection admission.
 		 * A custom executor controls its own worker and queue sizing. The configured request-handler
 		 * concurrency plus queue capacity still bounds pending header-reading and application-handshake admission.
+		 * <p>
+		 * Event-source resource methods and {@link SseClientInitializer}s run on this executor's
+		 * workers. The default executor uses virtual threads. Before a handshake or unparsed-rejection
+		 * task returns its worker, Soklet clears any interrupt the task left pending, including one from
+		 * a handshake timeout or application code. During forced shutdown it leaves the stop interrupt
+		 * pending so the executor's workers can observe it.
 		 *
 		 * @param requestHandlerExecutorServiceSupplier executor supplier, or
 		 * {@code null} for the default

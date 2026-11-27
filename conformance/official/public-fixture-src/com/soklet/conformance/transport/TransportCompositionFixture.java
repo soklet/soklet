@@ -23,6 +23,7 @@ import com.soklet.Request;
 import com.soklet.ResourcePath;
 import com.soklet.ShutdownContext;
 import com.soklet.SseBroadcaster;
+import com.soklet.SseConnection;
 import com.soklet.SseHandshakeResult;
 import com.soklet.SseServer;
 import com.soklet.SseTransportAttachmentContext;
@@ -43,6 +44,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 import static java.util.Objects.requireNonNull;
 
@@ -253,6 +255,13 @@ public final class TransportCompositionFixture {
 			return Optional.empty();
 		}
 
+		@Override
+		public Long terminateConnections(Predicate<? super SseConnection> connectionPredicate) {
+			requireNonNull(connectionPredicate);
+			this.probe.record("sse-leaf:terminate-connections");
+			return 0L;
+		}
+
 		/** Dispatches one handshake through every installed handler wrapper. */
 		public void dispatchTestRequest() throws InterruptedException {
 			CountDownLatch response = new CountDownLatch(1);
@@ -333,6 +342,12 @@ public final class TransportCompositionFixture {
 			this.probe.record(this.name + ":broadcaster");
 			return this.delegate.acquireBroadcaster(resourcePath);
 		}
+
+		@Override
+		public Long terminateConnections(Predicate<? super SseConnection> connectionPredicate) {
+			this.probe.record(this.name + ":terminate-connections");
+			return this.delegate.terminateConnections(connectionPredicate);
+		}
 	}
 
 	private static final class OwningHttpDecorator implements HttpServer {
@@ -409,6 +424,12 @@ public final class TransportCompositionFixture {
 				ResourcePath resourcePath) {
 			this.probe.record(this.name + ":broadcaster");
 			return this.delegate.acquireBroadcaster(resourcePath);
+		}
+
+		@Override
+		public Long terminateConnections(Predicate<? super SseConnection> connectionPredicate) {
+			this.probe.record(this.name + ":terminate-connections");
+			return this.delegate.terminateConnections(connectionPredicate);
 		}
 	}
 

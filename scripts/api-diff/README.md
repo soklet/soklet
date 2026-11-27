@@ -1,4 +1,16 @@
-# MCP API-diff gate
+# Public API compatibility report
+
+Run `sh scripts/api-diff/verify.sh` with Maven, Node.js, and JDK 21 to compare
+the current public and protected API with the published 4.0.0 JAR. The
+comparison produces the full and modified japicmp XML reports, a JSONL list of
+incompatibilities, and a Markdown summary under `target/japicmp/`. Normal CI
+posts the summary for review. Intentional API changes can appear directly in
+this advisory report.
+
+## Historical 3.5.1 comparison and freeze process
+
+The description below records the old 4.0 development workflow. The optional
+`scripts/verify-mcp-api-freezes.sh` selects that historical baseline explicitly.
 
 The gate compares the checked-out Soklet source with the released 3.5.1
 artifact and turns japicmp 0.26.2 XML into a reviewed, bidirectional set of
@@ -7,11 +19,13 @@ removed or incompatible JVM symbols.
 Run it with a supported JDK, Maven, and Node.js available:
 
 ```sh
-scripts/api-diff/verify.sh
+scripts/api-diff/verify.sh --historical-3.5.1
 ```
 
 CI selects JDK 21 explicitly; the script itself uses the caller-selected JDK.
-The Maven profile pins both the 3.5.1 baseline coordinate and japicmp version.
+The Maven profile defaults to the 4.0.0 baseline and pins the japicmp version.
+The historical command selects 3.5.1 and checks the older ledger. Running it
+on 4.1 development sources will report changes made since that ledger was recorded.
 It disables japicmp's text diff report because that renderer sorts generic
 parameter templates in place before XML serialization. The XML and signature
 snapshots retain source declaration order, so swapping `<T, R>` to `<R, T>`

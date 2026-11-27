@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { isMainModule, sokletJarVersion } from './soklet-artifact.mjs';
 import { verifySokletCoreJar, verifySurefireReports } from './verify-surefire-reports.mjs';
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -111,7 +112,9 @@ public class BarebonesSmoke {
 
 export async function verifySiblingProjects({ candidateJar, workspace = resolve(projectRoot, '..'), projects = siblingProjects, jdk21Home = process.env.SOKLET_JDK21_HOME, jdk25Home = process.env.SOKLET_JDK25_HOME, mavenCache, offline = false }, { run = execute, environmentForJava = javaEnvironment, smoke = barebonesSmoke } = {}) {
   const selectedJar = realpathSync(resolve(candidateJar));
-  const selectedHash = createHash('sha256').update(readFileSync(selectedJar)).digest('hex');
+  const selectedBytes = readFileSync(selectedJar);
+  const selectedHash = createHash('sha256').update(selectedBytes).digest('hex');
+  const selectedVersion = sokletJarVersion(selectedBytes);
   verifySokletCoreJar(selectedJar, selectedHash);
   if (!projects.length || new Set(projects).size !== projects.length || projects.some(name => !siblingProjects.includes(name)))
     throw new Error(`Choose distinct projects from: ${siblingProjects.join(', ')}`);
@@ -128,7 +131,7 @@ export async function verifySiblingProjects({ candidateJar, workspace = resolve(
     const repository = join(scratch, 'repository');
     if (mavenCache) cpSync(resolve(mavenCache), repository, { recursive: true, mode: constants.COPYFILE_FICLONE });
     else mkdirSync(repository);
-    const version = `4.0.0-validation-${selectedHash.slice(0, 12)}`;
+    const version = `${selectedVersion}-validation-${selectedHash.slice(0, 12)}`;
     const maven = process.env.SOKLET_VALIDATION_MAVEN ?? 'mvn';
     const base = ['-B', '-ntp', ...(offline ? ['-o'] : []), `-Dmaven.repo.local=${repository}`, '-Dgpg.skip=true'];
     const installedJar = join(repository, 'com/soklet/soklet', version, `soklet-${version}.jar`);
@@ -174,7 +177,7 @@ export function parseSiblingArguments(args) {
   return options;
 }
 
-if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   try { await verifySiblingProjects(parseSiblingArguments(process.argv.slice(2))); }
   catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; }
 }

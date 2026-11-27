@@ -226,7 +226,8 @@ public sealed interface SseHandshakeResult permits SseHandshakeResult.Accepted, 
 			 * <p>
 			 * For example, an application might want to broadcast differently-formatted payloads based on the client's locale - a {@link java.util.Locale} object could be specified as client context.
 			 * <p>
-			 * Server-Sent Events can then be broadcast per-locale via {@link SseBroadcaster#broadcastEvent(Function, Function)}.
+			 * Use {@link SseConnection#getClientContext(Class)} to select recipients and
+			 * group them by locale in {@link SseBroadcaster#broadcastEventBy(Function, Function)}.
 			 *
 			 * @param clientContext custom context, or {@code null} to configure no client context
 			 * @return this builder, for chaining
@@ -321,7 +322,8 @@ public sealed interface SseHandshakeResult permits SseHandshakeResult.Accepted, 
 		/**
 		 * Returns the client context, if specified, for this accepted Server-Sent Event handshake.
 		 * <p>
-		 * Useful for "targeted" broadcasts via {@link SseBroadcaster#broadcastEvent(Function, Function)}.
+		 * Available through {@link SseConnection#getClientContext(Class)} when
+		 * selecting recipients for {@link SseBroadcaster#broadcastEventBy(Function, Function)}.
 		 *
 		 * @return the client context, or {@link Optional#empty()} if none was specified
 		 */
@@ -343,11 +345,10 @@ public sealed interface SseHandshakeResult permits SseHandshakeResult.Accepted, 
 		@Override
 		@NonNull
 		public String toString() {
-			return format("%s{headers=%s, cookies=%s, clientContext=%s clientInitializer=%s}",
-					Accepted.class.getSimpleName(), getHeaders(), getCookies(),
-					(getClientContext().isPresent() ? getClientContext().get() : "[not specified]"),
-					(getClientInitializer().isPresent() ? "[specified]" : "[not specified]")
-			);
+			return format("Accepted{headerCount=%d, cookieCount=%d, clientContextType=%s, hasInitializer=%s}",
+					getHeaders().size(), getCookies().size(),
+					this.clientContext == null ? "none" : this.clientContext.getClass().getTypeName(),
+					this.clientInitializer != null);
 		}
 
 		@Override

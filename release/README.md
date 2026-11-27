@@ -14,18 +14,19 @@ scripts/validate-release-candidate.sh
 
 This runs the full Maven verification with signing skipped and tests enabled.
 Use Java 21 for publication artifacts and set `SOKLET_JAVADOC_HOME` to a Java 26
-JDK for Javadoc. Java 25 is a compatibility-test build, not the publishing output. It requires no clean/committed checkout, release manifest, or receipts.
+JDK for Javadoc. On Java 25 run `scripts/validate-release-candidate.sh --compatibility`.
 The manual **Release Verification** workflow labels the Java 21 leg **Publishing
 build** and uploads its POM, main, sources, and Javadoc JARs together. The Java 25
 leg is **Compatibility check**. Validation prints SHA-256 values for the four
 publication files; compare them with `promotion-preparation.json` when selecting
 artifacts for signing.
 
-The sibling job defaults to the 4.0 development branches: `feature/2.0.0` for
-the javax and Jakarta adapters, and `feature/mcp-v2` for OpenTelemetry, ToyStore,
-and barebones. The optional `javax_ref`, `jakarta_ref`, `otel_ref`,
-`toystore_ref`, and `barebones_ref` dispatch inputs accept another branch, tag,
-or commit, for example `main` after those branches merge.
+The sibling job targets the Toy Store 4.1 SSE port on `feature/soklet-4.1`.
+That ref must be available in the Toy Store remote when the job runs. Supply
+`toystore_ref` to select its commit or use `main` once it contains the port.
+The javax and Jakarta adapters default to `feature/2.0.0`. OpenTelemetry and
+barebones default to `feature/mcp-v2`. Their dispatch inputs accept a branch,
+tag, or commit.
 
 By default, core checkouts use the selected branch's dispatch commit, so a
 branch advancing does not change the core source on a failed-job retry. An
@@ -37,7 +38,9 @@ artifact. Upload failure fails the producer so a failed-job retry can recover.
 Diagnostic test-result artifacts remain separate for each attempt.
 
 Normal CI retains static analysis, protocol conformance, documentation, packaged
-consumer, fuzz, and soak checks. API comparisons produce advisory reports.
+consumer, fuzz, and soak checks. The advisory API report compares the candidate
+with the published 4.0.0 JAR and lists removed or incompatible public and protected symbols.
+Run it locally with `sh scripts/api-diff/verify.sh`.
 
 The standalone inventory and historical-evidence verifiers remain available for
 optional historical investigation. The lifecycle, matrix-closure, and
@@ -64,8 +67,7 @@ source hashes, deployment order, or timing.
 
 The manual **Release Verification** workflow also runs the sibling projects and
 the real TypeScript/Go SDK checks against the exact JAR from its JDK 21 publishing
-build. Sibling sources use the selected workflow refs, which default to the 4.0
-development branches listed above. These are
+build. Sibling sources use the workflow refs listed above. These are
 ordinary compilation, behavior, and protocol checks; no receipt assembly or
 source snapshot approval is involved.
 
@@ -75,7 +77,7 @@ and run from `soklet/`:
 ```sh
 export SOKLET_JDK21_HOME=/absolute/path/to/jdk-21
 export SOKLET_JDK25_HOME=/absolute/path/to/jdk-25
-node scripts/verify-sibling-projects.mjs target/soklet-4.0.0.jar --workspace ..
+node scripts/verify-sibling-projects.mjs "target/soklet-$(sh scripts/soklet-version.sh).jar" --workspace ..
 ```
 
 The runner snapshots those source trees into temporary directories, installs the
@@ -91,7 +93,7 @@ the selected JAR.
 With Java 21, Node/npm, and Go 1.25 or newer on `PATH`, run both SDK roundtrips:
 
 ```sh
-node scripts/verify-mcp-interoperability.mjs target/soklet-4.0.0.jar
+node scripts/verify-mcp-interoperability.mjs "target/soklet-$(sh scripts/soklet-version.sh).jar"
 ```
 
 Append `typescript` or `go` to select one. The checked-in package lock and Go sums
@@ -127,6 +129,20 @@ SOKLET_SOAK_PROFILE=release mvn -B -ntp -f soak/pom.xml test
 
 Use [the benchmark guide](../BENCHMARKS.md) for JMH comparisons of changed hot
 paths. These checks need no benchmark approval receipt or historical ledger.
+
+## Main website policy
+
+The owner's October 12 policy keeps `soklet.com` independent of the library
+release. The owner may deploy it at any time. It has no candidate gate,
+release-manifest pin, frozen source or output hash, required release tag,
+deployment order, or G4/U9/G5 dependency. Website edits and deployments do not
+invalidate a library candidate or its receipts. Earlier website-gate records
+remain historical provenance, not current requirements.
+
+The site's own documentation, build, and source-link checks remain useful
+content-quality checks. The four packaged Javadoc sites retain their accepted
+artifact provenance, payload-parity, and publication contracts in the
+[G5 runbook](G5_RELEASE_RUNBOOK.md#9-import-and-deploy-all-four-packaged-javadoc-sites).
 
 ## Historical release notes (superseded 2026-11-12)
 
@@ -170,20 +186,6 @@ as `READY`, including the five downstream gates at their published commits.
 `READY` records an executable, pinned validation path. The workflow records
 candidate results in typed PASS receipts tied to the candidate commit.
 
-## Main website policy
-
-The owner's October 12 policy keeps `soklet.com` independent of the library
-release. The owner may deploy it at any time. It has no candidate gate,
-release-manifest pin, frozen source or output hash, required release tag,
-deployment order, or G4/U9/G5 dependency. Website edits and deployments do not
-invalidate a library candidate or its receipts. Earlier website-gate records
-remain historical provenance, not current requirements.
-
-The site's own documentation, build, and source-link checks remain useful
-content-quality checks. The four packaged Javadoc sites retain their accepted
-artifact provenance, payload-parity, and publication contracts in the
-[G5 runbook](G5_RELEASE_RUNBOOK.md#9-import-and-deploy-all-four-packaged-javadoc-sites).
-
 After the owner-approved Roots/Sampling removal, current development fixtures
 use elicitation. Production tests verify error-mapping manifest SHA-256
 `13cb8b1158958bc553d8d9b65cd454c2d3e1bcebdd054267e55d9dbb0336706c`
@@ -209,8 +211,8 @@ the [September 29 refreeze](../api/mcp/README.md#2026-09-29-current-mcp-g2-refre
 supersedes that requirement. The current API snapshots must still pass the
 immutable candidate's API-freeze gate.
 
-The release-harness registry retains five executable evidence producers. Two
-are blocking imported release gates:
+The former release process used five evidence producers. The following two
+were blocking imported release gates for 4.0.0.
 
 - `release-scans` combines candidate-bound CodeQL, SpotBugs, Gitleaks, and
   runtime-dependency reports. CodeQL and Gitleaks findings require exact,

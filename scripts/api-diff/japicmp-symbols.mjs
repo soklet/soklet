@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
+import { isMainModule } from '../soklet-artifact.mjs';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
 import { TextDecoder } from 'node:util';
 
 const CHANGE_STATUSES = new Set(['NEW', 'REMOVED', 'UNCHANGED', 'MODIFIED']);
@@ -1746,7 +1746,7 @@ function usage() {
     '  japicmp-symbols.mjs --extract-signatures <japicmp.xml> <phase.includes> <signatures.jsonl>',
     '  japicmp-symbols.mjs --verify-signatures <japicmp.xml> <phase.includes> <reviewed-signatures.jsonl>',
     '  japicmp-symbols.mjs --verify-inventory <japicmp.xml> <non-mcp.allowlist> <phase-4.includes> <phase-5.includes> <phase-6.includes> <provisional.includes>',
-    '  japicmp-symbols.mjs --verify-report-pair <modified-only.xml> <full.xml>',
+    '  japicmp-symbols.mjs --verify-report-pair <modified-only.xml> <full.xml> [baseline-version]',
   ].join('\n'));
 }
 
@@ -1785,21 +1785,21 @@ function main() {
       includePaths.map(readUtf8),
     );
     process.stdout.write(`Verified ${count} reviewed current-side API owner(s)\n`);
-  } else if (command === '--verify-report-pair' && paths.length === 2) {
-    const [modifiedOnlyPath, fullPath] = paths;
+  } else if (command === '--verify-report-pair' && (paths.length === 2 || paths.length === 3)) {
+    const [modifiedOnlyPath, fullPath, baseline = '3.5.1'] = paths;
     verifyJapicmpReportPair(
       readUtf8(modifiedOnlyPath),
       readUtf8(fullPath),
-      '3.5.1',
-      'soklet-3.5.1.jar',
+      baseline,
+      `soklet-${baseline}.jar`,
     );
-    process.stdout.write('Verified matched japicmp report pair against Soklet 3.5.1\n');
+    process.stdout.write(`Verified matched japicmp report pair against Soklet ${baseline}\n`);
   } else {
     usage();
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(import.meta.url)) {
   try {
     main();
   } catch (error) {

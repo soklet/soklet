@@ -23,6 +23,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -250,6 +254,7 @@ public class StreamingOwnershipSupervisionTests {
 	public void typedCancelationAndWrappedInterruptionDoNotClaimProducerDiagnostics() throws Exception {
 		for (Exception exit : List.of(
 				new StreamingResponseCanceledException(StreamTerminationReason.CLIENT_DISCONNECTED),
+				new java.io.InterruptedIOException("interrupted upstream IO"),
 				new IOException("wrapped upstream interruption", new InterruptedException()))) {
 			CountDownLatch entered = new CountDownLatch(1);
 			CountDownLatch release = new CountDownLatch(1);
@@ -272,6 +277,64 @@ public class StreamingOwnershipSupervisionTests {
 					release.countDown();
 				}
 			}
+		}
+	}
+
+	@Test
+	public void wrappersOfTheElectedCauseRetainOnlyIndependentSuppressedEvidence() throws Exception {
+		for (boolean hasSuppressedFailure : List.of(false, true)) {
+			IOException elected = new IOException("backend failed");
+			IOException other = new IOException("backend failed");
+			IOException wrapper = new IOException("writer failed", new IOException("backend failed", elected));
+			if (hasSuppressedFailure) wrapper.addSuppressed(other);
+			CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+			try (Fixture fixture = new Fixture()) {
+				try {
+					fixture.start(stream -> { entered.countDown(); awaitUninterruptibly(release); throw wrapper; });
+					await(entered);
+					fixture.source.close(StreamTerminationReason.CLIENT_DISCONNECTED, elected);
+					await(fixture.terminated);
+					release.countDown();
+					fixture.awaitRetirement();
+					Assertions.assertEquals(hasSuppressedFailure ? List.of(other) : List.of(), fixture.diagnostics);
+					Assertions.assertSame(elected, fixture.cause.get());
+					Assertions.assertEquals(StreamTerminationReason.CLIENT_DISCONNECTED, fixture.reason.get());
+				} finally { release.countDown(); }
+			}
+		}
+	}
+
+	@Test
+	public void backendSocketReadTimeoutAfterCancelationIsReportedWithItsOriginalCause() throws Exception {
+		InetAddress loopback = InetAddress.getLoopbackAddress();
+		CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+		AtomicReference<SocketTimeoutException> timedOut = new AtomicReference<>();
+		try (ServerSocket backend = new ServerSocket(0, 1, loopback);
+				 Socket reader = new Socket(loopback, backend.getLocalPort());
+				 Socket silentPeer = backend.accept();
+				 Fixture fixture = new Fixture()) {
+			reader.setSoTimeout(100);
+			try {
+				fixture.start(stream -> {
+					entered.countDown();
+					awaitUninterruptibly(release);
+					try {
+						reader.getInputStream().read();
+					} catch (SocketTimeoutException timeout) {
+						timedOut.set(timeout);
+						throw timeout;
+					}
+				});
+				await(entered);
+				fixture.source.close(StreamTerminationReason.CLIENT_DISCONNECTED, null);
+				await(fixture.terminated);
+				release.countDown();
+				fixture.awaitRetirement();
+				Assertions.assertNotNull(timedOut.get());
+				Assertions.assertEquals(List.of(timedOut.get()), fixture.diagnostics);
+				Assertions.assertEquals(StreamTerminationReason.CLIENT_DISCONNECTED, fixture.reason.get());
+				Assertions.assertNull(fixture.cause.get());
+			} finally { release.countDown(); }
 		}
 	}
 

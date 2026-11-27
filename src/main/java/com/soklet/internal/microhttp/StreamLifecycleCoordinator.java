@@ -83,6 +83,7 @@ public final class StreamLifecycleCoordinator {
 	private final @NonNull ScheduledThreadPoolExecutor supervisor;
 	private boolean accepting = true;
 	private boolean forced;
+	private boolean establishmentInterruptionRequested;
 	private boolean infrastructureStopping;
 	private long nextId;
 
@@ -131,7 +132,7 @@ public final class StreamLifecycleCoordinator {
 		// another reservation's work behind them. Admission remains the work bound.
 		this.terminationExecutor = new ObservationExecutor(capacity, "stream-termination");
 		this.diagnosticExecutor = new ObservationExecutor(capacity, "stream-diagnostic");
-		// One delivery per canceled producer, paid for by its retained reservation.
+		// A reservation retains interrupt delivery for its producer or simulated establishment callback.
 		// Idle streams do not allocate an interrupt-delivery worker.
 		this.interruptExecutor = new ObservationExecutor(capacity, "stream-interrupt");
 		this.supervisor = new ScheduledThreadPoolExecutor(1, threadFactory("stream-supervisor"));
@@ -230,6 +231,25 @@ public final class StreamLifecycleCoordinator {
 		}
 		for (Reservation reservation : retained)
 			reservation.cancel(StreamTerminationReason.SERVER_STOPPING, null);
+	}
+
+	/**
+	 * Publishes forced shutdown for establishment callbacks. Live executors interrupt running workers.
+	 * Simulated callbacks register their caller here for interrupt delivery, even on canceled streams.
+	 */
+	public void interruptEstablishmentCallbacks() {
+		List<InterruptDeliveryTask> deliveries = new ArrayList<>();
+		synchronized (this.lock) {
+			if (this.establishmentInterruptionRequested)
+				return;
+			this.establishmentInterruptionRequested = true;
+			for (Reservation reservation : this.reservations) {
+				if (reservation.establishmentCallback != null)
+					deliveries.add(reservation.retainInterruptDelivery(reservation.establishmentCallback));
+			}
+		}
+		for (InterruptDeliveryTask delivery : deliveries)
+			submitInterruptDelivery(delivery);
 	}
 
 	/**
@@ -437,7 +457,9 @@ public final class StreamLifecycleCoordinator {
 		@Nullable
 		private Thread producerThread;
 		@Nullable
-		private ProducerInterruptDelivery producerInterruptDelivery;
+		private ExecutionInterruptDelivery producerInterruptDelivery;
+		@Nullable
+		private ExecutionInterruptDelivery establishmentCallback;
 		@Nullable
 		private volatile StreamTerminationReason reason;
 		@Nullable
@@ -607,15 +629,32 @@ public final class StreamLifecycleCoordinator {
 		}
 
 		/**
-		 * Runs a simulator producer or an SSE initializer on its already-admitted calling
+		 * Runs a simulator HTTP producer on its already-admitted calling
 		 * thread with physical-work and interruption accounting. HTTP network producers
 		 * must use {@link #execute(ExecutorService, Runnable)}. SSE adapters separately
 		 * retain their enclosing handshake and asynchronous connection envelopes.
+		 * The caller owns this thread. Soklet never clears its interrupt status:
+		 * once a cancelation interrupt has been consumed, a pending interrupt can
+		 * belong to the host.
 		 * Returns false when cancelation or scope shutdown suppressed entry.
 		 */
 		public boolean executeInline(@NonNull Runnable producer) {
+			return executeInline(producer, false);
+		}
+
+		/**
+		 * Runs an SSE initializer on its live handler or dedicated simulator worker. If this reservation interrupted
+		 * the worker, clear its pending interrupt before reuse unless it was already
+		 * interrupted on entry. Never use this boundary for a simulator caller's thread.
+		 */
+		public boolean executeOnTransportThread(@NonNull Runnable producer) {
+			return executeInline(producer, true);
+		}
+
+		private boolean executeInline(@NonNull Runnable producer, boolean transportOwnsThread) {
 			requireNonNull(producer);
-			ProducerInterruptDelivery interruptDelivery;
+			boolean clearCancelationInterrupt = transportOwnsThread && !Thread.currentThread().isInterrupted();
+			ExecutionInterruptDelivery interruptDelivery;
 			synchronized (lock) {
 				if (this.producerState == ProducerState.RETIRED)
 					return false;
@@ -628,7 +667,7 @@ public final class StreamLifecycleCoordinator {
 				}
 				this.producerState = ProducerState.RUNNING;
 				this.producerThread = Thread.currentThread();
-				interruptDelivery = new ProducerInterruptDelivery(this.producerThread);
+				interruptDelivery = new ExecutionInterruptDelivery(this.producerThread);
 				this.producerInterruptDelivery = interruptDelivery;
 			}
 			try {
@@ -640,7 +679,8 @@ public final class StreamLifecycleCoordinator {
 			} finally {
 				// A claimed interrupt may invoke a blocking channel-close callback.
 				// Fence thread reuse outside the coordinator lock until it returns.
-				interruptDelivery.retire();
+				if (interruptDelivery.retire() && clearCancelationInterrupt)
+					Thread.interrupted();
 				synchronized (lock) {
 					this.producerThread = null;
 					this.producerInterruptDelivery = null;
@@ -697,12 +737,20 @@ public final class StreamLifecycleCoordinator {
 			if (this.productionComplete || this.producerThread == null
 					|| sameInstance(this.producerThread, Thread.currentThread()))
 				return null;
+			return retainInterruptDelivery(requireNonNull(this.producerInterruptDelivery));
+		}
+
+		/** Caller holds the coordinator lock. Delivery remains physical work until it runs or is retired. */
+		private @NonNull InterruptDeliveryTask retainInterruptDelivery(@NonNull ExecutionInterruptDelivery target) {
 			if (this.retainedWork == Long.MAX_VALUE)
 				throw new IllegalStateException("Too many retained streaming work obligations");
-			InterruptDeliveryTask delivery = new InterruptDeliveryTask(this,
-					requireNonNull(this.producerInterruptDelivery), new Work());
+			InterruptDeliveryTask delivery = new InterruptDeliveryTask(this, target, new Work());
 			this.retainedWork++;
 			return delivery;
+		}
+
+		public boolean isEstablishmentInterruptionRequested() {
+			synchronized (lock) { return establishmentInterruptionRequested; }
 		}
 
 		public boolean isCanceled() {
@@ -851,6 +899,42 @@ public final class StreamLifecycleCoordinator {
 		/** One application abort/cancelation batch, independently accounted from observers. */
 		public void dispatchCallbacks(@NonNull Runnable callbacks) {
 			dispatch(0, callbacks);
+		}
+
+		/**
+		 * Runs one callback of an accepted simulated SSE handshake. Admission or the
+		 * pending termination notification retains this reservation even after an
+		 * application cancellation. Only forced simulator teardown interrupts the callback.
+		 */
+		public void runEstablishmentCallback(@NonNull Runnable callback) {
+			requireNonNull(callback);
+			ExecutionInterruptDelivery current = new ExecutionInterruptDelivery(Thread.currentThread());
+			boolean forcedOnEntry;
+			synchronized (lock) {
+				if (this.retired || this.establishmentCallback != null)
+					throw new IllegalStateException("SSE establishment callback is outside its reservation");
+				this.establishmentCallback = current;
+				forcedOnEntry = establishmentInterruptionRequested;
+			}
+			try {
+				callbackExecution.accept(() -> {
+					if (forcedOnEntry && !Thread.currentThread().isInterrupted()) {
+						// A previous callback may have consumed the forced interrupt. Signal this
+						// invocation on entry without enqueueing work for a callback that can exit now.
+						try { current.deliver(); }
+						catch (Throwable failure) { reportCleanupFailure(failure); }
+					}
+					callback.run();
+				});
+			} finally {
+				// An interrupt may block in application channel cleanup. The fence prevents it
+				// from reaching a reused caller thread. Never wait under the coordinator lock.
+				current.retire();
+				synchronized (lock) {
+					this.establishmentCallback = null;
+					retireIfFinished();
+				}
+			}
 		}
 
 		/** Applies owner context to an already-retained publisher/provider call; does not admit work. */
@@ -1111,6 +1195,7 @@ public final class StreamLifecycleCoordinator {
 		private void retireIfFinished() {
 			if (this.retired || !this.publicationComplete || this.submissionPending
 					|| this.signalsRunning != 0 || this.diagnosticPending || hasPublisherWork() || this.retainedWork != 0L
+					|| this.establishmentCallback != null
 					|| (this.producerState != ProducerState.EXITED && this.producerState != ProducerState.RETIRED))
 				return;
 			for (JobState job : this.jobs)
@@ -1140,30 +1225,36 @@ public final class StreamLifecycleCoordinator {
 
 	private enum GraphContainment { PRESENT, ABSENT, UNKNOWN }
 
-	/** Exact producer-execution fence; never acquired while holding the coordinator lock. */
-	private static final class ProducerInterruptDelivery {
+	/** Exact producer or establishment callback execution fence; never acquired while holding the coordinator lock. */
+	private static final class ExecutionInterruptDelivery {
 		private final @NonNull Thread target;
 		private final @NonNull ReentrantLock fence = new ReentrantLock();
+		// Guarded by fence.
 		private boolean retired;
+		private boolean delivered;
 
-		private ProducerInterruptDelivery(@NonNull Thread target) {
+		private ExecutionInterruptDelivery(@NonNull Thread target) {
 			this.target = requireNonNull(target);
 		}
 
 		private void deliver() {
 			this.fence.lock();
 			try {
-				if (!this.retired)
+				if (!this.retired) {
 					this.target.interrupt();
+					this.delivered = true;
+				}
 			} finally {
 				this.fence.unlock();
 			}
 		}
 
-		private void retire() {
+		/** Stops later delivery and reports whether this fence interrupted its target. */
+		private boolean retire() {
 			this.fence.lock();
 			try {
 				this.retired = true;
+				return this.delivered;
 			} finally {
 				this.fence.unlock();
 			}
@@ -1172,12 +1263,12 @@ public final class StreamLifecycleCoordinator {
 
 	private final class InterruptDeliveryTask implements Runnable {
 		private final @NonNull Reservation reservation;
-		private final @NonNull ProducerInterruptDelivery delivery;
+		private final @NonNull ExecutionInterruptDelivery delivery;
 		private final Reservation.@NonNull Work work;
 		private final @NonNull AtomicBoolean claimed = new AtomicBoolean();
 
 		private InterruptDeliveryTask(@NonNull Reservation reservation,
-				@NonNull ProducerInterruptDelivery delivery, Reservation.@NonNull Work work) {
+				@NonNull ExecutionInterruptDelivery delivery, Reservation.@NonNull Work work) {
 			this.reservation = reservation;
 			this.delivery = delivery;
 			this.work = work;
@@ -1272,7 +1363,7 @@ public final class StreamLifecycleCoordinator {
 
 		@Override
 		public void run() {
-			ProducerInterruptDelivery interruptDelivery;
+			ExecutionInterruptDelivery interruptDelivery;
 			synchronized (lock) {
 				if (this.reservation.submissionPending && sameInstance(Thread.currentThread(), this.submittingThread))
 					throw new RejectedExecutionException("Streaming producer executor must not run submitted work inline");
@@ -1286,7 +1377,7 @@ public final class StreamLifecycleCoordinator {
 				}
 				this.reservation.producerState = ProducerState.RUNNING;
 				this.reservation.producerThread = Thread.currentThread();
-				interruptDelivery = new ProducerInterruptDelivery(this.reservation.producerThread);
+				interruptDelivery = new ExecutionInterruptDelivery(this.reservation.producerThread);
 				this.reservation.producerInterruptDelivery = interruptDelivery;
 			}
 			try {

@@ -1,10 +1,12 @@
 package com.soklet;
 
+import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -51,6 +53,13 @@ class SokletListenerAuthorityTests {
 			@Override public TransportRuntime attach(HttpTransportAttachmentContext context, StartupContext startup) { throw new AssertionError("Must reject before attachment"); }
 			@Override public TransportRuntime attach(SseTransportAttachmentContext context, StartupContext startup) { throw new AssertionError("Must reject before attachment"); }
 			@Override public Optional<SseBroadcaster> acquireBroadcaster(ResourcePath path) { return Optional.empty(); }
+
+			@Override
+			@NonNull
+			public Long terminateConnections(
+					@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+				return 0L;
+			}
 		}
 		SharedServer server = new SharedServer();
 		SokletConfig config = config(server, server, mcp(PORT, "127.0.0.1"));

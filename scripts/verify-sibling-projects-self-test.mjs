@@ -1,19 +1,25 @@
 #!/usr/bin/env node
 
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { createDeterministicZip } from './release-promotion.mjs';
+import { fixtureMainJar } from './release-artifact-fixtures.mjs';
+import { createDeterministicZip, readDeterministicZip } from './release-promotion.mjs';
 import { parseSiblingArguments, verifySiblingProjects } from './verify-sibling-projects.mjs';
 
 const scratch = mkdtempSync(join(tmpdir(), 'soklet-sibling-self-test-'));
 try {
   const candidateJar = join(scratch, 'built.jar');
-  writeFileSync(candidateJar, createDeterministicZip([
-    { path: 'META-INF/MANIFEST.MF', bytes: Buffer.from('Manifest-Version: 1.0\n\n') },
-    { path: 'com/soklet/Soklet.class', bytes: Buffer.from('fixture') },
-  ]));
+  let expectedVersion;
+  function selectCandidate(version) {
+    const bytes = fixtureMainJar(version);
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    expectedVersion = `${version}-validation-${hash.slice(0, 12)}`;
+    writeFileSync(candidateJar, bytes);
+  }
+  selectCandidate('4.1.0-SNAPSHOT');
   const projects = ['soklet-servlet-javax', 'toystore-app', 'barebones-app'];
   for (const project of projects) {
     mkdirSync(join(scratch, project, 'src'), { recursive: true });
@@ -32,7 +38,7 @@ try {
     const repository = property('maven.repo.local');
     if (args.some(value => value.endsWith(':install-file'))) {
       const version = property('version');
-      assert.match(version, /^4\.0\.0-validation-[a-f0-9]{12}$/);
+      assert.equal(version, expectedVersion);
       installedJar = join(repository, 'com/soklet/soklet', version, `soklet-${version}.jar`);
       mkdirSync(dirname(installedJar), { recursive: true });
       copyFileSync(property('file'), installedJar);
@@ -40,7 +46,7 @@ try {
       assert.equal(existsSync(join(cwd, 'target/stale.txt')), false);
       assert.equal(readFileSync(join(cwd, 'src/current.txt'), 'utf8'), 'local edits');
       assert.ok(args.includes('-DskipTests=false') && args.includes('-Dmaven.test.skip=false'));
-      assert.ok(args.some(value => value.startsWith('-Dsoklet.version=4.0.0-validation-')));
+      assert.ok(args.includes(`-Dsoklet.version=${expectedVersion}`));
       const reports = join(cwd, 'target/surefire-reports');
       mkdirSync(reports, { recursive: true });
       writeFileSync(join(reports, 'TEST-Fixture.xml'), `<testsuite tests="1" errors="0" failures="0" skipped="0"><properties><property name="java.class.path" value="${installedJar}"/></properties></testsuite>`);
@@ -62,6 +68,16 @@ try {
   assert.equal(smokeCalls, 1);
   assert.equal(existsSync(calls[0].cwd), false, 'temporary workspace must be removed');
   assert.equal(readFileSync(join(scratch, projects[0], 'target/stale.txt'), 'utf8'), 'must not copy');
+
+  selectCandidate('4.1.0');
+  await verifySiblingProjects({ ...options, projects: [projects[0]] }, { run, environmentForJava, smoke });
+  const validJar = readFileSync(candidateJar);
+  const missingProperties = readDeterministicZip(validJar).filter(entry => !entry.path.endsWith('/pom.properties'));
+  writeFileSync(candidateJar, createDeterministicZip(missingProperties));
+  const callsBefore = calls.length;
+  await assert.rejects(verifySiblingProjects(options, { run, environmentForJava, smoke }), /pom.properties/);
+  assert.equal(calls.length, callsBefore);
+  writeFileSync(candidateJar, validJar);
 
   let attempted = 0;
   await assert.rejects(verifySiblingProjects({ ...options, projects: [projects[0]] }, {

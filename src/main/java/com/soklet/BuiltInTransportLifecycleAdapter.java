@@ -283,6 +283,15 @@ final class BuiltInTransportLifecycleAdapter {
 							? null : this.delegatedStartInvocation.graphOwnerToken);
 		}
 
+		/** Called by an owned worker after timeout or cancellation can no longer interrupt its completed task. */
+		void clearHandlerTaskInterrupt() {
+			Thread.interrupted();
+			// shutdownForcibly publishes this generation's forced phase before interrupting the executors.
+			// Read after clearing so a racing forced interrupt is either restored here or still pending.
+			if (this.runtime.forced.get())
+				Thread.currentThread().interrupt();
+		}
+
 		boolean startAttempted() {
 			return this.transportStartClaimed.get();
 		}

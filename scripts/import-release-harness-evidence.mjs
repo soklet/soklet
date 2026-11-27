@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { sokletPomVersion } from './soklet-artifact.mjs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
@@ -2479,6 +2480,7 @@ function actualCandidateIdentity(candidateRoot, contract, registrySha256) {
     'release/release-harness-contracts.json',
     'release/release-validation-manifest.json',
     'scripts/create-release-harness-bundle.mjs',
+    'scripts/soklet-artifact.mjs',
     'scripts/import-release-harness-evidence.mjs',
     'scripts/import-release-harness-evidence-self-test.mjs',
     'scripts/release-validation-evidence.mjs',
@@ -2492,6 +2494,7 @@ function actualCandidateIdentity(candidateRoot, contract, registrySha256) {
   const executingCandidateRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
   const executingSourcePaths = new Set([
     'scripts/create-release-harness-bundle.mjs',
+    'scripts/soklet-artifact.mjs',
     'scripts/import-release-harness-evidence.mjs',
     'scripts/release-validation-evidence.mjs',
     ...producerSourcePaths(contract).filter((path) => path.startsWith('scripts/')),
@@ -2512,14 +2515,9 @@ function actualCandidateIdentity(candidateRoot, contract, registrySha256) {
       fail(`executing ${path} is not the candidate-tracked source.`);
   }
   const pomBytes = readRegularFile(resolve(candidateRoot, 'pom.xml'), 'candidate POM', 4 * 1024 * 1024);
-  const pomText = pomBytes.toString('utf8');
-  const exactCoordinates = /<project\b[^>]*>\s*<modelVersion>\s*4\.0\.0\s*<\/modelVersion>\s*<groupId>\s*com\.soklet\s*<\/groupId>\s*<artifactId>\s*soklet\s*<\/artifactId>\s*<version>\s*4\.0\.0\s*<\/version>\s*<packaging>\s*jar\s*<\/packaging>/s;
-  if (!Buffer.from(pomText, 'utf8').equals(pomBytes)
-      || !exactCoordinates.test(pomText)) {
-    fail('candidate POM does not declare direct com.soklet:soklet:4.0.0 JAR coordinates.');
-  }
+  const version = sokletPomVersion(pomBytes);
   const jarBytes = readRegularFile(
-    resolve(candidateRoot, 'target/soklet-4.0.0.jar'),
+    resolve(candidateRoot, `target/soklet-${version}.jar`),
     'candidate main JAR',
     512 * 1024 * 1024,
   );

@@ -72,6 +72,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -2073,6 +2074,9 @@ public final class Soklet {
 
 		void forceSseScope() {
 			quiesceSseScope();
+			StreamLifecycleCoordinator coordinator = this.sseLifecycleCoordinator;
+			if (coordinator != null)
+				coordinator.interruptEstablishmentCallbacks();
 		}
 
 		boolean awaitSseScopeTermination(long absoluteDeadlineNanos,
@@ -2863,12 +2867,7 @@ public final class Soklet {
 				throw new IllegalStateException(format("You must specify a %s in your %s to simulate Server-Sent Event requests",
 						SseServer.class.getSimpleName(), SokletConfig.class.getSimpleName()));
 
-			AtomicReference<@Nullable HttpRequestResult> requestResultHolder = new AtomicReference<>();
 			SseServer.RequestHandler requestHandler = sseServer.getRequestHandler().orElse(null);
-			AtomicReference<StreamLifecycleCoordinator.@Nullable Reservation> reservationHolder = new AtomicReference<>();
-			AtomicReference<SseConnection.@Nullable HandshakeFailureReason> replacementFailureReason = new AtomicReference<>();
-			AtomicReference<@Nullable Throwable> replacementFailureCause = new AtomicReference<>();
-
 			if (requestHandler == null)
 				throw new IllegalStateException("You must register a request handler prior to simulating SSE Event Source requests");
 			if (request.getHttpMethod() == HttpMethod.GET) {
@@ -2879,12 +2878,29 @@ public final class Soklet {
 				}
 			}
 
-			requestHandler.handleRequest(request, HttpTransportResponseFeedback.fromWriter(feedback, requestResult -> {
+			try (SseTerminationRegistry.Handshake handshake = sseServer.terminationRegistry.beginHandshake()) {
+				return dispatchSseHandshake(request, feedback, sseServer, requestHandler, handshake);
+			}
+		}
+
+		@NonNull
+		private SseRequestResult dispatchSseHandshake(@NonNull Request request, @NonNull HttpTransportResponseFeedback feedback,
+				@NonNull MockSseServer sseServer, SseServer.@NonNull RequestHandler requestHandler,
+				SseTerminationRegistry.@NonNull Handshake handshake) {
+			AtomicReference<@Nullable HttpRequestResult> requestResultHolder = new AtomicReference<>();
+			AtomicReference<StreamLifecycleCoordinator.@Nullable Reservation> reservationHolder = new AtomicReference<>();
+			AtomicReference<@Nullable HandshakeAccepted> acceptedConnection = new AtomicReference<>();
+			AtomicReference<@Nullable Runnable> replay = new AtomicReference<>();
+			AtomicReference<SseConnection.@Nullable HandshakeFailureReason> replacementFailureReason = new AtomicReference<>();
+			AtomicReference<@Nullable Throwable> replacementFailureCause = new AtomicReference<>();
+
+			Function<HttpRequestResult, HttpTransportResponseOutcome> writeResponse = requestResult -> {
 				HttpRequestResult effectiveResult = requestResult;
 				Throwable preparationFailure = null;
 				if (requestResult.getSseHandshakeResult().orElse(null) instanceof SseHandshakeResult.Accepted) {
 					StreamLifecycleCoordinator.Reservation reservation = reserveSseStream();
 					if (reservation == null) {
+						handshake.close();
 						replacementFailureReason.set(SseConnection.HandshakeFailureReason.CAPACITY_EXCEEDED);
 						MarshaledResponse unavailable;
 						try {
@@ -2902,6 +2918,8 @@ public final class Soklet {
 					} else {
 						reservationHolder.set(reservation);
 					}
+				} else {
+					handshake.close();
 				}
 				if (!(effectiveResult.getSseHandshakeResult().orElse(null) instanceof SseHandshakeResult.Accepted)
 						&& effectiveResult.getMarshaledResponse().isStreaming()) {
@@ -2921,22 +2939,68 @@ public final class Soklet {
 					effectiveResult = effectiveResult.copy().marshaledResponse(ResponseBodyCleanup.retain(
 							requestResult.getMarshaledResponse(), effectiveResult.getMarshaledResponse())).finish();
 				HttpRequestResult logicalResult = effectiveResult;
-				if (!(effectiveResult.getSseHandshakeResult().orElse(null) instanceof SseHandshakeResult.Accepted))
+				if (effectiveResult.getSseHandshakeResult().orElse(null) instanceof SseHandshakeResult.Accepted accepted) {
+					HttpRequestResult result = materializeAcceptedSseSimulationResult(effectiveResult);
+					if (result.getResponse().isEmpty())
+						result = result.copy().response(Response.withStatusCode(200)
+								.headers(accepted.getHeaders()).cookies(accepted.getCookies()).build()).finish();
+					HandshakeAccepted connection = new HandshakeAccepted(accepted, request, result, sseServer,
+							requireNonNull(reservationHolder.get()));
+					acceptedConnection.set(connection);
+					replay.set(connection.publishAcceptance(handshake));
+				} else {
 					effectiveResult = projectSimulatedSseRejection(request, effectiveResult);
+				}
 				requestResultHolder.set(effectiveResult);
 				if (!sameInstance(logicalResult, requestResult)) {
 					return HttpTransportResponseOutcome.replaced(logicalResult.getMarshaledResponse(), preparationFailure, null);
 				}
 				return HttpTransportResponseOutcome.accepted();
-			}));
+			};
+
+			// The request lifecycle reports a writer failure to observers and then returns
+			// normally. Propagate the same failure to the synchronous simulation caller.
+			AtomicReference<@Nullable Throwable> writeFailure = new AtomicReference<>();
+			Consumer<HttpRequestResult> writer = HttpTransportResponseFeedback.fromWriter(feedback, result -> {
+				try {
+					return writeResponse.apply(result);
+				} catch (Throwable failure) {
+					writeFailure.set(failure);
+					throw failure;
+				}
+			});
+			try {
+				requestHandler.handleRequest(request, writer);
+				Throwable failure = writeFailure.get();
+				if (failure != null)
+					throw failure;
+				HandshakeAccepted connection = acceptedConnection.get();
+				if (connection != null) {
+					connection.initializeAfterAcceptance(requireNonNull(replay.get()));
+					return connection;
+				}
+			} catch (Throwable failure) {
+				HandshakeAccepted connection = acceptedConnection.get();
+				if (connection != null)
+					connection.failEstablishment(failure);
+				else if (reservationHolder.get() != null) {
+					reservationHolder.get().cancel(StreamTerminationReason.INTERNAL_ERROR, failure);
+					reservationHolder.get().complete();
+				}
+				if (failure instanceof RuntimeException runtimeException)
+					throw runtimeException;
+				if (failure instanceof Error error)
+					throw error;
+				throw new IllegalStateException(writeFailure.get() != null ? "The simulated SSE handshake response failed"
+						: "The simulated SSE client initializer failed", failure);
+			}
 
 			HttpRequestResult requestResult = requestResultHolder.get();
 			if (requestResult == null)
 				throw new IllegalStateException("SSE request handler did not provide a request result");
 
 			SseHandshakeResult sseHandshakeResult = requestResult.getSseHandshakeResult().orElse(null);
-			if (!(sseHandshakeResult instanceof SseHandshakeResult.Accepted))
-				requestResult = materializeFiniteSimulationResult(requestResult);
+			requestResult = materializeFiniteSimulationResult(requestResult);
 
 			if (sseHandshakeResult == null) {
 				Throwable cause = replacementFailureCause.get();
@@ -2948,36 +3012,6 @@ public final class Soklet {
 							: SseConnection.HandshakeFailureReason.INTERNAL_ERROR;
 				notifySseHandshakeFailure(request, requestResult, reason, cause);
 				return new SseRequestResult.RequestFailed(requestResult);
-			}
-
-			if (sseHandshakeResult instanceof SseHandshakeResult.Accepted acceptedHandshake) {
-				SseClientInitializer clientInitializer = acceptedHandshake.getClientInitializer().orElse(null);
-				StreamLifecycleCoordinator.Reservation reservation = requireNonNull(reservationHolder.get());
-
-				try {
-					requestResult = materializeAcceptedSseSimulationResult(requestResult);
-					// Create a synthetic logical response using values from the accepted handshake.
-					if (requestResult.getResponse().isEmpty())
-						requestResult = requestResult.copy()
-								.response(Response.withStatusCode(200)
-										.headers(acceptedHandshake.getHeaders())
-										.cookies(acceptedHandshake.getCookies()).build()).finish();
-					HandshakeAccepted handshakeAccepted = new HandshakeAccepted(acceptedHandshake, request,
-							requestResult, sseServer, reservation);
-					if (!handshakeAccepted.initialize(clientInitializer))
-						throw new IllegalStateException("The simulated SSE connection terminated before activation");
-					return handshakeAccepted;
-				} catch (Throwable failure) {
-					// An initializer already elected PRODUCER_FAILED; construction/activation
-					// failures need the same reservation cleanup without replacing that winner.
-					reservation.cancel(StreamTerminationReason.INTERNAL_ERROR, failure);
-					reservation.complete();
-					if (failure instanceof RuntimeException runtimeException)
-						throw runtimeException;
-					if (failure instanceof Error error)
-						throw error;
-					throw new IllegalStateException("The simulated SSE client initializer failed", failure);
-				}
 			}
 
 			if (sseHandshakeResult instanceof SseHandshakeResult.Rejected rejectedHandshake) {
@@ -3532,22 +3566,9 @@ public final class Soklet {
 	 */
 	@ThreadSafe
 	static class MockSseBroadcaster implements SseBroadcaster {
-		// ConcurrentHashMap doesn't allow null values, so we use a sentinel if context is null
-		private static final @NonNull Object NULL_CONTEXT_SENTINEL;
-
-		static {
-			NULL_CONTEXT_SENTINEL = new Object();
-		}
-
 		@NonNull
 		private final ResourcePath resourcePath;
-		// Maps the Consumer (Listener) to its Context object (e.g. Locale)
-		@NonNull
-		private final Map<@NonNull Consumer<@NonNull SseEvent>, @NonNull Object> eventConsumers;
-		// Same goes for comments
-		@NonNull
-		private final Map<@NonNull Consumer<@NonNull SseComment>, @NonNull Object> commentConsumers;
-		private final @NonNull Set<@NonNull HandshakeAccepted> connections = ConcurrentHashMap.newKeySet();
+		private final @NonNull Map<@NonNull SseConnection, @NonNull HandshakeAccepted> connections = new ConcurrentHashMap<>();
 		@NonNull
 		private final AtomicReference<@Nullable Consumer<@NonNull Throwable>> broadcastErrorHandler;
 		@NonNull
@@ -3561,8 +3582,6 @@ public final class Soklet {
 			requireNonNull(logEventConsumer);
 
 			this.resourcePath = resourcePath;
-			this.eventConsumers = new ConcurrentHashMap<>();
-			this.commentConsumers = new ConcurrentHashMap<>();
 			this.broadcastErrorHandler = broadcastErrorHandler;
 			this.logEventConsumer = logEventConsumer;
 		}
@@ -3575,30 +3594,29 @@ public final class Soklet {
 
 		@NonNull
 		@Override
-		public synchronized Long getClientCount() {
-			return Long.valueOf(getEventConsumers().size() + getCommentConsumers().size() - this.connections.size());
+		public Long getClientCount() {
+			return (long) this.connections.size();
 		}
 
 		@Override
 		public void broadcastEvent(@NonNull SseEvent sseEvent) {
-			requireNonNull(sseEvent);
-
-			for (Consumer<SseEvent> eventConsumer : getEventConsumers().keySet()) {
-				try {
-					eventConsumer.accept(sseEvent);
-				} catch (Throwable throwable) {
-					handleBroadcastError(throwable);
-				}
-			}
+			broadcast(sseEvent, HandshakeAccepted::broadcastEvent);
 		}
 
 		@Override
 		public void broadcastComment(@NonNull SseComment sseComment) {
-			requireNonNull(sseComment);
+			broadcast(sseComment, HandshakeAccepted::broadcastComment);
+		}
 
-			for (Consumer<SseComment> commentConsumer : getCommentConsumers().keySet()) {
+		private <P> void broadcast(@NonNull P payload,
+				@NonNull BiConsumer<@NonNull HandshakeAccepted, @NonNull P> deliver) {
+			requireNonNull(payload);
+
+			for (HandshakeAccepted connection : this.connections.values()) {
+				if (!connection.isOpen())
+					continue;
 				try {
-					commentConsumer.accept(sseComment);
+					deliver.accept(connection, payload);
 				} catch (Throwable throwable) {
 					handleBroadcastError(throwable);
 				}
@@ -3606,56 +3624,45 @@ public final class Soklet {
 		}
 
 		@Override
-		public <T> void broadcastEvent(@NonNull Function<@Nullable Object, @Nullable T> keySelector,
-				@NonNull Function<@Nullable T, @NonNull SseEvent> eventProvider) {
-			requireNonNull(keySelector);
-			requireNonNull(eventProvider);
-			Map<T, SseBroadcastPayload<SseEvent>> payloadCache = new HashMap<>();
-
-			getEventConsumers().forEach((consumer, context) -> {
-				try {
-					Object clientContext = sameInstance(context, NULL_CONTEXT_SENTINEL) ? null : context;
-					T key = keySelector.apply(clientContext);
-					SseBroadcastPayload<SseEvent> generation = payloadCache.computeIfAbsent(key,
-							cacheKey -> SseBroadcastPayload.fromSupplier(() -> eventProvider.apply(cacheKey)));
-					SseEvent event = generation.getPayload();
-					if (event == null) {
-						generation.recordFailedClient();
-						return;
-					}
-					// A failing consumer cannot invalidate the payload shared by other clients.
-					consumer.accept(event);
-				} catch (Throwable throwable) {
-					handleBroadcastError(throwable);
-				}
-			});
-			payloadCache.values().forEach(generation -> handleBroadcastGenerationFailure(generation, false));
+		public <T> void broadcastEventBy(
+				@NonNull Function<? super @NonNull SseConnection, ? extends @NonNull Optional<? extends @NonNull T>> keySelector,
+				@NonNull Function<? super @NonNull T, ? extends @NonNull SseEvent> eventProvider) {
+			broadcastBy(keySelector, eventProvider, HandshakeAccepted::broadcastEvent, false);
 		}
 
 		@Override
-		public <T> void broadcastComment(@NonNull Function<@Nullable Object, @Nullable T> keySelector,
-				@NonNull Function<@Nullable T, @NonNull SseComment> commentProvider) {
-			requireNonNull(keySelector);
-			requireNonNull(commentProvider);
-			Map<T, SseBroadcastPayload<SseComment>> payloadCache = new HashMap<>();
+		public <T> void broadcastCommentBy(
+				@NonNull Function<? super @NonNull SseConnection, ? extends @NonNull Optional<? extends @NonNull T>> keySelector,
+				@NonNull Function<? super @NonNull T, ? extends @NonNull SseComment> commentProvider) {
+			broadcastBy(keySelector, commentProvider, HandshakeAccepted::broadcastComment, true);
+		}
 
-			getCommentConsumers().forEach((consumer, context) -> {
+		private <T, P> void broadcastBy(@NonNull Function<? super @NonNull SseConnection, ? extends @NonNull Optional<? extends @NonNull T>> keySelector,
+				@NonNull Function<? super @NonNull T, ? extends @NonNull P> payloadProvider,
+				@NonNull BiConsumer<@NonNull HandshakeAccepted, @NonNull P> deliver, boolean comment) {
+			requireNonNull(keySelector);
+			requireNonNull(payloadProvider);
+			Map<T, SseBroadcastPayload<P>> payloadCache = new HashMap<>();
+
+			this.connections.forEach((snapshot, connection) -> {
+				if (!connection.isOpen())
+					return;
+				P payload;
 				try {
-					Object clientContext = sameInstance(context, NULL_CONTEXT_SENTINEL) ? null : context;
-					T key = keySelector.apply(clientContext);
-					SseBroadcastPayload<SseComment> generation = payloadCache.computeIfAbsent(key,
-							cacheKey -> SseBroadcastPayload.fromSupplier(() -> commentProvider.apply(cacheKey)));
-					SseComment comment = generation.getPayload();
-					if (comment == null) {
-						generation.recordFailedClient();
-						return;
-					}
-					consumer.accept(comment);
+					payload = SseBroadcastPayload.select(snapshot, keySelector, payloadProvider, payloadCache);
+					if (payload == null) return;
+				} catch (Throwable throwable) {
+					handleBroadcastError(throwable, LogEventType.SSE_SERVER_BROADCAST_GENERATION_FAILED,
+							format("Failed to select a connection for broadcast on %s", getResourcePath()));
+					return;
+				}
+				try {
+					deliver.accept(connection, payload);
 				} catch (Throwable throwable) {
 					handleBroadcastError(throwable);
 				}
 			});
-			payloadCache.values().forEach(generation -> handleBroadcastGenerationFailure(generation, true));
+			payloadCache.values().forEach(generation -> handleBroadcastGenerationFailure(generation, comment));
 		}
 
 		private void handleBroadcastGenerationFailure(@NonNull SseBroadcastPayload<?> generation, boolean comment) {
@@ -3666,75 +3673,16 @@ public final class Soklet {
 							generation.getFailedClientCount(), getResourcePath())));
 		}
 
-		@NonNull
-		public Boolean registerEventConsumer(@NonNull Consumer<@NonNull SseEvent> eventConsumer) {
-			return registerEventConsumer(eventConsumer, null);
+		void registerConnection(@NonNull HandshakeAccepted connection) {
+			this.connections.put(connection.getConnectionSnapshot(), connection);
 		}
 
-		/**
-		 * Registers a consumer with an associated context, simulating a client with specific traits.
-		 */
-		@NonNull
-		public Boolean registerEventConsumer(@NonNull Consumer<@NonNull SseEvent> eventConsumer, @Nullable Object context) {
-			requireNonNull(eventConsumer);
-			// map.put returns null if the key was new, which conceptually matches "add" returning true
-			return this.getEventConsumers().put(eventConsumer, context == null ? NULL_CONTEXT_SENTINEL : context) == null;
+		void unregisterConnection(@NonNull HandshakeAccepted connection) {
+			this.connections.remove(connection.getConnectionSnapshot());
 		}
 
-		@NonNull
-		public Boolean unregisterEventConsumer(@NonNull Consumer<@NonNull SseEvent> eventConsumer) {
-			requireNonNull(eventConsumer);
-			return this.getEventConsumers().remove(eventConsumer) != null;
-		}
-
-		@NonNull
-		public Boolean registerCommentConsumer(@NonNull Consumer<@NonNull SseComment> commentConsumer) {
-			return registerCommentConsumer(commentConsumer, null);
-		}
-
-		/**
-		 * Registers a consumer with an associated context, simulating a client with specific traits.
-		 */
-		@NonNull
-		public Boolean registerCommentConsumer(@NonNull Consumer<@NonNull SseComment> commentConsumer, @Nullable Object context) {
-			requireNonNull(commentConsumer);
-			return this.getCommentConsumers().put(commentConsumer, context == null ? NULL_CONTEXT_SENTINEL : context) == null;
-		}
-
-		@NonNull
-		public Boolean unregisterCommentConsumer(@NonNull Consumer<@NonNull SseComment> commentConsumer) {
-			requireNonNull(commentConsumer);
-			return this.getCommentConsumers().remove(commentConsumer) != null;
-		}
-
-		@NonNull
-		Map<@NonNull Consumer<@NonNull SseEvent>, @NonNull Object> getEventConsumers() {
-			return this.eventConsumers;
-		}
-
-		@NonNull
-		Map<@NonNull Consumer<@NonNull SseComment>, @NonNull Object> getCommentConsumers() {
-			return this.commentConsumers;
-		}
-
-		synchronized void registerConnection(@NonNull HandshakeAccepted connection, @NonNull Consumer<@NonNull SseEvent> events,
-				@NonNull Consumer<@NonNull SseComment> comments, @Nullable Object context) {
-			this.connections.add(connection);
-			registerEventConsumer(events, context);
-			registerCommentConsumer(comments, context);
-		}
-
-		synchronized void unregisterConnection(@NonNull HandshakeAccepted connection, @NonNull Consumer<@NonNull SseEvent> events,
-				@NonNull Consumer<@NonNull SseComment> comments) {
-			unregisterEventConsumer(events);
-			unregisterCommentConsumer(comments);
-			this.connections.remove(connection);
-		}
-
-		synchronized void releaseSimulationScopeState() {
+		void releaseSimulationScopeState() {
 			this.connections.clear();
-			this.eventConsumers.clear();
-			this.commentConsumers.clear();
 		}
 
 		void handleBroadcastError(@NonNull Throwable throwable) {
@@ -3788,6 +3736,7 @@ public final class Soklet {
 		private volatile boolean started;
 		@NonNull
 		private final ConcurrentHashMap<@NonNull ResourcePath, @NonNull MockSseBroadcaster> broadcastersByResourcePath;
+		private final @NonNull SseTerminationRegistry terminationRegistry;
 		@NonNull
 		private final AtomicReference<@Nullable Consumer<@NonNull Throwable>> broadcastErrorHandler;
 		@NonNull
@@ -3808,6 +3757,7 @@ public final class Soklet {
 			}
 			this.transportIdentity = TransportIdentity.create();
 			this.broadcastersByResourcePath = new ConcurrentHashMap<>();
+			this.terminationRegistry = new SseTerminationRegistry(this::safelyLog);
 			this.broadcastErrorHandler = new AtomicReference<>();
 			this.unicastErrorHandler = new AtomicReference<>();
 			this.resourcePathDeclarations = Set.of();
@@ -3883,80 +3833,27 @@ public final class Soklet {
 			return Optional.of(broadcaster);
 		}
 
-		void registerConnection(@NonNull HandshakeAccepted connection, @NonNull ResourcePath resourcePath,
-				@NonNull Consumer<@NonNull SseEvent> events, @NonNull Consumer<@NonNull SseComment> comments, @Nullable Object context) {
+		@NonNull
+		@Override
+		public Long terminateConnections(@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+			requireNonNull(connectionPredicate);
+			return this.started ? this.terminationRegistry.terminateConnections(connectionPredicate) : 0L;
+		}
+
+		void removeTerminatedConnection(@NonNull SseConnection connection) {
+			this.terminationRegistry.remove(connection);
+		}
+
+		void registerConnection(@NonNull HandshakeAccepted connection, @NonNull ResourcePath resourcePath) {
 			this.broadcastersByResourcePath.computeIfAbsent(resourcePath,
 					rp -> new MockSseBroadcaster(rp, this.broadcastErrorHandler, this::safelyLog))
-					.registerConnection(connection, events, comments, context);
+					.registerConnection(connection);
 		}
 
-		void unregisterConnection(@NonNull HandshakeAccepted connection, @NonNull ResourcePath resourcePath,
-				@NonNull Consumer<@NonNull SseEvent> events, @NonNull Consumer<@NonNull SseComment> comments) {
+		void unregisterConnection(@NonNull HandshakeAccepted connection, @NonNull ResourcePath resourcePath) {
 			MockSseBroadcaster broadcaster = this.broadcastersByResourcePath.get(resourcePath);
 			if (broadcaster != null)
-				broadcaster.unregisterConnection(connection, events, comments);
-		}
-
-		public void registerEventConsumer(@NonNull ResourcePath resourcePath,
-																			@NonNull Consumer<@NonNull SseEvent> eventConsumer) {
-			registerEventConsumer(resourcePath, eventConsumer, null);
-		}
-
-		public void registerEventConsumer(@NonNull ResourcePath resourcePath,
-																			@NonNull Consumer<@NonNull SseEvent> eventConsumer,
-																			@Nullable Object context) {
-			requireNonNull(resourcePath);
-			requireNonNull(eventConsumer);
-
-			MockSseBroadcaster broadcaster = getBroadcastersByResourcePath()
-					.computeIfAbsent(resourcePath, rp -> new MockSseBroadcaster(rp, broadcastErrorHandler, this::safelyLog));
-
-			broadcaster.registerEventConsumer(eventConsumer, context);
-		}
-
-		@NonNull
-		public Boolean unregisterEventConsumer(@NonNull ResourcePath resourcePath,
-																					 @NonNull Consumer<@NonNull SseEvent> eventConsumer) {
-			requireNonNull(resourcePath);
-			requireNonNull(eventConsumer);
-
-			MockSseBroadcaster broadcaster = getBroadcastersByResourcePath().get(resourcePath);
-
-			if (broadcaster == null)
-				return false;
-
-			return broadcaster.unregisterEventConsumer(eventConsumer);
-		}
-
-		public void registerCommentConsumer(@NonNull ResourcePath resourcePath,
-																				@NonNull Consumer<@NonNull SseComment> commentConsumer) {
-			registerCommentConsumer(resourcePath, commentConsumer, null);
-		}
-
-		public void registerCommentConsumer(@NonNull ResourcePath resourcePath,
-																				@NonNull Consumer<@NonNull SseComment> commentConsumer,
-																				@Nullable Object context) {
-			requireNonNull(resourcePath);
-			requireNonNull(commentConsumer);
-
-			MockSseBroadcaster broadcaster = getBroadcastersByResourcePath()
-					.computeIfAbsent(resourcePath, rp -> new MockSseBroadcaster(rp, broadcastErrorHandler, this::safelyLog));
-
-			broadcaster.registerCommentConsumer(commentConsumer, context);
-		}
-
-		@NonNull
-		public Boolean unregisterCommentConsumer(@NonNull ResourcePath resourcePath,
-																						 @NonNull Consumer<@NonNull SseComment> commentConsumer) {
-			requireNonNull(resourcePath);
-			requireNonNull(commentConsumer);
-
-			MockSseBroadcaster broadcaster = getBroadcastersByResourcePath().get(resourcePath);
-
-			if (broadcaster == null)
-				return false;
-
-			return broadcaster.unregisterCommentConsumer(commentConsumer);
+				broadcaster.unregisterConnection(connection);
 		}
 
 		public synchronized void initialize(@NonNull SokletConfig sokletConfig,
@@ -3998,17 +3895,27 @@ public final class Soklet {
 				@NonNull LogEventType failureType, @NonNull String callbackName,
 				@NonNull Consumer<@NonNull LifecycleObserver> observerNotification,
 				@NonNull Consumer<@NonNull MetricsCollector> metricsNotification) {
+			notifyConnectionLifecycle(request, resourceMethod, failureType, callbackName, observerNotification,
+					metricsNotification, Runnable::run);
+		}
+
+		void notifyConnectionLifecycle(@NonNull Request request, @Nullable ResourceMethod resourceMethod,
+				@NonNull LogEventType failureType, @NonNull String callbackName,
+				@NonNull Consumer<@NonNull LifecycleObserver> observerNotification,
+				@NonNull Consumer<@NonNull MetricsCollector> metricsNotification,
+				@NonNull Consumer<@NonNull Runnable> execution) {
 			SokletConfig config = this.sokletConfig;
 			if (config == null)
 				return;
 			try {
-				observerNotification.accept(config.getAggregateLifecycleObserver());
+				LifecycleObservers.notifyEach(config.getLifecycleObservers(),
+						observer -> execution.accept(() -> observerNotification.accept(observer)));
 			} catch (Throwable failure) {
 				safelyLog(LogEvent.with(failureType, "An exception occurred while invoking LifecycleObserver::" + callbackName)
 						.request(request).resourceMethod(resourceMethod).throwable(failure).build());
 			}
 			try {
-				metricsNotification.accept(config.getMetricsCollector());
+				execution.accept(() -> metricsNotification.accept(config.getMetricsCollector()));
 			} catch (Throwable failure) {
 				safelyLog(LogEvent.with(LogEventType.METRICS_COLLECTOR_FAILED,
 						"An exception occurred while invoking MetricsCollector::" + callbackName)

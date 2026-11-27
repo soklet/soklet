@@ -1125,8 +1125,8 @@ final class InternalLifecycleCoordinator {
 
 		ShutdownContext gracefulContext = new ShutdownContext(
 				ShutdownPhase.GRACEFUL, this.clock, gracefulDeadlineNanos);
-		Map<Participant, TrackedLifecycleCallRunner.Call<Void>> quiesceCalls =
-				new java.util.IdentityHashMap<>();
+		IdentityHashMap<Participant, TrackedLifecycleCallRunner.Call<Void>> quiesceCalls =
+				new IdentityHashMap<>();
 		for (Participant participant : ordered) {
 			try {
 				TrackedLifecycleCallRunner.Call<Void> quiesceCall = this.callRunner.submit(
@@ -1148,11 +1148,11 @@ final class InternalLifecycleCoordinator {
 						candidate.terminationGroup().isBarrierComplete()));
 
 		Set<Participant> unresolvedAtGrace = Collections.newSetFromMap(
-				new java.util.IdentityHashMap<>());
+				new IdentityHashMap<>());
 		Set<Participant> forceSubmitted = Collections.newSetFromMap(
-				new java.util.IdentityHashMap<>());
-		Map<Participant, TrackedLifecycleCallRunner.Call<Void>> forceCalls =
-				new java.util.IdentityHashMap<>();
+				new IdentityHashMap<>());
+		IdentityHashMap<Participant, TrackedLifecycleCallRunner.Call<Void>> forceCalls =
+				new IdentityHashMap<>();
 		ShutdownContext forcedContext = new ShutdownContext(
 				ShutdownPhase.FORCED, this.clock, forcedDeadlineNanos);
 		for (Participant participant : ordered) {

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,23 +19,57 @@ try {
   mkdirSync(scriptsRoot, { recursive: true });
   const runner = join(scriptsRoot, 'validate-release-candidate.sh');
   copyFileSync(join(projectRoot, 'scripts/validate-release-candidate.sh'), runner);
-  const pomBytes = '<project/>\n';
+  copyFileSync(join(projectRoot, 'scripts/soklet-version.sh'), join(scriptsRoot, 'soklet-version.sh'));
+  copyFileSync(join(projectRoot, 'scripts/soklet-artifact.mjs'), join(scriptsRoot, 'soklet-artifact.mjs'));
+  const pomBytes = '<project><modelVersion>4.0.0</modelVersion><groupId>com.soklet</groupId>'
+    + '<artifactId>soklet</artifactId><version>4.1.0-SNAPSHOT</version><packaging>jar</packaging></project>';
   const artifactPaths = [
-    'pom.xml', 'target/soklet-4.0.0.jar', 'target/soklet-4.0.0-sources.jar',
-    'target/soklet-4.0.0-javadoc.jar',
+    'pom.xml', 'target/soklet-4.1.0-SNAPSHOT.jar', 'target/soklet-4.1.0-SNAPSHOT-sources.jar',
+    'target/soklet-4.1.0-SNAPSHOT-javadoc.jar',
   ];
+  // A comment after the project version is legal. A missing or inherited version
+  // must never fall through to a plugin's version.
+  const plugin = '<build><plugins><plugin><version>3.15.0</version></plugin></plugins></build>';
+  const alternatePom = join(fixtureRoot, 'candidate.pom');
+  const linkedCli = join(temporaryRoot, 'linked-artifact.mjs');
+  symlinkSync(join(scriptsRoot, 'soklet-artifact.mjs'), linkedCli);
+  for (const [projectVersion, expected] of [
+    ['<version>4.1.0</version><!-- release -->', '4.1.0'],
+    ['<version>${revision}</version>', null],
+    ['', null],
+    ['<parent><version>3.5.1</version></parent>', null],
+  ]) {
+    writeFileSync(alternatePom, pomBytes.replace('<version>4.1.0-SNAPSHOT</version>', projectVersion)
+      .replace('</project>', `${plugin}</project>`));
+    const result = spawnSync('sh', [join(scriptsRoot, 'soklet-version.sh'), alternatePom], { encoding: 'utf8' });
+    const direct = spawnSync(process.execPath, [linkedCli, alternatePom], { encoding: 'utf8' });
+    assert.equal(direct.status, result.status);
+    assert.equal(direct.stdout, result.stdout);
+    if (expected === null) {
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+    } else {
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout.trim(), expected);
+    }
+    checks += 1;
+  }
   writeFileSync(join(fixtureRoot, 'pom.xml'), pomBytes);
   writeFileSync(join(fixtureRoot, 'uncommitted.txt'), 'Current local edits are valid inputs.\n');
 
   const invocationPath = join(temporaryRoot, 'maven-invocation.txt');
   const fakeMaven = join(temporaryRoot, 'fake maven');
   writeFileSync(fakeMaven, `#!/bin/sh
+if [ "$2" = "--version" ]; then
+  printf 'Java version: %s, vendor: fixture\\n' "\${SOKLET_TEST_BUILD_JDK:-21.0.11}"
+  exit 0
+fi
 printf '%s\\n' "$PWD" "$@" > "$SOKLET_TEST_INVOCATION"
 printf 'Maven output\\n'
 status=\${SOKLET_TEST_MAVEN_STATUS:-0}
 [ "$status" -eq 0 ] || exit "$status"
 mkdir -p target
-for artifact in target/soklet-4.0.0.jar target/soklet-4.0.0-sources.jar target/soklet-4.0.0-javadoc.jar; do
+for artifact in ${artifactPaths.slice(1).join(' ')}; do
   if [ "$artifact" != "\${SOKLET_TEST_OMIT_ARTIFACT:-}" ]; then
     if [ "$artifact" = "\${SOKLET_TEST_EMPTY_ARTIFACT:-}" ]; then
       : > "$artifact"
@@ -104,6 +138,16 @@ fi
   assertArtifactHashes(changedArtifacts.stdout, ' changed bytes');
   checks += 1;
 
+  const wrongJdk = run([], { SOKLET_TEST_BUILD_JDK: '26.0.2' });
+  assert.equal(wrongJdk.status, 1);
+  assert.match(wrongJdk.stderr, /Maven running on JDK 21/u);
+  assert.equal(existsSync(invocationPath), false);
+  const compatibility = run(['--compatibility'], { SOKLET_TEST_BUILD_JDK: '25.0.1' });
+  assert.equal(compatibility.status, 0, compatibility.stderr);
+  assert.match(compatibility.stdout, /compatibility build/u);
+  assert.equal(readFileSync(invocationPath, 'utf8'), expectedInvocation);
+  checks += 2;
+
   // Maven uses a nonzero status for failing tests, compilation, or packaging.
   for (const status of [1, 7]) {
     const failedBuild = run([], { SOKLET_TEST_MAVEN_STATUS: String(status) });
@@ -123,7 +167,7 @@ fi
     checks += 1;
   }
 
-  const emptyArtifact = run([], { SOKLET_TEST_EMPTY_ARTIFACT: 'target/soklet-4.0.0-javadoc.jar' });
+  const emptyArtifact = run([], { SOKLET_TEST_EMPTY_ARTIFACT: 'target/soklet-4.1.0-SNAPSHOT-javadoc.jar' });
   assert.equal(emptyArtifact.status, 1);
   assert.match(emptyArtifact.stderr, /expected artifact is missing or empty/u);
   assert.doesNotMatch(emptyArtifact.stdout, /Validation passed|Artifact SHA-256|^[a-f0-9]{64}  /mu);

@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, delimiter, isAbsolute, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isMainModule, requireSokletReleaseVersion, sokletJarVersion, sokletPomVersion, verifySokletClassifier } from '../../scripts/soklet-artifact.mjs';
 import { adjudicateChecks } from './adjudicate.mjs';
 import { acceptedP0CPolicy, acceptedP0CStatus, runAcceptedP0CScenario } from './p0c-policy.mjs';
 import { validateFinalTagWire } from './validate-final-tag-wire.mjs';
@@ -552,9 +552,13 @@ export async function runTaskNotificationSupplement(options, supervisor) {
 export function verifyPublicFixtureClasspath(classpath, projectRoot, expectedCandidateJar) {
   const root = resolve(projectRoot);
   const fixtureClasses = resolve(root, 'target/conformance/public-fixture/classes');
-  const candidateJar = expectedCandidateJar === undefined
-    ? resolve(root, 'target/soklet-4.0.0.jar')
-    : resolve(expectedCandidateJar);
+  let candidateJar;
+  if (expectedCandidateJar === undefined) {
+    const version = sokletPomVersion(readFileSync(resolve(root, 'pom.xml')));
+    candidateJar = resolve(root, `target/soklet-${version}.jar`);
+  } else {
+    candidateJar = resolve(expectedCandidateJar);
+  }
   const fixtureMainClass = resolve(
     fixtureClasses, 'com/soklet/conformance/McpConformanceFixture.class',
   );
@@ -575,7 +579,7 @@ export function verifyPublicFixtureClasspath(classpath, projectRoot, expectedCan
       expectedCandidateJar === undefined
         ? 'Public MCP fixture classpath must be exactly '
           + 'target/conformance/public-fixture/classes followed by '
-          + 'target/soklet-4.0.0.jar'
+          + candidateJar
         : 'Public MCP fixture classpath must be exactly '
           + 'target/conformance/public-fixture/classes followed by the validated '
           + `release-candidate JAR ${candidateJar}`,
@@ -683,7 +687,8 @@ export function verifyReleaseCandidateOptions(options, pins) {
     coordinates: {
       groupId: 'com.soklet',
       artifactId: 'soklet',
-      version: '4.0.0',
+      version: sokletPomVersion(readRealFile(requireAbsolutePath(options.candidatePom, 'Candidate POM'),
+        'Candidate POM', maximumCandidatePomBytes)),
     },
     artifacts: {
       pom: { path: options.candidatePom, sha256: options.candidatePomSha256 },
@@ -728,11 +733,9 @@ function verifyReleaseCandidateDescriptor(descriptor, pins, { source, manifestSh
     descriptor.coordinates, ['groupId', 'artifactId', 'version'], 'Candidate coordinates',
   );
   const coordinates = descriptor.coordinates;
-  if (coordinates.groupId !== 'com.soklet'
-      || coordinates.artifactId !== 'soklet'
-      || coordinates.version !== '4.0.0') {
-    throw new Error('Release candidate coordinates must be com.soklet:soklet:4.0.0');
-  }
+  const version = requireSokletReleaseVersion(coordinates.version);
+  if (coordinates.groupId !== 'com.soklet' || coordinates.artifactId !== 'soklet')
+    throw new Error('Release candidate coordinates must identify com.soklet:soklet');
   requireExactKeys(
     descriptor.artifacts, ['pom', 'mainJar', 'sourcesJar', 'javadocJar'],
     'Candidate artifacts',
@@ -741,14 +744,22 @@ function verifyReleaseCandidateDescriptor(descriptor, pins, { source, manifestSh
   const artifactPaths = {};
   const evidenceArtifacts = {};
   const seenPaths = new Set();
-  let pomBytes;
+  const prefix = `soklet-${version}`;
+  let candidatePom;
+  const fileNames = {
+    pom: ['pom.xml', `${prefix}.pom`], mainJar: [`${prefix}.jar`],
+    sourcesJar: [`${prefix}-sources.jar`], javadocJar: [`${prefix}-javadoc.jar`],
+  };
   for (const name of ['pom', 'mainJar', 'sourcesJar', 'javadocJar']) {
     const artifact = descriptor.artifacts[name];
     requireExactKeys(artifact, ['path', 'sha256'], `Candidate ${name}`);
     requireSha256(artifact.sha256, `Candidate ${name} SHA-256`);
     const path = requireAbsolutePath(artifact.path, `Candidate ${name}`);
-    if (!seenPaths.add(path))
+    if (seenPaths.has(path))
       throw new Error(`Candidate artifacts must have distinct paths: ${path}`);
+    seenPaths.add(path);
+    if (!fileNames[name].includes(basename(path)))
+      throw new Error(`Candidate ${name} file name does not match coordinates ${version}`);
     const bytes = readRealFile(
       path,
       `Candidate ${name}`,
@@ -761,11 +772,16 @@ function verifyReleaseCandidateDescriptor(descriptor, pins, { source, manifestSh
           + `found ${actualSha256}`,
       );
     }
-    if (name === 'pom') pomBytes = bytes;
-    else if (bytes.length < 4
-        || bytes[0] !== 0x50 || bytes[1] !== 0x4b
-        || bytes[2] !== 0x03 || bytes[3] !== 0x04)
-      throw new Error(`Candidate ${name} must be a JAR/ZIP file`);
+    if (name === 'pom') {
+      candidatePom = bytes;
+      if (sokletPomVersion(bytes) !== version)
+        throw new Error('Candidate POM coordinates do not match the release descriptor');
+    } else if (name === 'mainJar') {
+      if (sokletJarVersion(bytes, { expectedPom: candidatePom }) !== version)
+        throw new Error('Candidate main JAR Maven coordinates do not match the release descriptor');
+    } else {
+      verifySokletClassifier(bytes, name, candidatePom);
+    }
     artifactPaths[name] = path;
     evidenceArtifacts[name] = Object.freeze({
       fileName: basename(path),
@@ -773,7 +789,6 @@ function verifyReleaseCandidateDescriptor(descriptor, pins, { source, manifestSh
       sha256: actualSha256,
     });
   }
-  verifyCandidatePomCoordinates(pomBytes, coordinates);
   const evidence = Object.freeze({
     formatVersion: 1,
     source,
@@ -809,26 +824,6 @@ export function verifyCandidatePomMatchesCheckout(releaseCandidate, projectRoot)
     throw new Error(
       `Candidate POM does not match the exact checkout pom.xml: `
         + `expected ${checkoutSha256}, found ${artifactSha256}`,
-    );
-  }
-}
-
-function verifyCandidatePomCoordinates(bytes, coordinates) {
-  const text = bytes.toString('utf8');
-  if (Buffer.from(text, 'utf8').compare(bytes) !== 0)
-    throw new Error('Candidate POM must be UTF-8');
-  if (text.includes('<!DOCTYPE'))
-    throw new Error('Candidate POM must not contain a document type declaration');
-  const header = /<project\b[^>]*>\s*<modelVersion>\s*4\.0\.0\s*<\/modelVersion>\s*<groupId>\s*([^<\s]+)\s*<\/groupId>\s*<artifactId>\s*([^<\s]+)\s*<\/artifactId>\s*<version>\s*([^<\s]+)\s*<\/version>\s*<packaging>\s*jar\s*<\/packaging>/s.exec(text);
-  if (header === null)
-    throw new Error('Candidate POM must declare direct Maven coordinates and JAR packaging');
-  const [, groupId, artifactId, version] = header;
-  if (groupId !== coordinates.groupId
-      || artifactId !== coordinates.artifactId
-      || version !== coordinates.version) {
-    throw new Error(
-      `Candidate POM coordinates ${groupId}:${artifactId}:${version} do not match `
-        + `${coordinates.groupId}:${coordinates.artifactId}:${coordinates.version}`,
     );
   }
 }
@@ -1504,8 +1499,7 @@ function usage() {
   process.exit(64);
 }
 
-if (process.argv[1] !== undefined
-    && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   try {
     await runOfficialConformance(parseArguments(process.argv.slice(2)));
   } catch (error) {

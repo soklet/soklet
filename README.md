@@ -96,6 +96,8 @@ Soklet is a single JAR, available on Maven Central.
 JDK 21+ is required for Soklet and its Servlet and OpenTelemetry adapters.
 
 Upgrading from 3.5.1? Read the [4.0.0 migration guide](MIGRATING_TO_4_0.md).
+For the SSE API changes on the development branch, see the
+[4.1 migration guide](MIGRATING_TO_4_1.md). A 4.x minor release may include documented source or binary incompatibilities.
 Building an MCP server? Start with the copy/paste [MCP quickstart](MCP_QUICKSTART.md).
 
 For the required annotation processor configuration, see [Building and Running](#building-and-running).
@@ -856,6 +858,39 @@ public class ChatResource {
 }
 ```
 
+In 4.1, use `broadcastEvent(predicate, event)` to send one event to selected
+connections. Use `broadcastEventBy(selector, provider)` to generate one event
+per group. The selector receives an `SseConnection` and returns an
+`Optional` group key. An empty key skips that connection. Use
+`connection.getClientContext(MyContext.class)` to look up the context supplied
+by the handshake. Group keys must capture all differences in the authorized
+payload, such as locale and which records the viewer can see. Comments offer
+the same forms through `broadcastComment` and `broadcastCommentBy`.
+
+Use `sseServer.terminateConnections(predicate)` to close selected streams
+after a session or grant changes. The predicate receives the same
+`SseConnection` used for broadcast selection. It may run on a handshake
+thread for an earlier request, after its request interceptor exits and before
+initialization. Capture the values the predicate needs and keep it nonblocking.
+Publish the new policy before calling so later handshakes use it. A call from an
+SSE resource method covers its own request and all matching endpoints on this server.
+
+A native `EventSource` retries when an accepted stream ends. If every handshake
+replaces the previous stream, two pages can keep evicting each other. Assign
+ownership at page open, close streams belonging to the superseded page ID, and
+check the page ID against the authenticated session on each reconnect. HTTP 204
+stops a superseded source. See the
+[replacement example](MIGRATING_TO_4_1.md#ending-connections).
+
+Termination discards queued frames. One frame already admitted by the live writer
+may still finish. Lifecycle capacity is released after pending work and callbacks
+finish. With a native `EventSource`, HTTP 503 leaves the source in `CLOSED`.
+To retry a transient capacity failure, create a new source after jittered backoff.
+The new source starts with an empty event ID and omits `Last-Event-ID` on its
+first request. Pass the last event ID your application applied in a query
+parameter the endpoint accepts, or reload an authorized snapshot and resume
+from its cursor. A fetch-based reader manages its own cursor and retries.
+
 Client-initializer writes are buffered until the SSE connection becomes active
 and are hard-bounded by `SseServer.Builder.connectionQueueCapacity(...)` (128
 application writes by default). Size the queue for the largest catch-up page
@@ -953,7 +988,7 @@ The MCP examples in this section use Soklet `4.0.0`.
 
 ##### Recommended MCP setup
 
-Soklet 4.0.0 supports MCP `2026-07-28`. It uses a
+Soklet supports MCP `2026-07-28`. It uses a
 dedicated, stateless [`McpServer`](https://javadoc.soklet.com/com/soklet/McpServer.html).
 It also supports explicitly selected `2025-06-18` and
 `2025-11-25` compatibility for synchronous tools, ordinary prompts/resources,
@@ -2019,8 +2054,9 @@ SokletConfig config = SokletConfig.withHttpServer(
 ).build();
 ```
 
-Pair `com.soklet:soklet:4.0.0` with `com.soklet:soklet-otel:2.0.0` for the
-official OpenTelemetry integration.
+`com.soklet:soklet-otel:2.0.0` is the supported OpenTelemetry integration for
+Soklet 4.0.0 and 4.1.0. Declare core separately. When testing the development
+build, pair it with `com.soklet:soklet:4.1.0-SNAPSHOT`.
 
 ##### Snapshots and export
 

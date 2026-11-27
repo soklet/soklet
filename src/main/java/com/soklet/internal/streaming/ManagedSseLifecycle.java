@@ -33,8 +33,8 @@ import static java.util.Objects.requireNonNull;
  * Admission and termination guard shared by live and simulated SSE connections.
  * A reservation is acquired before handshake acceptance. Initializer return does
  * not end the connection lifetime; transport termination seals the reservation.
- * {@link #whileOpen(Supplier)} is only for short framework state changes, never
- * application callbacks, I/O, or termination.
+ * Actions passed to {@link #whileOpen(Supplier)} and {@link #runIfOpen(Runnable)}
+ * run under the lifecycle lock. Keep them to short framework state changes.
  */
 @ThreadSafe
 public final class ManagedSseLifecycle {
@@ -62,12 +62,20 @@ public final class ManagedSseLifecycle {
 	public boolean executeInitializer(@NonNull CheckedRunnable initializer) throws Exception {
 		requireNonNull(initializer);
 		Throwable[] failure = new Throwable[1];
-		boolean entered = this.reservation.executeInline(() -> {
+		boolean entered = this.reservation.executeOnTransportThread(() -> {
 			try {
 				initializer.run();
 			} catch (Throwable throwable) {
 				failure[0] = throwable;
-				terminate(StreamTerminationReason.PRODUCER_FAILED, throwable);
+				if (!terminate(StreamTerminationReason.PRODUCER_FAILED, throwable)) {
+					// Queue overflow can elect its own failure before throwing it. A failed
+					// initializer can also be unwinding an interruption or a closed unicaster.
+					Throwable competing = throwable instanceof VirtualMachineError ? throwable
+							: StreamProducerFailures.competingFailure(throwable,
+									this.reservation.cause().orElse(null), ConnectionClosedException.class);
+					if (competing != null)
+						this.reservation.reportProducerFailure(competing);
+				}
 			}
 		});
 		if (failure[0] != null)
@@ -80,13 +88,36 @@ public final class ManagedSseLifecycle {
 		requireNonNull(frameworkAction);
 		synchronized (this.lock) {
 			if (!isOpen())
-				throw new IllegalStateException("The SSE connection has terminated");
+				throw new ConnectionClosedException();
 			return frameworkAction.get();
+		}
+	}
+
+	/** Runs an optional framework action if termination has not already won. */
+	public void runIfOpen(@NonNull Runnable frameworkAction) {
+		requireNonNull(frameworkAction);
+		synchronized (this.lock) {
+			if (isOpen())
+				frameworkAction.run();
+		}
+	}
+
+	/** Returns the supplied fallback when termination precedes the action. */
+	public <T> T runIfOpen(@NonNull Supplier<T> frameworkAction, T closedResult) {
+		requireNonNull(frameworkAction);
+		synchronized (this.lock) {
+			return isOpen() ? frameworkAction.get() : closedResult;
 		}
 	}
 
 	public boolean isOpen() {
 		return this.termination == null && !this.reservation.isCanceled();
+	}
+
+	/** Each live establishment callback can consume the forced interrupt independently. */
+	public void restoreForcedEstablishmentInterrupt() {
+		if (this.reservation.isEstablishmentInterruptionRequested() && !Thread.currentThread().isInterrupted())
+			Thread.currentThread().interrupt();
 	}
 
 	/** The caller closes this proof after actual execution or proven pre-entry retirement. */
@@ -139,5 +170,13 @@ public final class ManagedSseLifecycle {
 		if (failure instanceof Error error)
 			throw error;
 		throw new IllegalStateException(failure);
+	}
+
+	private static final class ConnectionClosedException extends IllegalStateException {
+		private static final long serialVersionUID = 1L;
+
+		private ConnectionClosedException() {
+			super("The SSE connection has terminated");
+		}
 	}
 }

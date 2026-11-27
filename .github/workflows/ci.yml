@@ -84,7 +84,9 @@ jobs:
         run: |
           node scripts/release-validation-self-test.mjs
           node scripts/release-promotion-self-test.mjs
+          node scripts/api-diff/self-test.mjs --fixtures-only
           node scripts/api-diff/summarize-self-test.mjs
+          node scripts/verify-surefire-reports-self-test.mjs
           node scripts/verify-runtime-dependency-surface-self-test.mjs
           node scripts/report-secret-scan-self-test.mjs
           node scripts/verify-sibling-projects-self-test.mjs
@@ -114,7 +116,7 @@ jobs:
       - name: Run packaged Apps fixture contracts
         run: >-
           node verification/interoperability/apps/ci-contracts.mjs
-          target/soklet-4.0.0.jar "${JAVA_HOME}/bin/java"
+          "target/soklet-$(sh scripts/soklet-version.sh).jar" "${JAVA_HOME}/bin/java"
 
   packaged-consumer:
     name: Packaged consumer (${{ matrix.mode }}, JDK ${{ matrix.runtime.jdk }})
@@ -181,13 +183,17 @@ jobs:
         run: |
           set -euo pipefail
           repository="${RUNNER_TEMP}/consumer-repository"
+          soklet_version=$(sh scripts/soklet-version.sh)
+          candidate="target/soklet-$soklet_version.jar"
+          installed="$repository/com/soklet/soklet/$soklet_version/soklet-$soklet_version"
           mvn -B -ntp -Dmaven.repo.local="$repository" -Dgpg.skip=true -DskipTests clean package
-          sha256sum target/soklet-4.0.0.jar pom.xml > "${RUNNER_TEMP}/consumer-inputs.sha256"
+          sha256sum "$candidate" pom.xml > "${RUNNER_TEMP}/consumer-inputs.sha256"
           mvn -B -ntp -Dmaven.repo.local="$repository" \
             org.apache.maven.plugins:maven-install-plugin:3.1.4:install-file \
-            -Dfile=target/soklet-4.0.0.jar -DpomFile=pom.xml
-          cmp target/soklet-4.0.0.jar "$repository/com/soklet/soklet/4.0.0/soklet-4.0.0.jar"
-          cmp pom.xml "$repository/com/soklet/soklet/4.0.0/soklet-4.0.0.pom"
+            -Dfile="$candidate" -DpomFile=pom.xml
+          cmp "$candidate" "$installed.jar"
+          cmp pom.xml "$installed.pom"
+          printf 'SOKLET_VERSION=%s\n' "$soklet_version" >> "$GITHUB_ENV"
 
       - name: Provision Maven fixture build dependencies
         if: matrix.mode == 'maven'
@@ -199,7 +205,7 @@ jobs:
           # uses a fresh copy and must complete its own offline build and controls.
           cp -R verification/consumer-build "${RUNNER_TEMP}/consumer-prewarm"
           mvn -B -ntp -Dmaven.repo.local="${RUNNER_TEMP}/consumer-repository" \
-            -f "${RUNNER_TEMP}/consumer-prewarm/pom.xml" -DskipTests package
+            -f "${RUNNER_TEMP}/consumer-prewarm/pom.xml" -Dsoklet.version="$SOKLET_VERSION" -DskipTests package
 
       - name: Verify packaged consumer and generated-index negative controls
         shell: bash
@@ -209,10 +215,11 @@ jobs:
         run: |
           set -euo pipefail
           node verification/consumer-build/self-test.mjs
-          candidate_sha256=$(sha256sum target/soklet-4.0.0.jar | cut -d ' ' -f 1)
+          candidate="${GITHUB_WORKSPACE}/target/soklet-$SOKLET_VERSION.jar"
+          candidate_sha256=$(sha256sum "$candidate" | cut -d ' ' -f 1)
           consumer_java_home=${!SOKLET_CONSUMER_JAVA_ENVIRONMENT}
           arguments=(--mode "$SOKLET_CONSUMER_MODE" --java-home "$consumer_java_home"
-            --jar "${GITHUB_WORKSPACE}/target/soklet-4.0.0.jar" --sha256 "$candidate_sha256"
+            --jar "$candidate" --sha256 "$candidate_sha256"
             --repository "${RUNNER_TEMP}/consumer-repository" --output "${RUNNER_TEMP}/consumer-result")
           case "$SOKLET_CONSUMER_MODE" in
             maven) arguments+=(--maven "$(command -v mvn)");;
@@ -222,7 +229,7 @@ jobs:
           esac
           node verification/consumer-build/verify.mjs "${arguments[@]}"
           sha256sum --check --strict "${RUNNER_TEMP}/consumer-inputs.sha256"
-          cmp pom.xml "${RUNNER_TEMP}/consumer-repository/com/soklet/soklet/4.0.0/soklet-4.0.0.pom"
+          cmp pom.xml "${RUNNER_TEMP}/consumer-repository/com/soklet/soklet/$SOKLET_VERSION/soklet-$SOKLET_VERSION.pom"
 
       - name: Upload development-only consumer evidence
         continue-on-error: true
@@ -255,23 +262,9 @@ jobs:
           java-version: '21'
           cache: maven
 
-      - name: Generate API compatibility reports
-        run: >-
-          mvn -B -ntp -Papi-diff -Dgpg.skip=true -Dmaven.javadoc.skip=true
-          -DskipTests clean package
-          com.github.siom79.japicmp:japicmp-maven-plugin:0.26.2:cmp@mcp-api-diff
-          com.github.siom79.japicmp:japicmp-maven-plugin:0.26.2:cmp@mcp-api-freeze
-
-      - name: Extract API incompatibility report
-        run: >-
-          node scripts/api-diff/japicmp-symbols.mjs --extract
-          target/japicmp/mcp-api-diff.xml
-          target/japicmp/mcp-api-diff.incompatibilities.jsonl
-
-      - name: Summarize API incompatibility changes
+      - name: Report public API compatibility with the previous release
         run: |
-          node scripts/api-diff/summarize.mjs api/mcp/current-incompatibilities.jsonl \
-            target/japicmp/mcp-api-diff.incompatibilities.jsonl target/japicmp/api-diff-summary.md
+          sh scripts/api-diff/verify.sh
           cat target/japicmp/api-diff-summary.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload API compatibility reports
@@ -485,16 +478,18 @@ jobs:
         run: |
           set -euo pipefail
           mvn -B -ntp -DskipTests package
+          candidate="${GITHUB_WORKSPACE}/target/soklet-$(sh scripts/soklet-version.sh).jar"
           sh conformance/official/build-public-fixture.sh \
-            "${GITHUB_WORKSPACE}/target/soklet-4.0.0.jar" \
+            "$candidate" \
             "${GITHUB_WORKSPACE}/target/conformance/public-fixture" \
             > target/conformance/official/public-fixture-classpath.txt
+          printf 'SOKLET_CANDIDATE_JAR=%s\n' "$candidate" >> "$GITHUB_ENV"
 
       - name: Verify candidate-artifact localization API
         shell: bash
         run: >-
           verification/localization/verify.sh
-          "${GITHUB_WORKSPACE}/target/soklet-4.0.0.jar"
+          "$SOKLET_CANDIDATE_JAR"
 
       - name: Run strict local off-network MCP simulator scenarios
         shell: bash
@@ -591,7 +586,7 @@ jobs:
         run: |
           set -euo pipefail
           sh conformance/official/legacy/build-fixture.sh \
-            "${GITHUB_WORKSPACE}/target/soklet-4.0.0.jar" \
+            "$SOKLET_CANDIDATE_JAR" \
             "${GITHUB_WORKSPACE}/target/conformance/legacy-fixture" \
             > target/conformance/official/legacy-fixture-classpath.txt
           node conformance/official/legacy/run.mjs \

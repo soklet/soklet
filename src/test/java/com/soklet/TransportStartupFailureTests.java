@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -241,6 +242,13 @@ class TransportStartupFailureTests {
 		}
 		@Override public Optional<? extends SseBroadcaster> acquireBroadcaster(@NonNull ResourcePath resourcePath) {
 			return delegate.acquireBroadcaster(resourcePath);
+		}
+
+		@Override
+		@NonNull
+		public Long terminateConnections(
+				@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+			return delegate.terminateConnections(connectionPredicate);
 		}
 	}
 	public static final class Routes {

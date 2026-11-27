@@ -191,8 +191,10 @@ public interface Simulator {
 	 * Streaming producers run synchronously on the calling thread and successful
 	 * output is materialized into bytes. HTTP streaming total/idle timeout settings
 	 * are not applied: the stream's deadline and idle timeout are empty. Cleanup
-	 * supervision, scope shutdown and output-capture limits still apply. Use the
-	 * real HTTP server to test response deadlines and committed partial delivery.
+	 * supervision, scope shutdown and output-capture limits still apply. Cancellation may interrupt
+	 * this caller while its producer runs. An interrupt the producer leaves pending or propagates as
+	 * {@link InterruptedException} remains visible on the caller.
+	 * Use the real HTTP server to test response deadlines and committed partial delivery.
 	 * <p>
 	 * An admitted call waits for its termination observer to finish. A producer
 	 * failure that wins termination surfaces as an {@link IllegalStateException}
@@ -230,17 +232,32 @@ public interface Simulator {
 	 * consumers. Pending deliveries to registered consumers have a separate combined queue-capacity bound.
 	 * See {@link SseRequestResult.HandshakeAccepted} for capture limits and registration semantics.
 	 * <p>
+	 * An SSE initializer runs on a dedicated daemon platform thread. This call waits for it to finish.
+	 * Release any caller-held locks the initializer needs before calling this method. Pass needed
+	 * application state explicitly: ordinary thread locals and scoped values belong to the caller.
+	 * The worker inherits inheritable thread locals and the context class loader. Interrupting the waiting
+	 * caller requests interruption of the initializer and preserves the caller's interrupt status.
+	 * <p>
 	 * SSE establishment and termination notifications use the configured {@link LifecycleObserver} and
-	 * {@link MetricsCollector}. Terminal notifications run asynchronously; simulator teardown waits within
-	 * its lifecycle budgets. Failed handshakes use a separate bounded observation allowance; notifications
+	 * {@link MetricsCollector}. Terminal notifications run asynchronously. Graceful shutdown gives
+	 * establishment callbacks time to finish. Forced shutdown requests interruption of an active
+	 * establishment callback, even when the application already canceled the stream. Each establishment
+	 * observer and metrics callback entered during forced shutdown starts interrupted, including default
+	 * callbacks. If the last callback on the request caller leaves the interrupt pending, the caller
+	 * sees it after this method exits, even when none of the callbacks blocked.
+	 * Forced teardown does not interrupt asynchronous termination notifications.
+	 * Failed handshakes use a separate bounded observation allowance; notifications
 	 * beyond that allowance are omitted with a log event. No socket-write callbacks or wire metrics are simulated.
 	 *
 	 * @param request the Server-Sent Event HTTP request to process
-	 * @return the result (handshake outcode, etc.) that corresponds to the request
-	 * @throws IllegalStateException if an accepted initializer throws a checked
-	 *         exception, overflows its bounded queue, or terminates before activation;
-	 *         initializer RuntimeExceptions and Errors propagate unchanged. Accepted
-	 *         headers alone do not guarantee a returned active simulated connection
+	 * @return the handshake result. When application cancellation wins during establishment, returns
+	 *         an already closed {@link SseRequestResult.HandshakeAccepted} with its accepted response.
+	 *         Subsequent initializer failures do not replace that outcome.
+	 * @throws IllegalStateException if an initializer's checked failure, queue overflow, or shutdown
+	 *         prevents activation. Unless application cancellation won, an initializer's unchecked
+	 *         exception or error propagates unchanged,
+	 *         including after shutdown or queue overflow. An independent failure after termination
+	 *         can also be logged as {@link LogEventType#SSE_SERVER_INTERNAL_ERROR}.
 	 */
 	@NonNull
 	SseRequestResult performSseRequest(@NonNull Request request);

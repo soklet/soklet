@@ -1,6 +1,7 @@
 package com.soklet;
 
 import com.soklet.annotation.SseEventSource;
+import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -16,6 +17,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -48,6 +50,13 @@ class DecoratedSseQueuedAdmissionTests {
 		SseServer decorator = new SseServer() {
 			@Override public TransportIdentity getTransportIdentity() { return delegate.getTransportIdentity(); }
 			@Override public Optional<? extends SseBroadcaster> acquireBroadcaster(ResourcePath path) { return delegate.acquireBroadcaster(path); }
+
+			@Override
+			@NonNull
+			public Long terminateConnections(
+					@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+				return delegate.terminateConnections(connectionPredicate);
+			}
 			@Override public TransportRuntime attach(SseTransportAttachmentContext context, StartupContext startup) {
 				upstream.set(context.getAdmissionFencedRequestHandler());
 				return context.attachTransparentDelegate(delegate, (request, consumer) -> upstream.get().handleRequest(request.copy().finish(), consumer));

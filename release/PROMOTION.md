@@ -28,7 +28,14 @@ hashes in `promotion-preparation.json` before upload.
 
 Select the POM, main JAR, sources JAR,
 and Javadoc JAR you intend to publish. Preparation verifies the expected filenames,
-`com.soklet:soklet:4.0.0` coordinates, JAR/ZIP headers, and the selected bytes.
+the concrete release version in the `com.soklet:soklet` POM, and the structure of
+each JAR. The main JAR must contain matching Maven coordinates, a byte-for-byte
+copy of the selected POM, and a manifest with `Build-Jdk-Spec: 21`. The sources
+and Javadoc JARs must contain `com/soklet/Soklet.java` and
+`com/soklet/Soklet.html` respectively. The sources JAR must embed the same POM
+bytes, and the generated Javadoc overview title must name that Soklet version.
+Preparation rejects Maven snapshot
+versions, including timestamped snapshots, before signing.
 It signs staged copies, verifies signatures, and checks that signing did not
 change the original artifact bytes.
 
@@ -39,21 +46,23 @@ full 40- or 64-character fingerprint of the intended key or subkey, with the key
 already available to the GPG agent. Passphrases are not command-line arguments.
 
 ```sh
+soklet_version=$(sh scripts/soklet-version.sh /path/to/pom.xml)
+promotion="/secure/output/soklet-${soklet_version}-promotion"
 scripts/promote-release-candidate.sh prepare \
   --pom /path/to/pom.xml \
-  --main-jar /path/to/soklet-4.0.0.jar \
-  --sources-jar /path/to/soklet-4.0.0-sources.jar \
-  --javadoc-jar /path/to/soklet-4.0.0-javadoc.jar \
+  --main-jar "/path/to/soklet-${soklet_version}.jar" \
+  --sources-jar "/path/to/soklet-${soklet_version}-sources.jar" \
+  --javadoc-jar "/path/to/soklet-${soklet_version}-javadoc.jar" \
   --signing-fingerprint <full-fingerprint> \
   --gpg /absolute/path/to/gpg \
-  --output-directory /secure/output/soklet-4.0.0-promotion
+  --output-directory "$promotion"
 ```
 
 `--candidate-commit <40-lowercase-hex>` is optional provenance metadata. It is
 not authenticated against Git and does not constrain the source working tree.
 The output directory must be new. A successful preparation produces:
 
-- `soklet-4.0.0-central-bundle.zip`: four artifacts, detached signatures, and
+- `soklet-<version>-central-bundle.zip`: four artifacts, detached signatures, and
   MD5, SHA-1, SHA-256, and SHA-512 checksum files under the Maven coordinates;
 - `promotion-preparation.json`: artifact, signature, checksum, and bundle hashes,
   signing fingerprint, optional source commit, and observed tool metadata.
@@ -75,9 +84,9 @@ evidence.
 chmod 600 /secure/credentials/central-token
 SOKLET_CENTRAL_TOKEN_FILE=/secure/credentials/central-token \
   scripts/promote-release-candidate.sh upload \
-  --preparation /secure/output/soklet-4.0.0-promotion/promotion-preparation.json \
+  --preparation "$promotion/promotion-preparation.json" \
   --preparation-sha256 <preparation-sha256> \
-  --bundle /secure/output/soklet-4.0.0-promotion/soklet-4.0.0-central-bundle.zip \
+  --bundle "$promotion/soklet-${soklet_version}-central-bundle.zip" \
   --accepted-output /secure/output/central-upload-accepted.json \
   --output /secure/output/central-upload-evidence.json \
   --timeout-seconds 900 \
@@ -99,9 +108,9 @@ rerun `upload`. Resume the same deployment ID instead:
 ```sh
 SOKLET_CENTRAL_TOKEN_FILE=/secure/credentials/central-token \
   scripts/promote-release-candidate.sh status \
-  --preparation /secure/output/soklet-4.0.0-promotion/promotion-preparation.json \
+  --preparation "$promotion/promotion-preparation.json" \
   --preparation-sha256 <preparation-sha256> \
-  --bundle /secure/output/soklet-4.0.0-promotion/soklet-4.0.0-central-bundle.zip \
+  --bundle "$promotion/soklet-${soklet_version}-central-bundle.zip" \
   --accepted-evidence /secure/output/central-upload-accepted.json \
   --accepted-evidence-sha256 <accepted-evidence-sha256> \
   --output /secure/output/central-upload-evidence.json \
@@ -124,9 +133,9 @@ records and the same private status credential:
 ```sh
 SOKLET_CENTRAL_TOKEN_FILE=/secure/credentials/central-token \
   scripts/promote-release-candidate.sh verify-published \
-  --preparation /secure/output/soklet-4.0.0-promotion/promotion-preparation.json \
+  --preparation "$promotion/promotion-preparation.json" \
   --preparation-sha256 <preparation-sha256> \
-  --bundle /secure/output/soklet-4.0.0-promotion/soklet-4.0.0-central-bundle.zip \
+  --bundle "$promotion/soklet-${soklet_version}-central-bundle.zip" \
   --upload-evidence /secure/output/central-upload-evidence.json \
   --upload-evidence-sha256 <upload-evidence-sha256> \
   --output /secure/output/central-published-evidence.json \

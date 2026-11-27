@@ -38,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -229,6 +230,13 @@ class TransportLateStartupCleanupTests {
 				}
 				@Override public @NonNull Optional<? extends SseBroadcaster> acquireBroadcaster(@Nullable ResourcePath path) {
 					return Optional.empty();
+				}
+
+				@Override
+				@NonNull
+				public Long terminateConnections(
+						@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+					return 0L;
 				}
 			};
 		}

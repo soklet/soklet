@@ -87,6 +87,8 @@ public final class TransportCompositionFixtureContractTest {
 			http.leaf().dispatchTestRequest();
 			sse.leaf().dispatchTestRequest();
 			sse.outer().acquireBroadcaster(null);
+			assertEquals(0L, sse.outer().terminateConnections(connection -> true),
+					"Connectionless fixture returns no terminations");
 			soklet.requestShutdown();
 			result = soklet.awaitShutdown();
 		}
@@ -103,6 +105,15 @@ public final class TransportCompositionFixtureContractTest {
 				"Configured participant count for " + composition);
 		assertGraphEvents(composition, "http", http.probe().events());
 		assertGraphEvents(composition, "sse", sse.probe().events());
+		List<String> terminationPath = switch (composition) {
+			case ALTERNATIVE -> List.of("sse-leaf");
+			case TRANSPARENT -> List.of("sse-transparent", "sse-leaf");
+			case LIFECYCLE_OWNING -> List.of("sse-owner", "sse-leaf");
+			case NESTED_LIFECYCLE_OWNING -> List.of("sse-outer", "sse-inner", "sse-leaf");
+		};
+		assertEquals(terminationPath.stream().map(name -> name + ":terminate-connections").toList(),
+				sse.probe().events().stream().filter(event -> event.endsWith(":terminate-connections")).toList(),
+				"SSE termination forwarding for " + composition);
 	}
 
 	private static void assertParticipant(ShutdownResult result,
@@ -129,7 +140,7 @@ public final class TransportCompositionFixtureContractTest {
 					"SSE broadcaster forwarding for " + composition + ": " + events);
 
 		switch (composition) {
-			case ALTERNATIVE -> assertEquals(3L + ("sse".equals(kind) ? 1L : 0L),
+			case ALTERNATIVE -> assertEquals(3L + ("sse".equals(kind) ? 2L : 0L),
 					(long) events.size(),
 					"Alternative-engine event count for " + kind);
 			case TRANSPARENT -> {

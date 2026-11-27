@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { fixtureClassifierJar, fixtureMainJar, fixturePom } from './release-artifact-fixtures.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
@@ -18,11 +19,11 @@ import { basename, dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  CENTRAL_REPOSITORY_BASE_URL,
   CENTRAL_STATUS_BASE_URL,
   CENTRAL_UPLOAD_URL,
   canonicalJsonBytes,
   centralTransport,
+  createDeterministicZip,
   preparePromotion,
   readDeterministicZip,
   recordUserManagedStatus,
@@ -32,6 +33,7 @@ import {
   verifyPublished,
 } from './release-promotion.mjs';
 
+const CENTRAL_REPOSITORY_BASE_URL = 'https://repo1.maven.org/maven2/com/soklet/soklet/4.1.0/';
 const CANDIDATE_COMMIT = '0123456789abcdef0123456789abcdef01234567';
 const SIGNING_FINGERPRINT = 'ABCDEF0123456789ABCDEF0123456789ABCDEF01';
 const OTHER_FINGERPRINT = '1111111111111111111111111111111111111111';
@@ -46,29 +48,19 @@ function writeNew(path, bytes, mode) {
   writeFileSync(path, bytes, { flag: 'wx', mode });
 }
 
-function writeSyntheticInputs(root) {
-  const artifactsDirectory = join(root, 'artifacts');
-  mkdirSync(artifactsDirectory, { recursive: true });
+function writeSyntheticInputs(root, version = '4.1.0') {
+  const artifactsDirectory = join(root, `artifacts-${version}`);
+  mkdirSync(artifactsDirectory);
   const paths = {
-    javadocJar: join(artifactsDirectory, 'soklet-4.0.0-javadoc.jar'),
-    mainJar: join(artifactsDirectory, 'soklet-4.0.0.jar'),
+    javadocJar: join(artifactsDirectory, `soklet-${version}-javadoc.jar`),
+    mainJar: join(artifactsDirectory, `soklet-${version}.jar`),
     pom: join(artifactsDirectory, 'pom.xml'),
-    sourcesJar: join(artifactsDirectory, 'soklet-4.0.0-sources.jar'),
+    sourcesJar: join(artifactsDirectory, `soklet-${version}-sources.jar`),
   };
-  writeNew(
-    paths.pom,
-    Buffer.from(
-      '<?xml version="1.0" encoding="UTF-8"?>\n'
-        + '<project><modelVersion>4.0.0</modelVersion>'
-        + '<groupId>com.soklet</groupId><artifactId>soklet</artifactId>'
-        + '<version>4.0.0</version><packaging>jar</packaging></project>\n',
-      'utf8',
-    ),
-  );
-  writeNew(paths.mainJar, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x01, 0x02, 0x03]));
-  writeNew(paths.sourcesJar, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x04, 0x05, 0x06, 0x07]));
-  writeNew(paths.javadocJar, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x08, 0x09, 0x0a]));
-
+  writeNew(paths.pom, fixturePom(version));
+  writeNew(paths.mainJar, fixtureMainJar(version));
+  writeNew(paths.sourcesJar, fixtureClassifierJar('sourcesJar', version));
+  writeNew(paths.javadocJar, fixtureClassifierJar('javadocJar', version));
   return { artifactPaths: paths };
 }
 
@@ -197,6 +189,8 @@ async function run() {
       digest(readFileSync(fileURLToPath(new URL('./promote-release-candidate.sh', import.meta.url)))),
     );
 
+    assert.equal(first.preparation.promotionTool.artifacts.sha256,
+      digest(readFileSync(new URL('./soklet-artifact.mjs', import.meta.url))));
     const entries = readDeterministicZip(firstBundle);
     assert.equal(entries.length, 24, 'four base files each need one signature and four checksums');
     assert.deepEqual(
@@ -204,7 +198,7 @@ async function run() {
       [...entries.map((entry) => entry.path)].sort(),
       'bundle entries must be ASCII-sorted',
     );
-    assert.ok(entries.every((entry) => entry.path.startsWith('com/soklet/soklet/4.0.0/')));
+    assert.ok(entries.every((entry) => entry.path.startsWith('com/soklet/soklet/4.1.0/')));
     assert.equal(entries.filter((entry) => entry.path.endsWith('.asc')).length, 4);
     assert.equal(entries.filter((entry) => /\.asc\.(?:md5|sha1|sha256|sha512)$/.test(entry.path)).length, 0);
     assert.equal(entries.filter((entry) => /\.(?:md5|sha1|sha256|sha512)$/.test(entry.path)).length, 16);
@@ -233,7 +227,13 @@ async function run() {
     const observedTools = structuredClone(first.preparation);
     observedTools.promotionTool.helper.sha256 = '0'.repeat(64);
     validatePreparationRecord(observedTools, firstBundle);
-    const legacyPreparation = structuredClone(first.preparation);
+    const historic = prepare(temporary, writeSyntheticInputs(temporary, '4.0.0'), fakeGpg, 'historic');
+    const historicBundle = readFileSync(historic.bundlePath);
+    validatePreparationRecord(historic.preparation, historicBundle);
+    const oldPreparation = structuredClone(historic.preparation);
+    delete oldPreparation.promotionTool.artifacts;
+    validatePreparationRecord(oldPreparation, historicBundle);
+    const legacyPreparation = structuredClone(oldPreparation);
     legacyPreparation.formatVersion = 1;
     legacyPreparation.candidateCommit = CANDIDATE_COMMIT;
     legacyPreparation.releaseValidationEvidence = {
@@ -242,23 +242,59 @@ async function run() {
     legacyPreparation.reviewedReleaseManifest = {
       bytes: 1, fileName: 'old-manifest.json', sha256: '2'.repeat(64),
     };
-    validatePreparationRecord(legacyPreparation, firstBundle);
+    validatePreparationRecord(legacyPreparation, historicBundle);
     const wrongCoordinates = structuredClone(first.preparation);
     wrongCoordinates.coordinates.version = '3.5.1';
     expectFailure(() => validatePreparationRecord(wrongCoordinates, firstBundle), /coordinates/);
 
     const originalMain = readFileSync(inputs.artifactPaths.mainJar);
-    const changedMain = Buffer.concat([originalMain, Buffer.from([0])]);
+    const changedMain = fixtureMainJar('4.1.0', { marker: 'edited fixture' });
     writeFileSync(inputs.artifactPaths.mainJar, changedMain);
     const changed = prepare(temporary, inputs, fakeGpg, 'changed-artifact');
     assert.equal(changed.preparation.artifacts.mainJar.sha256, digest(changedMain),
       'Changed artifacts are bound to their current bytes without a release-ledger amendment');
     writeFileSync(inputs.artifactPaths.mainJar, Buffer.from('invalid JAR'));
-    expectFailure(() => prepare(temporary, inputs, fakeGpg, 'invalid-jar'), /not a JAR/);
+    expectFailure(() => prepare(temporary, inputs, fakeGpg, 'invalid-jar'), /JAR/);
+    writeFileSync(inputs.artifactPaths.mainJar, fixtureMainJar('4.0.0'));
+    expectFailure(() => prepare(temporary, inputs, fakeGpg, 'stale-jar'), /selected POM|coordinates/);
+    writeFileSync(inputs.artifactPaths.mainJar, fixtureMainJar('4.1.0', { jdk: '25' }));
+    expectFailure(() => prepare(temporary, inputs, fakeGpg, 'wrong-jdk'), /JDK 21/);
+    writeFileSync(inputs.artifactPaths.mainJar, readFileSync(inputs.artifactPaths.javadocJar));
+    expectFailure(() => prepare(temporary, inputs, fakeGpg, 'javadoc-as-main'), /core class/);
+    for (const version of ['4.2.0-SNAPSHOT', '4.2.0.SNAPSHOT', '4.2.0Snapshot', '4.2.0-20261126.164319-5']) {
+      const snapshot = writeSyntheticInputs(temporary, version);
+      expectFailure(() => prepare(temporary, snapshot, fakeGpg, 'snapshot'), /non-SNAPSHOT/);
+    }
     writeFileSync(inputs.artifactPaths.mainJar, originalMain);
     const originalPom = readFileSync(inputs.artifactPaths.pom);
+    writeFileSync(inputs.artifactPaths.pom, originalPom.toString('utf8').replace('</project>', '<name>other</name></project>'));
+    expectFailure(() => prepare(temporary, inputs, fakeGpg, 'different-pom'), /selected POM bytes/);
+    const equalLengthPom = Buffer.from(originalPom.toString('utf8').replace('UTF-8', 'utf-8'));
+    assert.equal(equalLengthPom.length, originalPom.length);
+    writeFileSync(inputs.artifactPaths.pom, equalLengthPom);
+    expectFailure(() => prepare(temporary, inputs, fakeGpg, 'same-size-different-pom'), /selected POM bytes/);
+    writeFileSync(inputs.artifactPaths.pom, originalPom);
+    for (const classifier of ['sourcesJar', 'javadocJar']) {
+      const original = readFileSync(inputs.artifactPaths[classifier]);
+      writeFileSync(inputs.artifactPaths[classifier], originalMain);
+      expectFailure(() => prepare(temporary, inputs, fakeGpg, 'wrong-classifier'), /must contain com\/soklet\/Soklet/);
+      const marker = classifier === 'sourcesJar' ? 'com/soklet/Soklet.java' : 'com/soklet/Soklet.html';
+      writeFileSync(inputs.artifactPaths[classifier], createDeterministicZip([{ path: marker, bytes: Buffer.alloc(0) }]));
+      expectFailure(() => prepare(temporary, inputs, fakeGpg, 'empty-classifier'), /empty or invalid/);
+      writeFileSync(inputs.artifactPaths[classifier], fixtureClassifierJar(classifier, '4.0.0'));
+      expectFailure(() => prepare(temporary, inputs, fakeGpg, 'stale-classifier'),
+        classifier === 'sourcesJar' ? /sources JAR POM/ : /Javadoc overview title/);
+      if (classifier === 'sourcesJar') {
+        const entries = readDeterministicZip(original).map(entry => entry.path.endsWith('/pom.xml')
+          ? { path: entry.path, bytes: equalLengthPom } : entry);
+        writeFileSync(inputs.artifactPaths[classifier], createDeterministicZip(entries));
+        expectFailure(() => prepare(temporary, inputs, fakeGpg, 'same-version-different-sources-pom'), /sources JAR POM/);
+      }
+      writeFileSync(inputs.artifactPaths[classifier], original);
+    }
+
     writeFileSync(inputs.artifactPaths.pom, originalPom.toString('utf8')
-      .replace('<version>4.0.0</version>', '<version>3.5.1</version>'));
+      .replace('<groupId>com.soklet</groupId>', '<groupId>example</groupId>'));
     expectFailure(() => prepare(temporary, inputs, fakeGpg, 'wrong-pom-coordinate'), /coordinates/);
     writeFileSync(inputs.artifactPaths.pom, originalPom);
 
@@ -274,7 +310,7 @@ async function run() {
         outputDirectory: join(temporary, 'renamed-artifact'),
         signingFingerprint: SIGNING_FINGERPRINT,
       }),
-      /file name must be exactly soklet-4\.0\.0\.jar/,
+      /file name must be exactly soklet-4\.1\.0\.jar/,
     );
     const aliasDirectory = join(temporary, 'alias-artifacts');
     mkdirSync(aliasDirectory);
@@ -380,7 +416,7 @@ async function run() {
     assert.equal(uploadRequests[0].url, CENTRAL_UPLOAD_URL);
     assert.equal(uploadRequests[0].method, 'POST');
     assert.match(uploadRequests[0].headers['Content-Type'], /^multipart\/form-data; boundary=/);
-    assert.match(uploadRequests[0].body.toString('latin1'), /name="bundle"; filename="soklet-4\.0\.0-central-bundle\.zip"/);
+    assert.match(uploadRequests[0].body.toString('latin1'), /name="bundle"; filename="soklet-4\.1\.0-central-bundle\.zip"/);
     assert.ok(uploadRequests.slice(1).every((request) =>
       request.url === `${CENTRAL_STATUS_BASE_URL}${DEPLOYMENT_ID}` && request.method === 'POST'));
     assert.ok(!JSON.stringify(upload).includes(SECRET_AUTHORIZATION));
@@ -518,7 +554,7 @@ async function run() {
         return { body: Buffer.from('not propagated'), status: 404 };
       }
       const fileName = request.url.slice(CENTRAL_REPOSITORY_BASE_URL.length);
-      const bytes = entryMap.get(`com/soklet/soklet/4.0.0/${fileName}`);
+      const bytes = entryMap.get(`com/soklet/soklet/4.1.0/${fileName}`);
       assert.ok(bytes !== undefined, `unexpected published artifact ${fileName}`);
       return { body: bytes, status: 200 };
     };
@@ -556,7 +592,7 @@ async function run() {
           if (request.url.startsWith(CENTRAL_STATUS_BASE_URL))
             return jsonResponse('PUBLISHED');
           const fileName = request.url.slice(CENTRAL_REPOSITORY_BASE_URL.length);
-          const bytes = entryMap.get(`com/soklet/soklet/4.0.0/${fileName}`);
+          const bytes = entryMap.get(`com/soklet/soklet/4.1.0/${fileName}`);
           if (!corruptedDownload) {
             corruptedDownload = true;
             return { body: Buffer.concat([bytes, Buffer.from([0])]), status: 200 };
@@ -569,7 +605,8 @@ async function run() {
       /does not match candidate evidence/,
     );
 
-    const helperSource = readFileSync(new URL('./release-promotion.mjs', import.meta.url), 'utf8');
+    const helperSource = ['release-promotion.mjs', 'soklet-artifact.mjs']
+      .map(file => readFileSync(new URL(file, import.meta.url), 'utf8')).join('\n');
     const wrapperSource = readFileSync(new URL('./promote-release-candidate.sh', import.meta.url), 'utf8');
     assert.ok(!helperSource.includes('/publisher/deployment/'), 'helper must have no publish endpoint');
     assert.ok(!helperSource.includes('--token'), 'credentials must not be accepted on argv');
@@ -582,6 +619,11 @@ async function run() {
     );
     assert.equal(rejectedMode.status, 64);
     assert.match(rejectedMode.stderr, /Unsupported promotion mode/);
+    const linkedHelper = join(temporary, 'promotion-link.mjs');
+    symlinkSync(fileURLToPath(new URL('./release-promotion.mjs', import.meta.url)), linkedHelper);
+    const rejectedLinkedMode = spawnSync(process.execPath, [linkedHelper, 'invalid'], { encoding: 'utf8' });
+    assert.equal(rejectedLinkedMode.status, 64);
+    assert.match(rejectedLinkedMode.stderr, /Usage:/);
     assert.equal(
       (helperSource.match(/\bspawnSync\(/g) ?? []).length,
       1,
@@ -611,6 +653,16 @@ async function run() {
       }),
       /outside the promotion allowlist/,
     );
+
+    // A release URL must match both the directory and the file name of the
+    // verified preparation before even attempting a download.
+    for (const url of [
+      `${CENTRAL_REPOSITORY_BASE_URL}soklet-4.0.0.jar`,
+      'https://repo1.maven.org/maven2/com/soklet/soklet/4.0.0/soklet-4.0.0.jar',
+    ]) {
+      await expectAsyncFailure(() => centralTransport({ method: 'GET', url }, '4.1.0'),
+        /outside the promotion allowlist/);
+    }
 
     const syntax = spawnSync(
       process.execPath,

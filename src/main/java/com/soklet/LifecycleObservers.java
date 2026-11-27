@@ -77,22 +77,34 @@ final class LifecycleObservers {
 		if (method.getDeclaringClass() == Object.class)
 			return invokeObjectMethod(proxy, method, args);
 
-		Throwable firstThrowable = null;
-
-		for (LifecycleObserver lifecycleObserver : lifecycleObservers) {
+		notifyEach(lifecycleObservers, observer -> {
 			try {
-				method.invoke(lifecycleObserver, args);
-			} catch (InvocationTargetException e) {
-				firstThrowable = collectThrowable(firstThrowable, e.getCause());
-			} catch (Throwable t) {
-				firstThrowable = collectThrowable(firstThrowable, t);
+				method.invoke(observer, args);
+			} catch (InvocationTargetException failure) {
+				throw failure.getCause();
+			}
+		});
+		return null;
+	}
+
+	@FunctionalInterface
+	interface Notification {
+		void invoke(@NonNull LifecycleObserver observer) throws Throwable;
+	}
+
+	/** Runs every configured observer in order and retains the first failure with later failures suppressed. */
+	static void notifyEach(@NonNull List<@NonNull LifecycleObserver> lifecycleObservers,
+			@NonNull Notification notification) throws Throwable {
+		Throwable firstThrowable = null;
+		for (LifecycleObserver observer : lifecycleObservers) {
+			try {
+				notification.invoke(observer);
+			} catch (Throwable failure) {
+				firstThrowable = collectThrowable(firstThrowable, failure);
 			}
 		}
-
 		if (firstThrowable != null)
 			throw firstThrowable;
-
-		return null;
 	}
 
 	@NonNull

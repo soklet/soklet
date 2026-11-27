@@ -29,6 +29,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -223,6 +224,13 @@ class SseTransportHandshakeAccessTests {
 			};
 		}
 		@Override public Optional<? extends SseBroadcaster> acquireBroadcaster(ResourcePath resourcePath) { return Optional.empty(); }
+
+		@Override
+		@NonNull
+		public Long terminateConnections(
+				@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+			return 0L;
+		}
 	}
 
 	private static final class CapturingUnicaster implements SseUnicaster {

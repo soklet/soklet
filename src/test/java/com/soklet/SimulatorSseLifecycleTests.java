@@ -94,6 +94,28 @@ class SimulatorSseLifecycleTests {
 			assertEquals(0, broadcaster(simulator).getClientCount());
 			assertTrue(probe.handshakeFailures.isEmpty());
 		});
+		assertTrue(probe.logs.stream().noneMatch(log -> log.getLogEventType() == LogEventType.SSE_SERVER_INTERNAL_ERROR));
+	}
+
+	@Test
+	void wrappingAnElectedOverflowPreservesTheCauseWithoutALateFailureDiagnostic() {
+		Fixture fixture = new Fixture(); Probe probe = new Probe();
+		fixture.initializer = client -> {
+			client.unicastEvent(SseEvent.withData("first").build());
+			try {
+				client.unicastComment(SseComment.fromComment("overflow"));
+			} catch (IllegalStateException overflow) {
+				throw new IllegalStateException("initializer failed", overflow);
+			}
+		};
+		SokletSimulator.run(config(fixture, probe, 2, 1), simulator -> {
+			IllegalStateException wrapper = assertThrows(IllegalStateException.class, () -> simulator.performSseRequest(request()));
+			assertEquals("initializer failed", wrapper.getMessage());
+			assertInstanceOf(IllegalStateException.class, wrapper.getCause());
+			await(() -> probe.terminations.size() == 4);
+			assertOutcome(probe, StreamTerminationReason.BACKPRESSURE, wrapper.getCause());
+		});
+		assertTrue(probe.logs.stream().noneMatch(log -> log.getLogEventType() == LogEventType.SSE_SERVER_INTERNAL_ERROR));
 	}
 
 	@Test
@@ -185,7 +207,7 @@ class SimulatorSseLifecycleTests {
 				}, "sse-establishment-observer");
 				worker.set(thread); thread.start(); await(entered);
 				StreamLifecycleCoordinator owner = coordinator(simulator); owner.force();
-				assertEquals(1, owner.snapshot().runningProducers());
+				assertTrue(owner.snapshot().retainedWork() > 0, "An in-flight establishment callback retains its reservation");
 				assertFalse(owner.isTerminated());
 				assertEquals(List.of("observer:willEstablish", "metrics:willEstablish", "observer:didEstablish"), probe.calls);
 				release.countDown(); join(thread);
@@ -251,8 +273,11 @@ class SimulatorSseLifecycleTests {
 			owner.force();
 			var canceled = new SseRequestResult.HandshakeAccepted(first.getSseHandshakeResult(),
 					fixture.request, first.getHttpRequestResult(), (Soklet.MockSseServer) simulator.getSseServer().orElseThrow(), reservation);
-			try { assertFalse(canceled.initialize(ignored -> fail("Canceled initializer entered"))); }
-			catch (Exception failure) { throw new AssertionError(failure); }
+			SseTerminationRegistry registry = new SseTerminationRegistry(ignored -> {});
+			try (var handshake = registry.beginHandshake()) {
+				assertThrows(IllegalStateException.class,
+						() -> canceled.initializeAfterAcceptance(canceled.publishAcceptance(handshake)));
+			}
 			await(owner::isTerminated);
 			assertEquals(16, probe.calls.size());
 			assertEquals(expectedLifetime(), probe.calls.subList(8, 16));

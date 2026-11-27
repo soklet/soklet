@@ -227,12 +227,12 @@ public final class SseLifecycleFootprintProbe {
 		private void fillQueues() throws Exception {
 			this.fixture.holdWriters = true;
 			SseBroadcaster broadcaster = this.server.acquireBroadcaster(RESOURCE_PATH).orElseThrow();
-			broadcaster.broadcastEvent(context -> (Integer) context,
+			broadcaster.broadcastEventBy(connection -> connection.getClientContext(Integer.class),
 					index -> event(index, -1, this.options.payloadBytes));
 			await(this.fixture.writersBlocked, "one in-flight event per connection");
 			for (int eventIndex = 0; eventIndex < QUEUE_CAPACITY; eventIndex++) {
 				int sequence = eventIndex;
-				broadcaster.broadcastEvent(context -> (Integer) context,
+				broadcaster.broadcastEventBy(connection -> connection.getClientContext(Integer.class),
 						index -> event(index, sequence, this.options.payloadBytes));
 			}
 			this.payloadState = inspectFullQueues();

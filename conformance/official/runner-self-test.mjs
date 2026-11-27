@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { fixtureClassifierJar, fixtureMainJar, fixturePom } from '../../scripts/release-artifact-fixtures.mjs';
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import {
@@ -28,6 +29,7 @@ import {
   RunnerCancelledError,
   verifyExplicitReleaseCandidate,
   verifyPublicFixtureClasspath,
+  verifyReleaseCandidateOptions,
   verifyReleaseCandidateManifest,
   taskNotificationSupplementChecks,
   verifyTaskNotificationSupplementResult,
@@ -196,21 +198,23 @@ function publicFixtureClasspathRequiresExactCandidateBoundary() {
   const fixtureMainClass = resolve(
     fixtureClasses, 'com/soklet/conformance/McpConformanceFixture.class',
   );
-  const candidateJar = resolve(scratch, 'target/soklet-4.0.0.jar');
+  const candidateName = 'target/soklet-4.1.0-SNAPSHOT.jar';
+  const candidateJar = resolve(scratch, candidateName);
   try {
+    writeFileSync(resolve(scratch, 'pom.xml'), fixturePom('4.1.0-SNAPSHOT'));
     mkdirSync(resolve(fixtureMainClass, '..'), { recursive: true });
     writeFileSync(fixtureMainClass, 'fixture');
     writeFileSync(candidateJar, 'candidate');
     const classpath = [
       'target/conformance/public-fixture/classes',
-      'target/soklet-4.0.0.jar',
+      candidateName,
     ].join(delimiter);
 
     assert.deepEqual(verifyPublicFixtureClasspath(classpath, scratch), {
       fixtureClasses,
       candidateJar,
     });
-		const releaseCandidateJar = resolve(scratch, 'release/soklet-4.0.0.jar');
+		const releaseCandidateJar = resolve(scratch, 'release/soklet-4.1.0.jar');
 		mkdirSync(resolve(releaseCandidateJar, '..'), { recursive: true });
 		writeFileSync(releaseCandidateJar, 'release-candidate');
 		const releaseClasspath = [fixtureClasses, releaseCandidateJar].join(delimiter);
@@ -223,7 +227,7 @@ function publicFixtureClasspathRequiresExactCandidateBoundary() {
 			/validated release-candidate JAR/,
 		);
     assert.throws(() => verifyPublicFixtureClasspath(
-      ['target/soklet-4.0.0.jar',
+      [candidateName,
         'target/conformance/public-fixture/classes'].join(delimiter),
       scratch,
     ), /classpath must be exactly/);
@@ -251,28 +255,21 @@ function releaseCandidateProvenanceIsFailClosed() {
 		protocolVersion: '2026-07-28',
 		officialConformanceSuite: { commit: suiteCommit },
 	};
-	const pom = resolve(scratch, 'soklet-4.0.0.pom');
-	const mainJar = resolve(scratch, 'soklet-4.0.0.jar');
-	const sourcesJar = resolve(scratch, 'soklet-4.0.0-sources.jar');
-	const javadocJar = resolve(scratch, 'soklet-4.0.0-javadoc.jar');
+	const pom = resolve(scratch, 'soklet-4.1.0.pom');
+	const mainJar = resolve(scratch, 'soklet-4.1.0.jar');
+	const sourcesJar = resolve(scratch, 'soklet-4.1.0-sources.jar');
+	const javadocJar = resolve(scratch, 'soklet-4.1.0-javadoc.jar');
 	const manifestPath = resolve(scratch, 'release-candidate.json');
-	const pomBytes = Buffer.from([
-		'<?xml version="1.0" encoding="UTF-8"?>',
-		'<project xmlns="http://maven.apache.org/POM/4.0.0">',
-		'  <modelVersion>4.0.0</modelVersion>',
-		'  <groupId>com.soklet</groupId>',
-		'  <artifactId>soklet</artifactId>',
-		'  <version>4.0.0</version>',
-		'  <packaging>jar</packaging>',
-		'</project>',
-		'',
-	].join('\n'));
-	const jarBytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00]);
+	const pomBytes = fixturePom('4.1.0');
+	// Conformance also supports the JDK 25 compatibility build.
+	const jarBytes = fixtureMainJar('4.1.0', { jdk: '25' });
+	const sourcesBytes = fixtureClassifierJar('sourcesJar', '4.1.0');
+	const javadocBytes = fixtureClassifierJar('javadocJar', '4.1.0');
 	try {
 		writeFileSync(pom, pomBytes);
 		writeFileSync(mainJar, jarBytes);
-		writeFileSync(sourcesJar, Buffer.concat([jarBytes, Buffer.from('sources')]));
-		writeFileSync(javadocJar, Buffer.concat([jarBytes, Buffer.from('javadoc')]));
+		writeFileSync(sourcesJar, sourcesBytes);
+		writeFileSync(javadocJar, javadocBytes);
 		const manifest = {
 			formatVersion: 1,
 			candidateCommit: commit,
@@ -281,18 +278,18 @@ function releaseCandidateProvenanceIsFailClosed() {
 			coordinates: {
 				groupId: 'com.soklet',
 				artifactId: 'soklet',
-				version: '4.0.0',
+				version: '4.1.0',
 			},
 			artifacts: {
 				pom: { path: pom, sha256: sha256(pomBytes) },
 				mainJar: { path: mainJar, sha256: sha256(jarBytes) },
 				sourcesJar: {
 					path: sourcesJar,
-					sha256: sha256(Buffer.concat([jarBytes, Buffer.from('sources')])),
+					sha256: sha256(sourcesBytes),
 				},
 				javadocJar: {
 					path: javadocJar,
-					sha256: sha256(Buffer.concat([jarBytes, Buffer.from('javadoc')])),
+					sha256: sha256(javadocBytes),
 				},
 			},
 		};
@@ -310,6 +307,45 @@ function releaseCandidateProvenanceIsFailClosed() {
 		const explicit = verifyExplicitReleaseCandidate(manifest, pins);
 		assert.equal(explicit.evidence.source, 'explicit-artifacts');
 		assert.equal(explicit.evidence.manifestSha256, null);
+		const explicitOptions = {
+			candidateCommit: commit,
+			candidatePom: pom, candidatePomSha256: sha256(pomBytes),
+			candidateJar: mainJar, candidateJarSha256: sha256(jarBytes),
+			candidateSourcesJar: sourcesJar, candidateSourcesJarSha256: sha256(sourcesBytes),
+			candidateJavadocJar: javadocJar, candidateJavadocJarSha256: sha256(javadocBytes),
+		};
+		assert.deepEqual(verifyReleaseCandidateOptions(explicitOptions, pins).evidence, explicit.evidence);
+		const staleJar = fixtureMainJar('4.0.0');
+		writeFileSync(mainJar, staleJar);
+		assert.throws(() => verifyReleaseCandidateOptions({
+			...explicitOptions, candidateJarSha256: sha256(staleJar),
+		}, pins), /selected POM|Maven coordinates/);
+		writeFileSync(mainJar, jarBytes);
+		const editedPom = Buffer.from(pomBytes.toString('utf8').replace('UTF-8', 'utf-8'));
+		writeFileSync(pom, editedPom);
+		assert.throws(() => verifyReleaseCandidateOptions({
+			...explicitOptions, candidatePomSha256: sha256(editedPom),
+		}, pins), /selected POM bytes/);
+		for (const version of ['4.1.0-SNAPSHOT', '4.1.0.SNAPSHOT', '4.1.0SNAPSHOT', '4.1.0-20261126.164319-5']) {
+			writeFileSync(pom, fixturePom(version));
+			assert.throws(() => verifyReleaseCandidateOptions(explicitOptions, pins), /non-SNAPSHOT/);
+		}
+		writeFileSync(pom, pomBytes);
+		for (const [classifier, path, shaKey, original, expectedError] of [
+			['sourcesJar', sourcesJar, 'candidateSourcesJarSha256', sourcesBytes, /sources JAR POM/],
+			['javadocJar', javadocJar, 'candidateJavadocJarSha256', javadocBytes, /Javadoc overview title/],
+		]) {
+			const stale = fixtureClassifierJar(classifier, '4.0.0');
+			writeFileSync(path, stale);
+			assert.throws(() => verifyReleaseCandidateOptions({
+				...explicitOptions, [shaKey]: sha256(stale),
+			}, pins), expectedError);
+			writeFileSync(path, original);
+		}
+		writeFileSync(sourcesJar, javadocBytes);
+		assert.throws(() => verifyReleaseCandidateOptions({
+			...explicitOptions, candidateSourcesJarSha256: sha256(javadocBytes),
+		}, pins), /must contain com\/soklet\/Soklet.java/);
 		const nonJarBytes = Buffer.from('not a jar');
 		writeFileSync(sourcesJar, nonJarBytes);
 		assert.throws(() => verifyExplicitReleaseCandidate({
@@ -318,8 +354,8 @@ function releaseCandidateProvenanceIsFailClosed() {
 				...manifest.artifacts,
 				sourcesJar: { path: sourcesJar, sha256: sha256(nonJarBytes) },
 			},
-		}, pins), /sourcesJar must be a JAR\/ZIP file/);
-		writeFileSync(sourcesJar, Buffer.concat([jarBytes, Buffer.from('sources')]));
+		}, pins), /sourcesJar JAR/);
+		writeFileSync(sourcesJar, sourcesBytes);
 
 		writeFileSync(mainJar, Buffer.concat([jarBytes, Buffer.from('tampered')]));
 		assert.throws(() => verifyReleaseCandidateManifest(
@@ -331,7 +367,7 @@ function releaseCandidateProvenanceIsFailClosed() {
 		assert.throws(() => verifyReleaseCandidateManifest(
 			manifestPath, manifestSha256, commit, pins,
 		), /javadocJar does not exist/);
-		writeFileSync(javadocJar, Buffer.concat([jarBytes, Buffer.from('javadoc')]));
+		writeFileSync(javadocJar, javadocBytes);
 
 		if (process.platform !== 'win32') {
 			const linkedManifest = resolve(scratch, 'linked-release-candidate.json');
@@ -345,7 +381,7 @@ function releaseCandidateProvenanceIsFailClosed() {
 				manifestPath, manifestSha256, commit, pins,
 			), /sourcesJar must be a regular non-symbolic-link file/);
 			rmSync(sourcesJar);
-			writeFileSync(sourcesJar, Buffer.concat([jarBytes, Buffer.from('sources')]));
+			writeFileSync(sourcesJar, sourcesBytes);
 		}
 
 		const nonCanonicalManifest = Buffer.from(`${JSON.stringify(manifest)}\n`);

@@ -2,7 +2,7 @@ import { cpSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 const optionNames = new Set(['mode', 'java-home', 'jar', 'sha256', 'output',
-  'repository', 'maven', 'gradle']);
+  'repository', 'maven', 'gradle', 'soklet-version']);
 
 export function parseArguments(args) {
   const options = new Map();

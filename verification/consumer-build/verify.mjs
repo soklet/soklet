@@ -52,15 +52,20 @@ let consumerJar;
 let unprocessed;
 if (mode === 'maven' || mode === 'gradle') {
   const repository = resolve(required('repository'));
-  const installedJar = join(repository, 'com/soklet/soklet/4.0.0/soklet-4.0.0.jar');
+  const sokletVersion = options.get('soklet-version')
+    ?? run('sh', [resolve(source, '../../scripts/soklet-version.sh')]).trim();
+  if (!/^[0-9][A-Za-z0-9._-]*$/u.test(sokletVersion))
+    throw new Error('Invalid Soklet version');
+  const installedJar = join(repository, 'com/soklet/soklet', sokletVersion, `soklet-${sokletVersion}.jar`);
   verifyJar(installedJar);
   if (mode === 'maven') {
-    run(resolve(required('maven')), ['-o', '-B', '-ntp', `-Dmaven.repo.local=${repository}`, 'clean', 'package']);
+    run(resolve(required('maven')), ['-o', '-B', '-ntp', `-Dmaven.repo.local=${repository}`,
+      `-Dsoklet.version=${sokletVersion}`, 'clean', 'package']);
     consumerJar = join(fixture, 'target/consumer-build-1.0.0.jar');
   } else {
     env.GRADLE_USER_HOME = join(output, 'gradle-cache');
     run(resolve(required('gradle')), ['--offline', '--no-daemon', '--console', 'plain',
-      `-Dsoklet.consumer.repository=${repository}`, 'clean', 'jar']);
+      `-Dsoklet.consumer.repository=${repository}`, `-Dsoklet.version=${sokletVersion}`, 'clean', 'jar']);
     consumerJar = join(fixture, 'build/libs/consumer-build-1.0.0.jar');
   }
   verifyJar(installedJar);

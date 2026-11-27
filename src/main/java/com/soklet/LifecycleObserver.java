@@ -666,6 +666,14 @@ public interface LifecycleObserver {
 	 * also covers finite route/method mismatch responses on the SSE listener,
 	 * including HEAD and OPTIONS; an event-source method need not have run.
 	 * Failure during client initialization after acceptance uses the stream-termination callbacks.
+	 * <p>
+	 * On the built-in SSE server, timing decides how forced shutdown classifies a parsed handshake:
+	 * {@link SseConnection.HandshakeFailureReason#HANDSHAKE_REJECTED},
+	 * {@link SseConnection.HandshakeFailureReason#HANDSHAKE_TIMEOUT}, or
+	 * {@link SseConnection.HandshakeFailureReason#CAPACITY_EXCEEDED} with no resource method.
+	 * An application failure caused by the stop interrupt keeps its usual classification. A handshake
+	 * still queued for a handshake-handler worker when forced shutdown stops that executor receives
+	 * no establishment callback.
 	 *
 	 * @param connectionHandshakeFailureReason    the handshake failure reason
 	 * @param throwable an optional underlying cause, or {@code null} if not applicable

@@ -40,6 +40,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 /**
  * Regression coverage for core Soklet ownership of the independent MCP transport.
@@ -691,6 +692,13 @@ public class SokletMcpLifecycleTests {
 				@Nullable ResourcePath resourcePath) {
 			return Optional.empty();
 		}
+
+		@Override
+		@NonNull
+		public Long terminateConnections(
+				@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+			return 0L;
+		}
 	}
 
 	private static final class LifecycleSseServer implements SseServer {
@@ -742,6 +750,13 @@ public class SokletMcpLifecycleTests {
 		public Optional<? extends SseBroadcaster> acquireBroadcaster(
 				@Nullable ResourcePath resourcePath) {
 			return Optional.empty();
+		}
+
+		@Override
+		@NonNull
+		public Long terminateConnections(
+				@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+			return 0L;
 		}
 	}
 
