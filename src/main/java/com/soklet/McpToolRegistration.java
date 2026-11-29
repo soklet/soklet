@@ -19,6 +19,7 @@ package com.soklet;
 import com.soklet.converter.TypeReference;
 import com.soklet.internal.mcp.protocol.McpMirroredHeaderPlan;
 import com.soklet.internal.mcp.schema.McpRuntimeToolInputSchemaBridge;
+import com.soklet.internal.mcp.schema.McpRuntimeToolOutputSchemaBridge;
 import com.soklet.internal.mcp.schema.McpRuntimeTypedSchemaBridge;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
@@ -29,6 +30,8 @@ import java.lang.reflect.Type;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 import static java.util.Objects.requireNonNull;
@@ -40,7 +43,7 @@ import static java.util.Objects.requireNonNull;
  * authored-schema raw-JSON arguments, provide a handler, configure optional
  * metadata, and explicitly call {@code build()}. Typed and authored schemas
  * and their binding plans compile synchronously while the required inputs are
- * still in hand. A typed-output stage can select an always-complete handler,
+ * still in hand. A stage with a declared output schema can select an always-complete handler,
  * an inline advanced handler, or a statically task-required operation handler
  * while retaining the same output contract.
  *
@@ -81,7 +84,7 @@ public final class McpToolRegistration<A> {
 	@Nullable
 	private final McpToolSchema outputSchema;
 	@Nullable
-	private final McpRuntimeTypedSchemaBridge<?> outputSchemaBridge;
+	private final Predicate<@NonNull McpJsonValue> outputValidator;
 	@Nullable
 	private final McpToolAnnotations toolAnnotations;
 	@Nullable
@@ -138,7 +141,7 @@ public final class McpToolRegistration<A> {
 		this.mirroredHeaderPlan = state.mirroredHeaderPlan;
 		this.outputType = state.outputType;
 		this.outputSchema = state.outputSchema;
-		this.outputSchemaBridge = state.outputSchemaBridge;
+		this.outputValidator = state.outputValidator;
 		this.toolAnnotations = state.toolAnnotations;
 		this.appToolMetadata = state.appToolMetadata;
 		this.rateLimiterName = state.rateLimiterName;
@@ -152,6 +155,32 @@ public final class McpToolRegistration<A> {
 		this.metadata = state.metadata;
 		this.handler = state.handler;
 		this.argumentDecoder = state.argumentDecoder;
+	}
+
+	McpToolRegistration(@NonNull Class<?> receiverClass, @NonNull McpToolRegistration<A> source) {
+		this.name = source.name;
+		this.protocolVersions = source.protocolVersions;
+		this.title = source.title;
+		this.description = source.description;
+		this.icons = source.icons;
+		this.argumentType = source.argumentType;
+		this.inputSchema = source.inputSchema;
+		this.mirroredHeaderPlan = source.mirroredHeaderPlan;
+		this.outputType = source.outputType;
+		this.outputSchema = source.outputSchema;
+		this.outputValidator = source.outputValidator;
+		this.toolAnnotations = source.toolAnnotations;
+		this.appToolMetadata = source.appToolMetadata;
+		this.rateLimiterName = source.rateLimiterName;
+		this.rateLimiter = source.rateLimiter;
+		this.structuredContentMirroredAsText = source.structuredContentMirroredAsText;
+		this.taskRequired = source.taskRequired;
+		this.inputRequestDeclarations = source.inputRequestDeclarations;
+		this.requestStateMode = source.requestStateMode;
+		this.metadata = source.metadata;
+		this.handler = McpGeneratedHandler.bind(receiverClass, source.handler,
+				McpGeneratedHandler.Tool<A>::new);
+		this.argumentDecoder = source.argumentDecoder;
 	}
 
 	/** @return published MCP tool name */
@@ -205,7 +234,7 @@ public final class McpToolRegistration<A> {
 		return this.mirroredHeaderPlan;
 	}
 
-	/** @return generated output schema for a typed-output registration */
+	/** @return the authored or Java-derived output schema, when declared */
 	@NonNull
 	public Optional<@NonNull McpToolSchema> getOutputSchema() {
 		return Optional.ofNullable(this.outputSchema);
@@ -214,7 +243,7 @@ public final class McpToolRegistration<A> {
 	/**
 	 * Returns the Java output type from which Soklet derived a schema.
 	 *
-	 * @return declared output type for a typed-output registration
+	 * @return declared Java output type, or empty for authored or absent output schemas
 	 */
 	@NonNull
 	public Optional<@NonNull Type> getOutputType() {
@@ -369,13 +398,13 @@ public final class McpToolRegistration<A> {
 
 	/**
 	 * Validates structured output against the compiled schema retained by a
-	 * typed-output registration. Untyped advanced registrations have no output
-	 * schema and therefore accept every structured JSON value here.
+	 * registration. Advanced registrations without a declared output
+	 * schema accept every structured JSON value here.
 	 */
 	boolean isStructuredOutputValid(@NonNull McpJsonValue structuredOutput) {
 		requireNonNull(structuredOutput);
-		return this.outputSchemaBridge == null
-				|| this.outputSchemaBridge.isValid(structuredOutput);
+		return this.outputValidator == null
+				|| this.outputValidator.test(structuredOutput);
 	}
 
 	/**
@@ -556,6 +585,33 @@ public final class McpToolRegistration<A> {
 					bridge.getMirroredHeaderPlan(), bridge::decode);
 		}
 
+		/**
+		 * Selects authored input and output schemas for a JSON-first tool.
+		 * Both documents compile synchronously under Soklet MCP Tool Schema
+		 * Profile 1. The handler receives validated JSON-object arguments.
+		 * Successful immediate and deferred results must contain structured
+		 * content satisfying the output schema. Revisions from 2025 require
+		 * the output schema to declare an object root.
+		 *
+		 * @param inputSchema authored object-root tool input schema
+		 * @param outputSchema authored tool output schema
+		 * @return handler-selection stage for JSON results
+		 * @throws NullPointerException if either document is null
+		 * @throws IllegalArgumentException if either schema exceeds a production
+		 * limit, falls outside Profile 1, or is invalid for its use
+		 */
+		@NonNull
+		public CompleteHandlerStage<@NonNull McpJsonObject, @NonNull McpJsonValue> inputAndOutputSchemas(
+				@NonNull McpJsonObject inputSchema, @NonNull McpJsonObject outputSchema) {
+			McpRuntimeToolInputSchemaBridge input =
+					McpRuntimeToolInputSchemaBridge.compileToolInput(inputSchema);
+			McpRuntimeToolOutputSchemaBridge output =
+					McpRuntimeToolOutputSchemaBridge.compileToolOutput(outputSchema);
+			return new CompleteHandlerStage<>(this.name, this.protocolVersions, McpJsonObject.class,
+					new McpToolSchema(inputSchema), input.getMirroredHeaderPlan(), input::decode,
+					null, new McpToolSchema(outputSchema), output::isValid, value -> value);
+		}
+
 		@NonNull
 		private <T, R> CompleteHandlerStage<T, R> typedStage(
 				@NonNull Type argumentType, @NonNull Type outputType) {
@@ -566,7 +622,10 @@ public final class McpToolRegistration<A> {
 			McpRuntimeTypedSchemaBridge<R> outputBridge =
 					McpRuntimeTypedSchemaBridge.compileToolOutput(outputType);
 			return new CompleteHandlerStage<>(this.name, this.protocolVersions, argumentType,
-					outputType, inputBridge, outputBridge);
+					new McpToolSchema(inputBridge.getSchemaDocument()),
+					inputBridge.getMirroredHeaderPlan(), inputBridge::decode,
+					outputType, new McpToolSchema(outputBridge.getSchemaDocument()),
+					outputBridge::isValid, outputBridge::encodeForDeferredValidation);
 		}
 
 		@NonNull
@@ -584,10 +643,10 @@ public final class McpToolRegistration<A> {
 	}
 
 	/**
-	 * Handler-selection stage for a typed-output path.
+	 * Handler-selection stage for a tool with a declared output schema.
 	 *
 	 * <p>{@link #handler(McpCompleteToolHandler)} selects an operation that
-	 * always completes inline with a typed value.
+	 * always completes inline with the declared Java or JSON value.
 	 * {@link #inlineOperationHandler(McpToolHandler)} selects an inline advanced
 	 * operation that may return explicit content or an {@code isError} tool
 	 * result. {@link #operationHandler(McpToolHandler)} selects an advanced
@@ -607,23 +666,37 @@ public final class McpToolRegistration<A> {
 		@NonNull
 		private final Type argumentType;
 		@NonNull
+		private final McpToolSchema inputSchema;
+		@NonNull
+		private final McpMirroredHeaderPlan mirroredHeaderPlan;
+		@NonNull
+		private final ArgumentDecoder<A> argumentDecoder;
+		@Nullable
 		private final Type outputType;
 		@NonNull
-		private final McpRuntimeTypedSchemaBridge<A> inputBridge;
+		private final McpToolSchema outputSchema;
 		@NonNull
-		private final McpRuntimeTypedSchemaBridge<R> outputBridge;
+		private final Predicate<@NonNull McpJsonValue> outputValidator;
+		@NonNull
+		private final Function<@NonNull R, @NonNull McpJsonValue> outputEncoder;
 
 		private CompleteHandlerStage(@NonNull String name,
 				@NonNull Set<@NonNull McpProtocolVersion> protocolVersions,
-				@NonNull Type argumentType, @NonNull Type outputType,
-				@NonNull McpRuntimeTypedSchemaBridge<A> inputBridge,
-				@NonNull McpRuntimeTypedSchemaBridge<R> outputBridge) {
-			this.name = McpContentValueSupport.requireWellFormedString(name);
-			this.protocolVersions = requireNonNull(protocolVersions);
-			this.argumentType = requireNonNull(argumentType);
-			this.outputType = requireNonNull(outputType);
-			this.inputBridge = requireNonNull(inputBridge);
-			this.outputBridge = requireNonNull(outputBridge);
+				@NonNull Type argumentType, @NonNull McpToolSchema inputSchema,
+				@NonNull McpMirroredHeaderPlan mirroredHeaderPlan, @NonNull ArgumentDecoder<A> argumentDecoder,
+				@Nullable Type outputType, @NonNull McpToolSchema outputSchema,
+				@NonNull Predicate<@NonNull McpJsonValue> outputValidator,
+				@NonNull Function<@NonNull R, @NonNull McpJsonValue> outputEncoder) {
+			this.name = name;
+			this.protocolVersions = protocolVersions;
+			this.argumentType = argumentType;
+			this.inputSchema = inputSchema;
+			this.mirroredHeaderPlan = mirroredHeaderPlan;
+			this.argumentDecoder = argumentDecoder;
+			this.outputType = outputType;
+			this.outputSchema = outputSchema;
+			this.outputValidator = outputValidator;
+			this.outputEncoder = outputEncoder;
 		}
 
 		/**
@@ -641,23 +714,15 @@ public final class McpToolRegistration<A> {
 						handler.handle(request, arguments, features),
 						"The MCP complete tool handler returned null.");
 				McpJsonValue structuredContent =
-						this.outputBridge.encodeForDeferredValidation(result);
+						this.outputEncoder.apply(result);
 				return McpCompleteResult.fromToolStructuredContent(
 						structuredContent);
 			};
-			RegistrationState<A> state = new RegistrationState<>(this.name, this.protocolVersions,
-					this.argumentType,
-					new McpToolSchema(this.inputBridge.getSchemaDocument()),
-					this.inputBridge.getMirroredHeaderPlan(),
-					this.outputType,
-					new McpToolSchema(this.outputBridge.getSchemaDocument()),
-					this.outputBridge,
-					normalizedHandler, this.inputBridge::decode, false);
-			return new CompleteBuilder<>(state);
+			return new CompleteBuilder<>(registrationState(normalizedHandler, false));
 		}
 
 		/**
-		 * Supplies an inline advanced handler while retaining the typed output
+		 * Supplies an inline advanced handler while retaining the declared output
 		 * schema.
 		 *
 		 * <p>The handler returns the {@link McpOperationResult} spine directly,
@@ -671,7 +736,7 @@ public final class McpToolRegistration<A> {
 		@NonNull
 		public OperationBuilder<@NonNull A> inlineOperationHandler(
 				@NonNull McpToolHandler<@NonNull A> handler) {
-			return operationBuilder(handler, false);
+			return new OperationBuilder<>(registrationState(handler, false));
 		}
 
 		/**
@@ -680,8 +745,8 @@ public final class McpToolRegistration<A> {
 		 *
 		 * <p>Unlike {@link #handler(McpCompleteToolHandler)}, this handler returns
 		 * the {@link McpOperationResult} spine directly, including
-		 * {@link McpTaskCreatedResult}. Soklet retains the selected output type and
-		 * schema for deferred completed-result validation and treats this as a
+		 * {@link McpTaskCreatedResult}. Soklet retains the declared output schema
+		 * for deferred completed-result validation and treats this as a
 		 * task-required registration. A client that did not negotiate the Tasks
 		 * extension is rejected before the application handler is invoked.
 		 *
@@ -691,23 +756,16 @@ public final class McpToolRegistration<A> {
 		@NonNull
 		public OperationBuilder<@NonNull A> operationHandler(
 				@NonNull McpToolHandler<@NonNull A> handler) {
-			return operationBuilder(handler, true);
+			return new OperationBuilder<>(registrationState(handler, true));
 		}
 
 		@NonNull
-		private OperationBuilder<@NonNull A> operationBuilder(
+		private RegistrationState<A> registrationState(
 				@NonNull McpToolHandler<@NonNull A> handler,
 				boolean taskRequired) {
-			RegistrationState<A> state = new RegistrationState<>(this.name, this.protocolVersions,
-					this.argumentType,
-					new McpToolSchema(this.inputBridge.getSchemaDocument()),
-					this.inputBridge.getMirroredHeaderPlan(),
-					this.outputType,
-					new McpToolSchema(this.outputBridge.getSchemaDocument()),
-					this.outputBridge,
-					requireNonNull(handler), this.inputBridge::decode,
-					taskRequired);
-			return new OperationBuilder<>(state);
+			return new RegistrationState<>(this.name, this.protocolVersions,
+					this.argumentType, this.inputSchema, this.mirroredHeaderPlan, this.outputType,
+					this.outputSchema, this.outputValidator, handler, this.argumentDecoder, taskRequired);
 		}
 	}
 
@@ -1186,7 +1244,7 @@ public final class McpToolRegistration<A> {
 		@Nullable
 		private final McpToolSchema outputSchema;
 		@Nullable
-		private final McpRuntimeTypedSchemaBridge<?> outputSchemaBridge;
+		private final Predicate<@NonNull McpJsonValue> outputValidator;
 		@NonNull
 		private final McpToolHandler<A> handler;
 		@NonNull
@@ -1220,7 +1278,7 @@ public final class McpToolRegistration<A> {
 				@NonNull Type argumentType, @NonNull McpToolSchema inputSchema,
 				@NonNull McpMirroredHeaderPlan mirroredHeaderPlan,
 				@Nullable Type outputType, @Nullable McpToolSchema outputSchema,
-				@Nullable McpRuntimeTypedSchemaBridge<?> outputSchemaBridge,
+				@Nullable Predicate<@NonNull McpJsonValue> outputValidator,
 				@NonNull McpToolHandler<A> handler,
 				@NonNull ArgumentDecoder<A> argumentDecoder,
 				boolean taskRequired) {
@@ -1231,18 +1289,17 @@ public final class McpToolRegistration<A> {
 			this.mirroredHeaderPlan = requireNonNull(mirroredHeaderPlan);
 			this.outputType = outputType;
 			this.outputSchema = outputSchema;
-			this.outputSchemaBridge = outputSchemaBridge;
+			this.outputValidator = outputValidator;
 			this.handler = requireNonNull(handler);
 			this.argumentDecoder = requireNonNull(argumentDecoder);
 			this.taskRequired = taskRequired;
-			if ((this.outputType == null) != (this.outputSchema == null)
-					|| (this.outputSchema == null)
-					!= (this.outputSchemaBridge == null))
+			if ((this.outputSchema == null) != (this.outputValidator == null)
+					|| this.outputType != null && this.outputSchema == null)
 				throw new IllegalArgumentException(
-						"Output type, schema, and bridge must be present together.");
-			if (this.taskRequired && this.outputType == null)
+						"An output schema requires a validator, and a Java output type requires a schema.");
+			if (this.taskRequired && this.outputSchema == null)
 				throw new IllegalArgumentException(
-						"A task-required registration must declare an output type.");
+						"A task-required registration must declare an output schema.");
 		}
 	}
 }

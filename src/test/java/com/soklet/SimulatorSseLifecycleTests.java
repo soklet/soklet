@@ -87,10 +87,13 @@ class SimulatorSseLifecycleTests {
 			client.unicastComment(SseComment.fromComment("overflow"));
 		};
 		SokletSimulator.run(config(fixture, probe, 2, 1), simulator -> {
-			IllegalStateException failure = assertThrows(IllegalStateException.class, () -> simulator.performSseRequest(request()));
+			var ended = assertInstanceOf(SseRequestResult.TerminatedDuringEstablishment.class, simulator.performSseRequest(request()));
+			assertEquals(200, ended.getHttpRequestResult().getMarshaledResponse().getStatusCode());
 			await(() -> probe.terminations.size() == 4);
 			assertEquals(expectedLifetime(), probe.calls);
-			assertOutcome(probe, StreamTerminationReason.BACKPRESSURE, failure);
+			StreamTermination termination = ended.getStreamTermination();
+			assertSame(probe.terminations.getFirst(), termination);
+			assertOutcome(probe, StreamTerminationReason.BACKPRESSURE, termination.getCause().orElseThrow());
 			assertEquals(0, broadcaster(simulator).getClientCount());
 			assertTrue(probe.handshakeFailures.isEmpty());
 		});
@@ -100,22 +103,97 @@ class SimulatorSseLifecycleTests {
 	@Test
 	void wrappingAnElectedOverflowPreservesTheCauseWithoutALateFailureDiagnostic() {
 		Fixture fixture = new Fixture(); Probe probe = new Probe();
+		AtomicReference<IllegalStateException> elected = new AtomicReference<>();
 		fixture.initializer = client -> {
 			client.unicastEvent(SseEvent.withData("first").build());
 			try {
 				client.unicastComment(SseComment.fromComment("overflow"));
 			} catch (IllegalStateException overflow) {
+				elected.set(overflow);
 				throw new IllegalStateException("initializer failed", overflow);
 			}
 		};
 		SokletSimulator.run(config(fixture, probe, 2, 1), simulator -> {
-			IllegalStateException wrapper = assertThrows(IllegalStateException.class, () -> simulator.performSseRequest(request()));
-			assertEquals("initializer failed", wrapper.getMessage());
-			assertInstanceOf(IllegalStateException.class, wrapper.getCause());
+			var ended = assertInstanceOf(SseRequestResult.TerminatedDuringEstablishment.class, simulator.performSseRequest(request()));
 			await(() -> probe.terminations.size() == 4);
-			assertOutcome(probe, StreamTerminationReason.BACKPRESSURE, wrapper.getCause());
+			assertSame(elected.get(), ended.getStreamTermination().getCause().orElseThrow());
+			assertOutcome(probe, StreamTerminationReason.BACKPRESSURE, elected.get());
 		});
 		assertTrue(probe.logs.stream().noneMatch(log -> log.getLogEventType() == LogEventType.SSE_SERVER_INTERNAL_ERROR));
+	}
+
+	@Test
+	void anIndependentInitializerFailureAfterOverflowStillReachesTheCaller() {
+		Fixture fixture = new Fixture(); Probe probe = new Probe();
+		AssertionError applicationFailure = new AssertionError("initializer cleanup failed");
+		AtomicReference<IllegalStateException> elected = new AtomicReference<>();
+		fixture.initializer = client -> {
+			client.unicastEvent(SseEvent.withData("first").build());
+			try {
+				client.unicastComment(SseComment.fromComment("overflow"));
+			} catch (IllegalStateException overflow) {
+				elected.set(overflow);
+				throw applicationFailure;
+			}
+		};
+		SokletSimulator.run(config(fixture, probe, 2, 1), simulator -> {
+			assertSame(applicationFailure, assertThrows(AssertionError.class, () -> simulator.performSseRequest(request())));
+			await(() -> probe.terminations.size() == 4);
+			assertNotNull(elected.get());
+			assertOutcome(probe, StreamTerminationReason.BACKPRESSURE, elected.get());
+		});
+	}
+
+	@Test
+	void anIndependentFailureBeyondTheDiagnosticCauseChainLimitStillReachesTheCaller() {
+		Fixture fixture = new Fixture(); Probe probe = new Probe();
+		RuntimeException chain = new IllegalArgumentException("cursor failed");
+		for (int i = 0; i < 96; i++)
+			chain = new IllegalStateException("cursor wrapper", chain);
+		RuntimeException applicationFailure = chain;
+		AtomicReference<IllegalStateException> elected = new AtomicReference<>();
+		fixture.initializer = client -> {
+			client.unicastEvent(SseEvent.withData("first").build());
+			try {
+				client.unicastComment(SseComment.fromComment("overflow"));
+			} catch (IllegalStateException overflow) {
+				elected.set(overflow);
+				throw applicationFailure;
+			}
+		};
+		SokletSimulator.run(config(fixture, probe, 2, 1), simulator -> {
+			assertSame(applicationFailure, assertThrows(IllegalStateException.class, () -> simulator.performSseRequest(request())));
+			await(() -> probe.terminations.size() == 4);
+			assertNotNull(elected.get());
+			assertOutcome(probe, StreamTerminationReason.BACKPRESSURE, elected.get());
+		});
+	}
+
+	@Test
+	void anInitializerCleanupFailureSuppressedOnOverflowStillReachesTheCaller() {
+		for (boolean wrap : List.of(false, true)) {
+			Fixture fixture = new Fixture(); Probe probe = new Probe();
+			IOException cleanupFailure = new IOException("failed closing replay cursor");
+			fixture.initializer = client -> {
+				AutoCloseable cursor = () -> { throw cleanupFailure; };
+				try (cursor) {
+					client.unicastEvent(SseEvent.withData("first").build());
+					client.unicastComment(SseComment.fromComment("overflow"));
+				} catch (IllegalStateException overflow) {
+					if (wrap) throw new IllegalStateException("replay failed", overflow);
+					throw overflow;
+				}
+			};
+			SokletSimulator.run(config(fixture, probe, 2, 1), simulator -> {
+				IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> simulator.performSseRequest(request()));
+				var overflow = wrap ? assertInstanceOf(IllegalStateException.class, thrown.getCause()) : thrown;
+				assertEquals(List.of(cleanupFailure), List.of(overflow.getSuppressed()));
+				await(() -> probe.terminations.size() == 4);
+				assertOutcome(probe, StreamTerminationReason.BACKPRESSURE, overflow);
+			});
+			assertTrue(probe.logs.stream().anyMatch(log -> log.getLogEventType() == LogEventType.SSE_SERVER_INTERNAL_ERROR
+					&& log.getThrowable().orElse(null) == cleanupFailure));
+		}
 	}
 
 	@Test
@@ -199,12 +277,10 @@ class SimulatorSseLifecycleTests {
 		CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
 		probe.establishmentEntered = entered; probe.releaseEstablishment = release;
 		AtomicReference<Thread> worker = new AtomicReference<>();
-		AtomicReference<Throwable> failure = new AtomicReference<>();
+		AtomicReference<SseRequestResult> completed = new AtomicReference<>();
 		try {
 			SokletSimulator.run(config(fixture, probe, 2, 2), simulator -> {
-				Thread thread = new Thread(() -> {
-					try { simulator.performSseRequest(request()); } catch (Throwable thrown) { failure.set(thrown); }
-				}, "sse-establishment-observer");
+				Thread thread = new Thread(() -> completed.set(simulator.performSseRequest(request())), "sse-establishment-observer");
 				worker.set(thread); thread.start(); await(entered);
 				StreamLifecycleCoordinator owner = coordinator(simulator); owner.force();
 				assertTrue(owner.snapshot().retainedWork() > 0, "An in-flight establishment callback retains its reservation");
@@ -212,7 +288,8 @@ class SimulatorSseLifecycleTests {
 				assertEquals(List.of("observer:willEstablish", "metrics:willEstablish", "observer:didEstablish"), probe.calls);
 				release.countDown(); join(thread);
 				await(() -> probe.terminations.size() == 4);
-				assertInstanceOf(IllegalStateException.class, failure.get());
+				var ended = assertInstanceOf(SseRequestResult.TerminatedDuringEstablishment.class, completed.get());
+				assertSame(probe.terminations.getFirst(), ended.getStreamTermination());
 				assertEquals(expectedLifetime(), probe.calls);
 				assertOutcome(probe, StreamTerminationReason.SERVER_STOPPING, null);
 				assertTrue(probe.handshakeFailures.isEmpty());
@@ -263,7 +340,7 @@ class SimulatorSseLifecycleTests {
 	}
 
 	@Test
-	void cancellationBeforeConstructionStillPairsAcceptanceAndSuppressesTheInitializer() {
+	void cancellationBeforeConstructionStillPairsAcceptanceAndSuppressesTheInitializer() throws Exception {
 		Fixture fixture = new Fixture(); Probe probe = new Probe();
 		SokletSimulator.run(config(fixture, probe, 2, 2), simulator -> {
 			var first = accepted(simulator); first.close();
@@ -275,8 +352,10 @@ class SimulatorSseLifecycleTests {
 					fixture.request, first.getHttpRequestResult(), (Soklet.MockSseServer) simulator.getSseServer().orElseThrow(), reservation);
 			SseTerminationRegistry registry = new SseTerminationRegistry(ignored -> {});
 			try (var handshake = registry.beginHandshake()) {
-				assertThrows(IllegalStateException.class,
-						() -> canceled.initializeAfterAcceptance(canceled.publishAcceptance(handshake)));
+				var ended = assertInstanceOf(SseRequestResult.TerminatedDuringEstablishment.class,
+						canceled.initializeAfterAcceptance(canceled.publishAcceptance(handshake)));
+				assertSame(first.getHttpRequestResult(), ended.getHttpRequestResult());
+				assertEquals(StreamTerminationReason.SERVER_STOPPING, ended.getStreamTermination().getReason());
 			}
 			await(owner::isTerminated);
 			assertEquals(16, probe.calls.size());

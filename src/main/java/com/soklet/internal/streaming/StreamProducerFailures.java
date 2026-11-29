@@ -28,50 +28,63 @@ import static com.soklet.internal.ObjectIdentity.sameInstance;
 public final class StreamProducerFailures {
 	private StreamProducerFailures() {}
 
+	/** A bounded scan can prove routine unwinding, identify an independent failure, or do neither. */
+	record Evidence(@Nullable Throwable independentFailure, boolean routineExit) {
+		private static final @NonNull Evidence ROUTINE = new Evidence(null, true);
+		private static final @NonNull Evidence INCONCLUSIVE = new Evidence(null, false);
+	}
+
 	@Nullable
 	public static Throwable competingFailure(@NonNull Throwable throwable, @Nullable Throwable electedCause,
 			@NonNull Class<? extends @NonNull Throwable> cancelationExceptionType) {
-		IdentityHashMap<Throwable, Boolean> visited = new IdentityHashMap<>();
+		return inspect(throwable, electedCause, cancelationExceptionType).independentFailure();
+	}
+
+	@NonNull
+	static Evidence inspect(@NonNull Throwable throwable, @Nullable Throwable electedCause,
+			@NonNull Class<? extends @NonNull Throwable> cancelationExceptionType) {
+		if (throwable instanceof VirtualMachineError) return new Evidence(throwable, false);
+		IdentityHashMap<Throwable, Boolean> examined = new IdentityHashMap<>();
 		ArrayDeque<Throwable> pending = new ArrayDeque<>();
 		pending.add(throwable);
 		int remaining = 64;
-		while (!pending.isEmpty() && remaining-- > 0) {
+		while (!pending.isEmpty()) {
 			Throwable current = pending.removeFirst();
-			if (sameInstance(current, electedCause) || visited.put(current, Boolean.TRUE) != null)
-				continue;
-			if (!hasRoutineCancelationCause(current, electedCause, cancelationExceptionType))
-				return current;
-			// Managed lexical scopes preserve a later body failure as suppression
-			// on the elected cancellation. The wrapper is routine exit evidence.
-			for (Throwable suppressed : current.getSuppressed()) {
-				if (remaining-- <= 0)
-					return null;
-				if (!visited.containsKey(suppressed))
-					pending.addLast(suppressed);
+			if (examined.containsKey(current)) continue;
+			IdentityHashMap<Throwable, Boolean> chain = new IdentityHashMap<>();
+			boolean routine = false;
+			for (Throwable cause = current; cause != null && chain.put(cause, Boolean.TRUE) == null; cause = cause.getCause()) {
+				if (remaining-- <= 0) return Evidence.INCONCLUSIVE;
+				if (examined.containsKey(cause)) {
+					routine = true;
+					break;
+				}
+				// A try-with-resources close error can be suppressed on the elected cause or on
+				// any wrapper above it. Each enqueue and cause traversal consumes the same budget.
+				for (Throwable suppressed : cause.getSuppressed()) {
+					if (remaining-- <= 0) return Evidence.INCONCLUSIVE;
+					if (!examined.containsKey(suppressed)) pending.addLast(suppressed);
+				}
+				if (isRoutineCancelation(cause, electedCause, cancelationExceptionType)) {
+					routine = true;
+					break;
+				}
 			}
+			if (!routine) return new Evidence(current, false);
+			examined.putAll(chain);
 		}
-		return null;
+		return Evidence.ROUTINE;
 	}
 
-	private static boolean hasRoutineCancelationCause(@NonNull Throwable throwable, @Nullable Throwable electedCause,
+	private static boolean isRoutineCancelation(@NonNull Throwable cause, @Nullable Throwable electedCause,
 			@NonNull Class<? extends @NonNull Throwable> cancelationExceptionType) {
-		IdentityHashMap<Throwable, Boolean> visited = new IdentityHashMap<>();
-		int remaining = 64;
-		for (Throwable cause = throwable; cause != null && visited.put(cause, Boolean.TRUE) == null;
-				 cause = cause.getCause()) {
-			if (remaining-- <= 0)
-				return true; // Beyond the evidence budget, independence cannot be established.
-			// Application wrappers may carry the exact failure already recorded on the stream.
-			// SocketTimeoutException is also an InterruptedIOException, but a backend timeout
-			// can occur independently, even on a producer that was asked to stop.
-			if (sameInstance(cause, electedCause) || cause instanceof InterruptedException
-					|| (cause instanceof java.io.InterruptedIOException && !(cause instanceof java.net.SocketTimeoutException))
-					|| cause instanceof java.nio.channels.ClosedByInterruptException
-					|| isInterruptedClassicSocketOperation(cause)
-					|| cancelationExceptionType.isInstance(cause))
-				return true;
-		}
-		return false;
+		// SocketTimeoutException is also an InterruptedIOException, but a backend timeout
+		// can occur independently, even on a producer that was asked to stop.
+		return sameInstance(cause, electedCause) || cause instanceof InterruptedException
+				|| (cause instanceof java.io.InterruptedIOException && !(cause instanceof java.net.SocketTimeoutException))
+				|| cause instanceof java.nio.channels.ClosedByInterruptException
+				|| isInterruptedClassicSocketOperation(cause)
+				|| cancelationExceptionType.isInstance(cause);
 	}
 
 	private static boolean isInterruptedClassicSocketOperation(@NonNull Throwable cause) {

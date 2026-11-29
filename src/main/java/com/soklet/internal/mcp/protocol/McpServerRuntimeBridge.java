@@ -2763,7 +2763,7 @@ public final class McpServerRuntimeBridge {
 	public enum ResourceAddressKind {
 		/** Exact absolute URI. */
 		URI,
-		/** RFC 6570 Level-1 URI template. */
+		/** Supported RFC 6570 URI template. */
 		URI_TEMPLATE
 	}
 

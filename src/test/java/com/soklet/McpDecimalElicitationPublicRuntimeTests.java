@@ -27,6 +27,8 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static com.soklet.McpInMemoryTaskManagerTests.assertApplied;
+import static com.soklet.McpInMemoryTaskManagerTests.assertInputAccepted;
 import static com.soklet.McpLegacySessionTransportPublicRuntimeTests.*;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -72,7 +74,7 @@ class McpDecimalElicitationPublicRuntimeTests {
 			assertTrue(created.contains("\"resultType\":\"task\""), created);
 			String taskId = fixture.createdTaskId.get();
 			assertNotNull(taskId);
-			fixture.taskManager.requestTaskInput(taskId, Map.of("amount", fixture.formRequest), "Waiting for an amount");
+			assertInputAccepted(fixture.taskManager.requestTaskInput(taskId, Map.of("amount", fixture.formRequest), "Waiting for an amount"));
 			String taskFields = "\"taskId\":\"" + taskId + "\"";
 			String waiting = fixture.post("tasks/get", taskId, "waiting", taskFields, CAPABILITIES, 200);
 			assertTrue(waiting.contains("\"status\":\"input_required\""), waiting);
@@ -87,7 +89,7 @@ class McpDecimalElicitationPublicRuntimeTests {
 			assertEquals(Set.of("amount"), responses.asMap().keySet());
 			assertEquals(new BigDecimal("3.50"), amount(responses.find("amount").orElseThrow()));
 			assertTrue(fixture.taskManager.takeTaskInputResponses(taskId).asMap().isEmpty());
-			fixture.taskManager.completeTask(taskId, McpCompleteResult.fromToolText("decimal task completed"), null);
+			assertApplied(fixture.taskManager.completeTask(taskId, McpCompleteResult.fromToolText("decimal task completed"), null));
 			String completed = fixture.post("tasks/get", taskId, "completed", taskFields, CAPABILITIES, 200);
 			assertTrue(completed.contains("\"status\":\"completed\""), completed);
 			assertTrue(completed.contains("decimal task completed"), completed);

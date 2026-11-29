@@ -37,7 +37,6 @@ import javax.annotation.concurrent.ThreadSafe;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.Reader;
-import java.lang.reflect.InvocationTargetException;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.Charset;
@@ -54,7 +53,6 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.LinkedHashSet;
-import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -188,11 +186,11 @@ public final class Soklet {
 
 	static {
 		// Generally speaking, we always want these headers for SSE streaming responses.
-		// Users can override if they think necessary
+		// Defaults for an accepted handshake before application postprocessing.
 		LinkedCaseInsensitiveMap<List<String>> defaultAcceptedHandshakeHeaders = new LinkedCaseInsensitiveMap<>(4);
 		defaultAcceptedHandshakeHeaders.put("Content-Type", List.of("text/event-stream; charset=UTF-8"));
 		defaultAcceptedHandshakeHeaders.put("Cache-Control", List.of("no-cache", "no-transform"));
-		defaultAcceptedHandshakeHeaders.put("Connection", List.of("keep-alive"));
+		defaultAcceptedHandshakeHeaders.put("Connection", List.of("close"));
 		defaultAcceptedHandshakeHeaders.put("X-Accel-Buffering", List.of("no"));
 
 		DEFAULT_ACCEPTED_HANDSHAKE_HEADERS = Collections.unmodifiableMap(defaultAcceptedHandshakeHeaders);
@@ -607,19 +605,15 @@ public final class Soklet {
 			feedback.claimLifecycleConsumer();
 		Consumer<HttpRequestResult> transportResultConsumer = requestResult -> {
 			if (serverType == ServerType.SSE)
-				requestResult = requestResult.copy().effectiveSseRequest(requestHolder.get()).finish();
+				requestResult = requestResult.copy().effectiveSseRequest(requestHolder.get()).responseStreamObservation(streamObservation).finish();
 			if (serverType == ServerType.HTTP)
 				requestResult = requestResult.copy().responseStreamObservation(streamObservation).finish();
 			Throwable requestHandlingFailure = requestHandlingFailureHolder.get();
 			if (serverType == ServerType.SSE && requestHandlingFailure != null)
 				requestResult = requestResult.copy().sseHandshakeResult(null)
 						.requestHandlingFailure(requestHandlingFailure).finish();
-			else if (serverType == ServerType.SSE
-					&& requestResult.getSseHandshakeResult().orElse(null) instanceof SseHandshakeResult.Accepted
-					&& !isCompatibleAcceptedSseResponse(requestResult.getMarshaledResponse()))
-				// An interceptor can replace an accepted handshake with a finite denial.
-				// The final response owns that decision in both live and simulated transports.
-				requestResult = requestResult.copy().sseHandshakeResult(null).finish();
+			else if (serverType == ServerType.SSE)
+				requestResult = finalSseHandshakeOffer(requestResult);
 			HttpTransportResponseOutcome compatibilityOutcome = HttpTransportResponseOutcome.accepted();
 			try {
 				requestResultConsumer.accept(requestResult);
@@ -631,7 +625,10 @@ public final class Soklet {
 				if (outcome instanceof HttpTransportResponseOutcome.Accepted)
 					outcome = compatibilityOutcome;
 				switch (outcome) {
-					case HttpTransportResponseOutcome.Accepted ignored -> {}
+					case HttpTransportResponseOutcome.Accepted ignored -> {
+						MarshaledResponse written = streamObservation.getWrittenSseHandshake();
+						if (written != null) marshaledResponseHolder.set(written);
+					}
 					case HttpTransportResponseOutcome.NotWritten notWritten -> notWritten.rethrowWriteFailure();
 					case HttpTransportResponseOutcome.Replaced replacement -> {
 						marshaledResponseHolder.set(replacement.getMarshaledResponse());
@@ -738,7 +735,7 @@ public final class Soklet {
 							if (resourceMethodResolutionExceptionHolder.get() != null)
 								throw resourceMethodResolutionExceptionHolder.get();
 
-							HttpRequestResult requestResult = toHttpRequestResult(requestHolder.get(), resourceMethodHolder.get(), serverType);
+							HttpRequestResult requestResult = toHttpRequestResult(requestHolder.get(), resourceMethodHolder.get(), serverType, request.getHttpMethod());
 							requestResultHolder.set(requestResult);
 
 							// The interceptor chooses the response before CORS, postprocessing and HEAD projection.
@@ -978,7 +975,7 @@ public final class Soklet {
 
 						safelyCollectMetrics.accept(
 								format("An exception occurred while invoking %s::didFinishRequestHandling", MetricsCollector.class.getSimpleName()),
-								(metricsInvocation) -> metricsInvocation.didFinishRequestHandling(serverType, request, resourceMethodHolder.get(), marshaledResponseHolder.get(), processingDuration, Collections.unmodifiableList(throwables)));
+								(metricsInvocation) -> streamObservation.finishRequestMetrics(metricsInvocation, serverType, resourceMethodHolder.get(), marshaledResponseHolder.get(), processingDuration, Collections.unmodifiableList(throwables)));
 
 					MarshaledResponse finishedResponse = marshaledResponseHolder.get();
 					streamObservation.completeHandling(serverType == ServerType.HTTP && finishedResponse != null && finishedResponse.isStreaming());
@@ -1141,7 +1138,7 @@ public final class Soklet {
 
 					safelyCollectMetrics.accept(
 							format("An exception occurred while invoking %s::didFinishRequestHandling", MetricsCollector.class.getSimpleName()),
-							(metricsInvocation) -> metricsInvocation.didFinishRequestHandling(serverType, request, resourceMethodHolder.get(), marshaledResponseHolder.get(), processingDuration, Collections.unmodifiableList(throwables)));
+							(metricsInvocation) -> streamObservation.finishRequestMetrics(metricsInvocation, serverType, resourceMethodHolder.get(), marshaledResponseHolder.get(), processingDuration, Collections.unmodifiableList(throwables)));
 
 					MarshaledResponse finishedResponse = marshaledResponseHolder.get();
 					streamObservation.completeHandling(serverType == ServerType.HTTP && finishedResponse != null && finishedResponse.isStreaming());
@@ -1164,9 +1161,8 @@ public final class Soklet {
 	}
 
 	@NonNull
-	HttpRequestResult toHttpRequestResult(@NonNull Request request,
-																					@Nullable ResourceMethod resourceMethod,
-																					@NonNull ServerType serverType) throws Throwable {
+	private HttpRequestResult toHttpRequestResult(@NonNull Request request, @Nullable ResourceMethod resourceMethod,
+			@NonNull ServerType serverType, @NonNull HttpMethod originalMethod) throws Throwable {
 		requireNonNull(request);
 		requireNonNull(serverType);
 
@@ -1255,8 +1251,7 @@ public final class Soklet {
 				else {
 					Map<HttpMethod, ResourceMethod> otherMethods = resolveMatchingResourceMethodsByHttpMethod(
 							request, resourceMethodResolver, serverType);
-					boolean resourceExists = otherMethods.keySet().stream().anyMatch(method -> method != HttpMethod.OPTIONS);
-					return HttpRequestResult.withMarshaledResponse(resourceExists
+					return HttpRequestResult.withMarshaledResponse(!otherMethods.isEmpty()
 							? responseMarshaler.forMethodNotAllowed(request, allowedHttpMethodsForResponse(otherMethods, true, serverType))
 							: responseMarshaler.forNotFound(request)).build();
 				}
@@ -1264,11 +1259,7 @@ public final class Soklet {
 				// Not an OPTIONS request, so it's possible we have a 405. See if other HTTP methods match...
 				Map<HttpMethod, ResourceMethod> otherMatchingResourceMethodsByHttpMethod = resolveMatchingResourceMethodsByHttpMethod(request, resourceMethodResolver, serverType);
 
-				Set<HttpMethod> matchingNonOptionsHttpMethods = otherMatchingResourceMethodsByHttpMethod.keySet().stream()
-						.filter(httpMethod -> httpMethod != HttpMethod.OPTIONS)
-						.collect(Collectors.toSet());
-
-				if (matchingNonOptionsHttpMethods.size() > 0) {
+				if (!otherMatchingResourceMethodsByHttpMethod.isEmpty()) {
 					// ...if some do, it's a 405
 					Set<HttpMethod> allowedHttpMethods = allowedHttpMethodsForResponse(otherMatchingResourceMethodsByHttpMethod, true, serverType);
 					return HttpRequestResult.withMarshaledResponse(responseMarshaler.forMethodNotAllowed(request, allowedHttpMethods))
@@ -1281,12 +1272,17 @@ public final class Soklet {
 			}
 		}
 
+		// An interceptor can route a different path or method, but only a GET on the wire can
+		// invoke an EventSource. Keep the denial in the normal response and observation pipeline.
+		if (serverType == ServerType.SSE && originalMethod != HttpMethod.GET && resourceMethod.isSseEventSource())
+			return HttpRequestResult.fromMarshaledResponse(responseForUnsupportedSseMethod(originalMethod, request, responseMarshaler));
+
 		// Found a resource method - happy path.
 		// 1. Get an instance of the resource class
 		// 2. Get values to pass to the resource method on the resource class
 		// 3. Invoke the resource method and use its return value to drive a response
 		SokletFrameworkSetup.validateConfiguredResourceMethod(getSokletConfig(), resourceMethod);
-		Class<?> resourceClass = resourceMethod.getMethod().getDeclaringClass();
+		Class<?> resourceClass = resourceMethod.getResourceClass();
 		Object resourceClassInstance;
 
 		try {
@@ -1297,16 +1293,7 @@ public final class Soklet {
 
 		List<Object> parameterValues = resourceMethodParameterProvider.parameterValuesForResourceMethod(request, resourceMethod);
 
-		Object responseObject;
-
-		try {
-			responseObject = resourceMethod.getMethod().invoke(resourceClassInstance, parameterValues.toArray());
-		} catch (InvocationTargetException e) {
-			if (e.getTargetException() != null)
-				throw e.getTargetException();
-
-			throw e;
-		}
+		Object responseObject = resourceMethod.invoke(resourceClassInstance, parameterValues.toArray());
 
 		// Unwrap the Optional<T>, if one exists.  We do not recurse deeper than one level
 		if (responseObject instanceof Optional<?>)
@@ -1361,14 +1348,36 @@ public final class Soklet {
 	}
 
 	@NonNull
+	private static MarshaledResponse responseForUnsupportedSseMethod(@NonNull HttpMethod originalMethod,
+			@NonNull Request effectiveRequest, @NonNull ResponseMarshaler marshaler) {
+		Set<HttpMethod> allowed = EnumSet.of(HttpMethod.GET, HttpMethod.OPTIONS);
+		return originalMethod == HttpMethod.OPTIONS ? marshaler.forOptions(effectiveRequest, allowed)
+				: marshaler.forMethodNotAllowed(effectiveRequest, allowed);
+	}
+
+	/** Replaces an inadmissible stream with the finite method or capacity response in either transport. */
+	@NonNull
+	static HttpRequestResult rejectSseStreamAdmission(@NonNull Request original, @NonNull HttpRequestResult offered,
+			@NonNull ResponseMarshaler marshaler) {
+		Request effective = offered.getEffectiveSseRequest().orElse(original);
+		MarshaledResponse response = original.getHttpMethod() == HttpMethod.GET
+				? marshaler.forServiceUnavailable(effective, offered.getResourceMethod().orElse(null))
+				: responseForUnsupportedSseMethod(original.getHttpMethod(), effective, marshaler);
+		response = ResponseBodyCleanup.transform(response, marshaler::postProcess);
+		return offered.copy().response(null).sseHandshakeResult(null)
+				.marshaledResponse(ResponseBodyCleanup.retain(offered.getMarshaledResponse(), response)).finish();
+	}
+
+	@NonNull
 	private MarshaledResponse toMarshaledResponse(SseHandshakeResult.@NonNull Accepted accepted) {
 		requireNonNull(accepted);
 
+		if (accepted.isReplayEnabled()
+				&& !getSokletConfig().getSseServer().map(SseServer::supportsReplayInitialization).orElse(false))
+			throw new UnsupportedOperationException("This SSE server does not support replay initialization");
+
 		Map<String, List<String>> headers = accepted.getHeaders();
-		Set<String> forbiddenHeaderNames = Set.of("content-length", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade");
-		for (String headerName : headers.keySet())
-			if (forbiddenHeaderNames.contains(headerName.toLowerCase(java.util.Locale.ENGLISH)))
-				throw new IllegalArgumentException("Unsupported framing header for an accepted SSE handshake");
+		validateAcceptedSseHeaders(headers);
 		LinkedCaseInsensitiveMap<List<String>> finalHeaders = new LinkedCaseInsensitiveMap<>(DEFAULT_ACCEPTED_HANDSHAKE_HEADERS.size() + headers.size());
 
 		// Start with defaults
@@ -1396,19 +1405,83 @@ public final class Soklet {
 				.build();
 	}
 
+	// Interceptors and transport decorators can replace the original handshake with a finite response.
+	@NonNull
+	static HttpRequestResult finalSseHandshakeOffer(@NonNull HttpRequestResult offered) {
+		if (offered.getSseHandshakeResult().orElse(null) instanceof SseHandshakeResult.Accepted
+				&& !isCompatibleAcceptedSseResponse(offered.getMarshaledResponse()))
+			return offered.copy().sseHandshakeResult(null).response(null).finish();
+		return offered;
+	}
+
+	// The built-in HTTP/1.1 writer streams raw event bytes until it closes the connection.
+	@NonNull
+	static HttpRequestResult builtinSseHandshakeOffer(@NonNull HttpRequestResult offered) {
+		HttpRequestResult result = finalSseHandshakeOffer(offered);
+		if (!(result.getSseHandshakeResult().orElse(null) instanceof SseHandshakeResult.Accepted accepted))
+			return result;
+		if (result.getResourceMethod().isEmpty())
+			throw new IllegalStateException("An accepted SSE handshake requires its resource method");
+
+		MarshaledResponse response = result.getMarshaledResponse();
+		validateAcceptedSseConnectionOptions(accepted.getHeaders());
+		validateAcceptedSseConnectionOptions(response.getHeaders());
+		boolean needsDate = response.getHeaders().getOrDefault("Date", List.of()).isEmpty();
+		if (List.of("close").equals(response.getHeaders().get("Connection"))
+				&& !response.getHeaders().containsKey("Keep-Alive") && !needsDate)
+			return result;
+
+		return result.copy().marshaledResponse(response.copy().headers(headers -> {
+			headers.remove("Keep-Alive");
+			headers.put("Connection", List.of("close"));
+			if (needsDate) headers.put("Date", List.of(HttpDate.currentSecondHeaderValue()));
+		}).finish()).finish();
+	}
+
+	private static void validateAcceptedSseConnectionOptions(@NonNull Map<@NonNull String, @NonNull List<@NonNull String>> headers) {
+		for (String value : headers.getOrDefault("Connection", List.of())) {
+			for (String token : value.split(",", -1)) {
+				String option = token.trim();
+				if (!option.isEmpty() && !option.equalsIgnoreCase("close") && !option.equalsIgnoreCase("keep-alive"))
+					throw new IllegalArgumentException("Unsupported Connection option for an accepted SSE handshake");
+			}
+		}
+	}
+
 	private static boolean isCompatibleAcceptedSseResponse(@NonNull MarshaledResponse response) {
 		if (response.getStatusCode() != 200 || response.isStreaming() || response.getBody().isPresent())
 			return false;
 		List<String> contentTypes = response.getHeaders().getOrDefault("Content-Type", List.of());
 		boolean compatible = contentTypes.size() == 1
 				&& contentTypes.get(0).split(";", 2)[0].trim().equalsIgnoreCase("text/event-stream");
-		if (compatible) {
-			Set<String> forbidden = Set.of("content-length", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade");
-			for (String headerName : response.getHeaders().keySet())
-				if (forbidden.contains(headerName.toLowerCase(java.util.Locale.ENGLISH)))
-					throw new IllegalArgumentException("Unsupported framing header for an accepted SSE handshake");
-		}
+		if (compatible)
+			validateAcceptedSseHeaders(response.getHeaders());
 		return compatible;
+	}
+
+	static void validateAcceptedSseHeaders(@NonNull Map<@NonNull String, @NonNull List<@NonNull String>> headers) {
+		Set<String> forbidden = Set.of("content-length", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade");
+		for (var header : headers.entrySet()) {
+			if (forbidden.contains(header.getKey().toLowerCase(java.util.Locale.ENGLISH)))
+				throw new IllegalArgumentException("Unsupported framing header for an accepted SSE handshake");
+			if (header.getKey().equalsIgnoreCase("Content-Type") && header.getValue().size() == 1) {
+				List<String> parameters = Utilities.splitSemicolonAware(header.getValue().getFirst());
+				boolean charsetSeen = false;
+				for (int i = 1; i < parameters.size(); i++) {
+					String parameter = parameters.get(i);
+					int equals = parameter.indexOf('=');
+					String name = equals < 0 ? parameter : parameter.substring(0, equals);
+					if (!name.trim().equalsIgnoreCase("charset")) continue;
+					String value = equals < 0 ? "" : parameter.substring(equals + 1).trim();
+					if (charsetSeen || !(value.equalsIgnoreCase("UTF-8") || value.equalsIgnoreCase("\"UTF-8\"")))
+						throw new IllegalArgumentException("An accepted SSE handshake Content-Type supports only one UTF-8 charset");
+					charsetSeen = true;
+				}
+			}
+			if (header.getKey().equalsIgnoreCase("Content-Encoding")
+					&& (header.getValue().size() != 1 || !header.getValue().getFirst().trim().equalsIgnoreCase("identity")))
+				throw new IllegalArgumentException("An accepted SSE handshake supports only identity Content-Encoding");
+		}
 	}
 
 	@NonNull
@@ -2273,7 +2346,23 @@ public final class Soklet {
 			try {
 				requestHandler.handleRequest(request, HttpTransportResponseFeedback.fromWriter(feedback, requestResult -> {
 					// Simulated responses do not run transport compression or retain its private HEAD input.
-					HttpRequestResult result = projectSimulatedHttpResponse(request, requestResult);
+					HttpRequestResult result;
+					try {
+						result = projectSimulatedHttpResponse(request, requestResult);
+					} catch (IllegalArgumentException failure) {
+						ResponseBodyCleanup.discard(requestResult.getMarshaledResponse(), null, failure);
+						if (requestResult.getMarshaledResponse().isStreaming())
+							reportRejectedSimulatorStream(server, request, requestResult, StreamTerminationReason.PRODUCER_FAILED, failure);
+						else
+							logSimulatorEvent(server.sokletConfig, LogEvent.with(LogEventType.SERVER_INTERNAL_ERROR, "Unable to prepare response")
+									.request(request).throwable(failure).build());
+						HttpRequestResult failed = requestResult.copy().response(null).responseStreamObservation(null)
+								.headResponseCompressionBody(null).headResponseBodyLength(null)
+								.marshaledResponse(DefaultHttpServer.defaultPreparationFailureResponse()).finish();
+						HttpRequestResult projected = projectSimulatedHttpResponse(request, failed);
+						requestResultHolder.set(projected);
+						return HttpTransportResponseOutcome.replaced(projected.getMarshaledResponse(), failure, null);
+					}
 					if (result.getMarshaledResponse().isStreaming()) {
 						Instant streamEstablishedAt = Instant.now();
 						long streamEstablishedNanos = System.nanoTime();
@@ -2287,18 +2376,7 @@ public final class Soklet {
 							StreamLifecycleCoordinator coordinator = this.streamLifecycleCoordinator;
 							StreamTerminationReason reason = this.closed.get() || coordinator == null || !coordinator.snapshot().accepting()
 									? StreamTerminationReason.SERVER_STOPPING : StreamTerminationReason.BACKPRESSURE;
-							Runnable notification = () -> notifyDidTerminateSimulatorResponseStream(request, result, Instant.now(),
-									Duration.ZERO, reason, rejection);
-							if ((coordinator == null || !coordinator.dispatchRejectionObserver(notification))
-									&& reason != StreamTerminationReason.SERVER_STOPPING) {
-								try {
-									server.getSokletConfig().orElseThrow().getAggregateLifecycleObserver().didReceiveLogEvent(
-												LogEvent.with(LogEventType.RESPONSE_STREAM_CANCELED,
-													"Unadmitted stream rejection observer capacity was unavailable.").request(request).build());
-								} catch (Throwable observerFailure) {
-									LifecycleObserverLogFallback.report(observerFailure);
-								}
-							}
+							reportRejectedSimulatorStream(server, request, result, reason, rejection);
 							// Synchronous replacement keeps didWrite/finish callbacks and metrics finite.
 							return HttpTransportResponseOutcome.replaced(unavailable, rejection, null);
 						}
@@ -2346,6 +2424,17 @@ public final class Soklet {
 			return completedResult;
 		}
 
+		private void reportRejectedSimulatorStream(@NonNull MockHttpServer server, @NonNull Request request,
+				@NonNull HttpRequestResult result, @NonNull StreamTerminationReason reason, @NonNull Throwable failure) {
+			Runnable notification = () -> notifyDidTerminateSimulatorResponseStream(request, result, Instant.now(),
+					Duration.ZERO, reason, failure);
+			StreamLifecycleCoordinator coordinator = this.streamLifecycleCoordinator;
+			if ((coordinator == null || !coordinator.dispatchRejectionObserver(notification))
+					&& reason != StreamTerminationReason.SERVER_STOPPING)
+				logSimulatorEvent(server.sokletConfig, LogEvent.with(LogEventType.RESPONSE_STREAM_CANCELED,
+						"Unadmitted stream rejection observer capacity was unavailable.").request(request).build());
+		}
+
 		private static @NonNull HttpRequestResult materializeFiniteSimulationResult(@NonNull HttpRequestResult result) {
 			MarshaledResponse response = result.getMarshaledResponse();
 			Throwable primary = null;
@@ -2372,7 +2461,7 @@ public final class Soklet {
 					// channel ownership after the headers have been materialized.
 					MarshaledResponse snapshot = MarshaledResponse.withStatusCode(response.getStatusCode())
 							.headers(response.getHeaders()).cookies(response.getCookies()).build();
-					return result.copy().marshaledResponse(snapshot).finish();
+					return result.copy().marshaledResponse(snapshot).responseStreamObservation(null).finish();
 				} catch (RuntimeException | Error failure) {
 					primary = failure;
 					throw failure;
@@ -2385,9 +2474,8 @@ public final class Soklet {
 		private static @NonNull HttpRequestResult projectSimulatedHttpResponse(@NonNull Request request, @NonNull HttpRequestResult result) {
 			MarshaledResponse response = normalizeBodylessMarshaledResponse(request, result.getMarshaledResponse());
 			boolean head = request.getHttpMethod() == HttpMethod.HEAD;
-			if (!response.isStreaming())
-				response = response.copy().headers(DefaultHttpServer.simulatedFiniteResponseHeaders(request, response,
-						result.getHeadResponseBodyLength().orElse(null))).finish();
+			if (!response.isStreaming() || response.getStatusCode() == 426)
+				response = DefaultHttpServer.simulatedTransportResponse(request, response, result.getHeadResponseBodyLength().orElse(null));
 
 			// The transport suppresses HEAD bytes even when an interceptor or custom
 			// HeadHandler leaves a body. Never execute a suppressed stream producer.
@@ -2403,19 +2491,18 @@ public final class Soklet {
 				response = response.copy().withoutBody().withoutStreamingResponseBody().finish();
 			int status = response.getStatusCode();
 			long length = response.getBodyLength();
-			Set<String> transportHeaders = new HashSet<>(Set.of("connection", "keep-alive", "content-length",
-					"transfer-encoding", "te", "trailer", "upgrade", "proxy-connection"));
-			for (String value : response.getHeaders().getOrDefault("Connection", List.of()))
-				for (String name : value.split(",", -1))
-					transportHeaders.add(name.trim().toLowerCase(Locale.ROOT));
-			response = response.copy().headers(headers -> {
+			Set<String> transportHeaders = Utilities.closingResponseTransportHeaders(response);
+			MarshaledResponse.Copier copy = response.copy().headers(headers -> {
 				headers.keySet().removeIf(name -> transportHeaders.contains(name.toLowerCase(Locale.ROOT)));
 				if (!head && status != 204 && status != 304)
 					headers.put("Content-Length", List.of(Long.toString(length)));
-				headers.put("Connection", List.of("close"));
-				headers.putIfAbsent("Date", List.of(HttpDate.currentSecondHeaderValue()));
-			}).finish();
-			return result.copy().marshaledResponse(response).headResponseCompressionBody(null).headResponseBodyLength(null).finish();
+				headers.put("Connection", List.of(Utilities.closingResponseConnection(status)));
+				if (headers.getOrDefault("Date", List.of()).isEmpty())
+					headers.put("Date", List.of(HttpDate.currentSecondHeaderValue()));
+			});
+			if (transportHeaders.contains("set-cookie")) copy.cookies(List.of());
+			return result.copy().marshaledResponse(copy.finish()).responseStreamObservation(null)
+					.headResponseCompressionBody(null).headResponseBodyLength(null).finish();
 		}
 
 		@NonNull
@@ -2895,67 +2982,58 @@ public final class Soklet {
 			AtomicReference<@Nullable Throwable> replacementFailureCause = new AtomicReference<>();
 
 			Function<HttpRequestResult, HttpTransportResponseOutcome> writeResponse = requestResult -> {
-				HttpRequestResult effectiveResult = requestResult;
-				Throwable preparationFailure = null;
-				if (requestResult.getSseHandshakeResult().orElse(null) instanceof SseHandshakeResult.Accepted) {
-					StreamLifecycleCoordinator.Reservation reservation = reserveSseStream();
-					if (reservation == null) {
-						handshake.close();
-						replacementFailureReason.set(SseConnection.HandshakeFailureReason.CAPACITY_EXCEEDED);
-						MarshaledResponse unavailable;
-						try {
-							ResponseMarshaler marshaler = sseServer.getSokletConfig().orElseThrow().getResponseMarshaler();
-							unavailable = ResponseBodyCleanup.transform(
-									marshaler.forServiceUnavailable(request, requestResult.getResourceMethod().orElse(null)),
-									marshaler::postProcess);
-						} catch (Throwable failure) {
-							preparationFailure = failure;
-							unavailable = DefaultSseServer.describeFailsafeHandshakeResponse(StatusCode.HTTP_500,
-									request.getHttpMethod() == HttpMethod.HEAD);
+				Request effectiveRequest = requestResult.getEffectiveSseRequest().orElse(request);
+				ResourceMethod resourceMethod = requestResult.getResourceMethod().orElse(null);
+				HttpRequestResult logicalResult = requestResult;
+				HttpRequestResult normalizedOffer;
+				try {
+					normalizedOffer = builtinSseHandshakeOffer(requestResult);
+					logicalResult = normalizedOffer;
+					SseHandshakeResult decision = logicalResult.getSseHandshakeResult().orElse(null);
+					if (decision instanceof SseHandshakeResult.Accepted accepted && request.getHttpMethod() == HttpMethod.GET) {
+						StreamLifecycleCoordinator.Reservation reservation = reserveSseStream();
+						if (reservation != null) {
+							reservationHolder.set(reservation);
+							HttpRequestResult result = materializeAcceptedSseSimulationResult(logicalResult);
+							if (result.getResponse().isEmpty())
+								result = result.copy().response(Response.withStatusCode(200)
+										.headers(accepted.getHeaders()).cookies(accepted.getCookies()).build()).finish();
+							HandshakeAccepted connection = new HandshakeAccepted(accepted, request, result, sseServer, reservation);
+							acceptedConnection.set(connection);
+							replay.set(connection.publishAcceptance(handshake));
+							return HttpTransportResponseOutcome.writtenSseHandshake(requestResult, result.getMarshaledResponse());
 						}
-						effectiveResult = requestResult.copy().marshaledResponse(unavailable).response(null)
-								.sseHandshakeResult(null).finish();
-					} else {
-						reservationHolder.set(reservation);
+						replacementFailureReason.set(SseConnection.HandshakeFailureReason.CAPACITY_EXCEEDED);
 					}
-				} else {
+
 					handshake.close();
-				}
-				if (!(effectiveResult.getSseHandshakeResult().orElse(null) instanceof SseHandshakeResult.Accepted)
-						&& effectiveResult.getMarshaledResponse().isStreaming()) {
-					preparationFailure = new IllegalArgumentException("SSE handshake rejection responses require a finite body");
-					effectiveResult = effectiveResult.copy().sseHandshakeResult(null).response(null)
-							.marshaledResponse(DefaultSseServer.describeFailsafeHandshakeResponse(StatusCode.HTTP_500,
-									request.getHttpMethod() == HttpMethod.HEAD)).finish();
-				}
-				if (preparationFailure != null) {
+					if (decision instanceof SseHandshakeResult.Accepted) {
+						ResponseMarshaler marshaler = sseServer.getSokletConfig().orElseThrow().getResponseMarshaler();
+						logicalResult = rejectSseStreamAdmission(request, requestResult, marshaler);
+					}
+					enforceFinalResponseStatusCode(logicalResult.getMarshaledResponse().getStatusCode());
+					if (logicalResult.getMarshaledResponse().isStreaming())
+						throw new IllegalArgumentException("SSE handshake rejection responses require a finite body");
+
+					// Prepare the finite wire response before reporting its write to observers.
+					requestResultHolder.set(materializeFiniteSimulationResult(projectSimulatedSseRejection(request, logicalResult)));
+				} catch (Throwable failure) {
+					if (reservationHolder.get() != null) throw failure;
+					handshake.close();
+					ResponseBodyCleanup.discard(logicalResult.getMarshaledResponse(), null, failure);
 					replacementFailureReason.set(SseConnection.HandshakeFailureReason.INTERNAL_ERROR);
-					replacementFailureCause.set(preparationFailure);
+					replacementFailureCause.set(failure);
 					sseServer.safelyLog(LogEvent.with(LogEventType.SSE_SERVER_INTERNAL_ERROR,
-							"Unable to generate SSE handshake response").throwable(preparationFailure).request(request)
-							.resourceMethod(requestResult.getResourceMethod().orElse(null)).build());
+							"Unable to generate SSE handshake response").throwable(failure).request(effectiveRequest)
+							.resourceMethod(resourceMethod).build());
+					MarshaledResponse fallback = DefaultSseServer.describeFailsafeHandshakeResponse(StatusCode.HTTP_500,
+							request.getHttpMethod() == HttpMethod.HEAD);
+					HttpRequestResult failed = requestResult.copy().sseHandshakeResult(null).response(null).marshaledResponse(fallback).finish();
+					requestResultHolder.set(projectSimulatedSseRejection(request, failed));
+					return HttpTransportResponseOutcome.replaced(fallback, failure, null);
 				}
-				if (!sameInstance(effectiveResult, requestResult))
-					effectiveResult = effectiveResult.copy().marshaledResponse(ResponseBodyCleanup.retain(
-							requestResult.getMarshaledResponse(), effectiveResult.getMarshaledResponse())).finish();
-				HttpRequestResult logicalResult = effectiveResult;
-				if (effectiveResult.getSseHandshakeResult().orElse(null) instanceof SseHandshakeResult.Accepted accepted) {
-					HttpRequestResult result = materializeAcceptedSseSimulationResult(effectiveResult);
-					if (result.getResponse().isEmpty())
-						result = result.copy().response(Response.withStatusCode(200)
-								.headers(accepted.getHeaders()).cookies(accepted.getCookies()).build()).finish();
-					HandshakeAccepted connection = new HandshakeAccepted(accepted, request, result, sseServer,
-							requireNonNull(reservationHolder.get()));
-					acceptedConnection.set(connection);
-					replay.set(connection.publishAcceptance(handshake));
-				} else {
-					effectiveResult = projectSimulatedSseRejection(request, effectiveResult);
-				}
-				requestResultHolder.set(effectiveResult);
-				if (!sameInstance(logicalResult, requestResult)) {
-					return HttpTransportResponseOutcome.replaced(logicalResult.getMarshaledResponse(), preparationFailure, null);
-				}
-				return HttpTransportResponseOutcome.accepted();
+				return sameInstance(logicalResult, normalizedOffer) ? HttpTransportResponseOutcome.writtenSseHandshake(requestResult, logicalResult.getMarshaledResponse())
+						: HttpTransportResponseOutcome.replaced(logicalResult.getMarshaledResponse(), null, null);
 			};
 
 			// The request lifecycle reports a writer failure to observers and then returns
@@ -2975,10 +3053,8 @@ public final class Soklet {
 				if (failure != null)
 					throw failure;
 				HandshakeAccepted connection = acceptedConnection.get();
-				if (connection != null) {
-					connection.initializeAfterAcceptance(requireNonNull(replay.get()));
-					return connection;
-				}
+				if (connection != null)
+					return connection.initializeAfterAcceptance(requireNonNull(replay.get()));
 			} catch (Throwable failure) {
 				HandshakeAccepted connection = acceptedConnection.get();
 				if (connection != null)
@@ -3000,12 +3076,11 @@ public final class Soklet {
 				throw new IllegalStateException("SSE request handler did not provide a request result");
 
 			SseHandshakeResult sseHandshakeResult = requestResult.getSseHandshakeResult().orElse(null);
-			requestResult = materializeFiniteSimulationResult(requestResult);
 
 			if (sseHandshakeResult == null) {
 				Throwable cause = replacementFailureCause.get();
 				if (cause == null)
-					cause = requestResult.getRequestHandlingFailure().orElse(null);
+					cause = requestResult.getSseRequestHandlingFailure().orElse(null);
 				SseConnection.HandshakeFailureReason reason = replacementFailureReason.get();
 				if (reason == null)
 					reason = cause == null ? SseConnection.HandshakeFailureReason.HANDSHAKE_REJECTED
@@ -3032,31 +3107,25 @@ public final class Soklet {
 				// Live admission reports rejection even when its custom error marshaler fails.
 				notifySseHandshakeFailure(request, rejected, SseConnection.HandshakeFailureReason.HANDSHAKE_REJECTED, failure);
 				ResponseMarshaler marshaler = server.getSokletConfig().orElseThrow().getResponseMarshaler();
-				MarshaledResponse original = marshaler.forThrowable(request, failure, null);
-				MarshaledResponse response;
+				MarshaledResponse response = null;
 				try {
-					response = ResponseBodyCleanup.transform(original, marshaler::postProcess);
-				} catch (Throwable preparationFailure) {
-					// The transform releases unchecked failures; JVM callbacks can also
-					// emit checked failures that still need their owned channels closed.
-					if (!(preparationFailure instanceof RuntimeException) && !(preparationFailure instanceof Error))
-						MarshaledResponse.closeChannels(original.ownedChannels(), preparationFailure);
-					throw preparationFailure;
-				}
-				boolean materializationOwnsCleanup = false;
-				try {
+					response = ResponseBodyCleanup.transform(marshaler.forThrowable(request, failure, null), marshaler::postProcess);
 					enforceFinalResponseStatusCode(response.getStatusCode());
 					if (response.isStreaming())
 						throw new IllegalArgumentException("SSE handshake rejection responses require a finite body");
 					HttpRequestResult result = projectSimulatedSseRejection(request,
 							rejected.copy().marshaledResponse(response).finish());
-					// The materializer releases every owned channel, including when reading fails.
-					materializationOwnsCleanup = true;
+					// The materializer owns cleanup once it starts reading the response.
+					response = null;
 					return new SseRequestResult.RequestFailed(materializeFiniteSimulationResult(result));
 				} catch (Throwable preparationFailure) {
-					if (!materializationOwnsCleanup)
-						MarshaledResponse.closeChannels(response.ownedChannels(), preparationFailure);
-					throw preparationFailure;
+					if (response != null)
+						ResponseBodyCleanup.discard(response, null, preparationFailure);
+					server.safelyLog(LogEvent.with(LogEventType.SSE_SERVER_INTERNAL_ERROR, "Unable to prepare SSE admission rejection response")
+							.request(request).throwable(preparationFailure).build());
+					MarshaledResponse fallback = DefaultSseServer.describeFailsafeHandshakeResponse(StatusCode.HTTP_500, false);
+					return new SseRequestResult.RequestFailed(projectSimulatedSseRejection(request,
+							rejected.copy().marshaledResponse(fallback).finish()));
 				}
 			}
 		}
@@ -3406,6 +3475,16 @@ public final class Soklet {
 		}
 	}
 
+	private static void logSimulatorEvent(@Nullable SokletConfig config, @NonNull LogEvent event) {
+		if (config != null) {
+			try {
+				config.getAggregateLifecycleObserver().didReceiveLogEvent(event);
+			} catch (Throwable observerFailure) {
+				LifecycleObserverLogFallback.report(observerFailure);
+			}
+		}
+	}
+
 	/**
 	 * Mock server that doesn't touch the network at all, useful for testing.
 	 *
@@ -3727,6 +3806,7 @@ public final class Soklet {
 		private final TransportIdentity transportIdentity;
 		final int streamingLifecycleCapacity;
 		final int connectionQueueCapacity;
+		private final boolean replayInitializationSupported;
 		@Nullable
 		private volatile SokletConfig sokletConfig;
 		private volatile SseServer.@Nullable RequestHandler requestHandler;
@@ -3745,6 +3825,8 @@ public final class Soklet {
 		public MockSseServer() { this(null); }
 
 		MockSseServer(@Nullable SseServer sourceSseServer) {
+			this.replayInitializationSupported = sourceSseServer == null
+					|| Boolean.TRUE.equals(sourceSseServer.supportsReplayInitialization());
 			if (sourceSseServer instanceof DefaultSseServer server) {
 				this.streamingLifecycleCapacity = server.getStreamingLifecycleCapacity();
 				this.connectionQueueCapacity = server.getConnectionQueueCapacity();
@@ -3833,9 +3915,13 @@ public final class Soklet {
 			return Optional.of(broadcaster);
 		}
 
-		@NonNull
 		@Override
-		public Long terminateConnections(@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+		public @NonNull Boolean supportsReplayInitialization() {
+			return this.replayInitializationSupported;
+		}
+
+		@Override
+		public @NonNull Long terminateConnections(@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
 			requireNonNull(connectionPredicate);
 			return this.started ? this.terminationRegistry.terminateConnections(connectionPredicate) : 0L;
 		}
@@ -3924,18 +4010,7 @@ public final class Soklet {
 		}
 
 		void safelyLog(@NonNull LogEvent logEvent) {
-			requireNonNull(logEvent);
-
-			SokletConfig sokletConfig = this.sokletConfig;
-
-			if (sokletConfig == null)
-				return;
-
-			try {
-				sokletConfig.getAggregateLifecycleObserver().didReceiveLogEvent(logEvent);
-			} catch (Throwable observerFailure) {
-				LifecycleObserverLogFallback.report(observerFailure);
-			}
+			logSimulatorEvent(this.sokletConfig, logEvent);
 		}
 
 		@NonNull

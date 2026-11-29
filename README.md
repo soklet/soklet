@@ -96,8 +96,7 @@ Soklet is a single JAR, available on Maven Central.
 JDK 21+ is required for Soklet and its Servlet and OpenTelemetry adapters.
 
 Upgrading from 3.5.1? Read the [4.0.0 migration guide](MIGRATING_TO_4_0.md).
-For the SSE API changes on the development branch, see the
-[4.1 migration guide](MIGRATING_TO_4_1.md). A 4.x minor release may include documented source or binary incompatibilities.
+4.1.0 deliberately breaks binary compatibility for value converters, in-memory MCP task workers, and MCP verification-key removal. Rebuild applications and extensions after migrating these calls. The [4.1.0 migration guide](MIGRATING_TO_4_1.md) also covers SSE results and metrics.
 Building an MCP server? Start with the copy/paste [MCP quickstart](MCP_QUICKSTART.md).
 
 For the required annotation processor configuration, see [Building and Running](#building-and-running).
@@ -108,7 +107,7 @@ For the required annotation processor configuration, see [Building and Running](
 <dependency>
   <groupId>com.soklet</groupId>
   <artifactId>soklet</artifactId>
-  <version>4.0.0</version>
+  <version>4.1.0</version>
 </dependency>
 ```
 
@@ -116,17 +115,17 @@ For the required annotation processor configuration, see [Building and Running](
 
 ```groovy
 dependencies {
-  implementation 'com.soklet:soklet:4.0.0'
+  implementation 'com.soklet:soklet:4.1.0'
 }
 ```
 
 #### Direct Download
 
-If you don't use Maven or Gradle, you can drop [soklet-4.0.0.jar](https://repo1.maven.org/maven2/com/soklet/soklet/4.0.0/soklet-4.0.0.jar) directly into your project. No other dependencies are required.
+If you don't use Maven or Gradle, you can drop [soklet-4.1.0.jar](https://repo1.maven.org/maven2/com/soklet/soklet/4.1.0/soklet-4.1.0.jar) directly into your project. No other dependencies are required.
 
 ### Code Sample
 
-Here we demonstrate building and running a single-file Soklet application with nothing but the [soklet-4.0.0.jar](https://repo1.maven.org/maven2/com/soklet/soklet/4.0.0/soklet-4.0.0.jar) and the JDK. There are no other libraries or frameworks, no Servlet container, no Maven or Gradle build process - no special setup is required.
+Here we demonstrate building and running a single-file Soklet application with nothing but the [soklet-4.1.0.jar](https://repo1.maven.org/maven2/com/soklet/soklet/4.1.0/soklet-4.1.0.jar) and the JDK. There are no other libraries or frameworks, no Servlet container, no Maven or Gradle build process - no special setup is required.
 
 Soklet systems can be structurally as simple as a "hello world" app.
 
@@ -251,7 +250,7 @@ This example requires JDK 21+ to be installed on your machine ([or see the Docke
 ##### Build
 
 ```shell
-javac -parameters -cp soklet-4.0.0.jar -processor com.soklet.SokletProcessor -d build src/com/soklet/example/App.java
+javac -parameters -cp soklet-4.1.0.jar -processor com.soklet.SokletProcessor -d build src/com/soklet/example/App.java
 ```
 
 When recompiling only part of an application, also include the output directory
@@ -264,7 +263,7 @@ and package the generated `META-INF/soklet` resources with the classfiles.
 ##### Run
 
 ```shell
-java -cp soklet-4.0.0.jar:build com/soklet/example/App
+java -cp soklet-4.1.0.jar:build com/soklet/example/App
 ```
 
 ##### Test
@@ -336,7 +335,7 @@ the dependency is not sufficient on JDK 23 and later:
       <path>
         <groupId>com.soklet</groupId>
         <artifactId>soklet</artifactId>
-        <version>4.0.0</version>
+        <version>4.1.0</version>
       </path>
     </annotationProcessorPaths>
     <annotationProcessors>
@@ -365,8 +364,8 @@ repositories {
 }
 
 dependencies {
-  implementation 'com.soklet:soklet:4.0.0'
-  annotationProcessor 'com.soklet:soklet:4.0.0'
+  implementation 'com.soklet:soklet:4.1.0'
+  annotationProcessor 'com.soklet:soklet:4.1.0'
 }
 
 tasks.withType(JavaCompile).configureEach {
@@ -376,7 +375,7 @@ tasks.withType(JavaCompile).configureEach {
 
 Gradle discovers processors through `annotationProcessor`, not `implementation`.
 If test sources declare annotated routes or endpoints, also configure
-`testAnnotationProcessor 'com.soklet:soklet:4.0.0'`.
+`testAnnotationProcessor 'com.soklet:soklet:4.1.0'`.
 
 ##### Packaging and static analysis
 
@@ -601,7 +600,8 @@ ResourceMethodHandler resourceMethodHandler = (
     : GSON.toJson(bodyObject).getBytes(StandardCharsets.UTF_8);
 
   // To be a good citizen, set the Content-Type header
-  Map<String, List<String>> headers = new HashMap<>(response.getHeaders());
+  Map<String, List<String>> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+  headers.putAll(response.getHeaders());
   headers.put("Content-Type", List.of("application/json;charset=UTF-8"));
 
   // Tell Soklet: "OK - here is the final response data to send"
@@ -811,6 +811,9 @@ public Response exampleRedirect() {
 
 #### HTTP Server Configuration
 
+To bind an available port, build an HTTP or SSE server with `withPort(0)`. After startup,
+`server.getBoundAddress().orElseThrow()` gives the actual address and port for clients.
+
 Soklet ships with an embedded HTTP/1.1 [`HttpServer`](https://javadoc.soklet.com/com/soklet/HttpServer.html), a dedicated
 [`SseServer`](https://javadoc.soklet.com/com/soklet/SseServer.html), and a dedicated
 [`McpServer`](https://javadoc.soklet.com/com/soklet/McpServer.html). Each server owns
@@ -889,7 +892,17 @@ To retry a transient capacity failure, create a new source after jittered backof
 The new source starts with an empty event ID and omits `Last-Event-ID` on its
 first request. Pass the last event ID your application applied in a query
 parameter the endpoint accepts, or reload an authorized snapshot and resume
-from its cursor. A fetch-based reader manages its own cursor and retries.
+from its cursor. Use a cursor that round-trips through both the URL and the
+HTTP header, such as a UUID or a base64url-encoded key. Leading and trailing
+spaces or tabs can disappear on reconnect. A fetch-based reader manages its own cursor and retries.
+
+If updates are applied asynchronously, serialize them per subscription and
+commit each update and its cursor atomically. A native `EventSource` can send
+`Last-Event-ID: 42` after receiving event 42 even if its write failed at
+cursor 41. Close that source on failure, skip later queued updates, and open a
+fresh source with `?after=41` so the server replays 42. Wait for outstanding
+writes to settle before reading the checkpoint for a replacement source.
+[Client recovery example](https://www.soklet.com/docs/server-sent-events#recovering-from-a-failed-client-update)
 
 Client-initializer writes are buffered until the SSE connection becomes active
 and are hard-bounded by `SseServer.Builder.connectionQueueCapacity(...)` (128
@@ -906,10 +919,30 @@ delivered after it returns successfully and before broadcaster events. Do not
 retain its `SseUnicaster` or use it as an ongoing event callback. Successful
 unicast accepts a queued write; it does not acknowledge delivery. Use
 [`SseBroadcaster`](https://javadoc.soklet.com/com/soklet/SseBroadcaster.html)
-for ongoing delivery to connected clients. Broadcasts published before this
-client joins the broadcaster are not buffered for it; initializer ordering
-alone does not make `Last-Event-ID` replay gap-free. Applications needing that
-guarantee must coordinate the replay-to-live handoff themselves.
+for ongoing delivery to connected clients. With `clientInitializer`, the
+connection joins its broadcaster after initialization.
+
+Use `replayInitializer(cursor, (after, client) -> ...)` when a reconnecting
+client needs both durable history and live updates. The built-in server and
+standalone simulator subscribe before invoking the callback and hold matching broadcasts
+until the queued history is ready. Persist events before broadcasting and give
+each update a stable ID so the client can discard duplicates. When replay
+supplies a snapshot, save its stream position with the state and discard all
+buffered updates covered by that position. Replay frames and
+held broadcasts share the configured queue capacity. Overflow discards the
+backlog and closes the stream with `BACKPRESSURE` and a
+`SseReplayOverflowException` cause. A live client sees EOF and can reconnect
+from its last applied cursor or fetch a new snapshot. During replay overflow,
+`Simulator.performSseRequest` returns `SseRequestResult.TerminatedDuringEstablishment`.
+Its `getHttpRequestResult()` retains the accepted HTTP response and
+`getStreamTermination()` carries the original overflow cause. To request a snapshot from a native
+`EventSource`, record the affected subscription and cursor in the termination
+observer. On reconnect, the application can send a `resync` event that tells
+the client to close the source, reload a snapshot, and resume at its cursor.
+When a simulator is derived from an application configuration, its replay
+handshakes honor the configured SSE transport's `supportsReplayInitialization()`
+capability. A transport that returns `false` rejects replay before acceptance
+in both environments.
 
 `SseServer.Builder.streamingLifecycleCapacity(...)` separately limits admitted
 SSE connections to 256 by default. Exhausted admission returns HTTP 503 before
@@ -984,7 +1017,7 @@ writes and consumer registration while cleanup remains supervised.
 For a complete buildable endpoint, compiler configuration, application start,
 and localhost/Inspector recipe, use the [MCP quickstart](MCP_QUICKSTART.md).
 
-The MCP examples in this section use Soklet `4.0.0`.
+The MCP examples in this section use Soklet `4.1.0`.
 
 ##### Recommended MCP setup
 
@@ -2054,9 +2087,8 @@ SokletConfig config = SokletConfig.withHttpServer(
 ).build();
 ```
 
-`com.soklet:soklet-otel:2.0.0` is the supported OpenTelemetry integration for
-Soklet 4.0.0 and 4.1.0. Declare core separately. When testing the development
-build, pair it with `com.soklet:soklet:4.1.0-SNAPSHOT`.
+`com.soklet:soklet-otel:2.1.0` is the supported OpenTelemetry integration for
+Soklet 4.0.0 and 4.1.0. Declare your Soklet core dependency separately.
 
 ##### Snapshots and export
 

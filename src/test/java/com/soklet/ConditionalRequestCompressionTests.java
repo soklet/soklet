@@ -27,6 +27,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.GZIPInputStream;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -105,17 +107,45 @@ class ConditionalRequestCompressionTests {
 		});
 	}
 
+	@Test
+	@Timeout(75)
+	void finiteResponseMetricsMatchTheEncodedPayloadAndOmitHeadBodies() throws Exception {
+		var sizes = new LinkedBlockingQueue<Long>();
+		var collector = new MetricsCollector() {
+			@Override public void didFinishFiniteHttpRequestHandling(Request request, ResourceMethod method,
+					MarshaledResponse response, Duration duration, List<Throwable> errors, Long encodedSize) {
+				sizes.add(encodedSize);
+			}
+		};
+		withServer(ResponseCompressor.fromDefaultsWithMinimumBodySizeInBytes(1024), collector, (client, base) -> {
+			var uri = base.resolve("strong");
+			var compressed = get(client, uri, "gzip", null);
+			assertEquals("gzip", header(compressed, "Content-Encoding"));
+			assertEquals(BODY, gunzip(compressed.body()));
+			assertEquals((long) compressed.body().length, sizes.poll(3, TimeUnit.SECONDS));
+			var head = client.send(HttpRequest.newBuilder(uri).header("Accept-Encoding", "gzip")
+					.method("HEAD", HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofByteArray());
+			assertEquals(200, head.statusCode());
+			assertEquals(0, head.body().length);
+			assertEquals(0L, sizes.poll(3, TimeUnit.SECONDS));
+		});
+	}
+
 	private static void withServer(ResponseCompressor compressor, WireAssertions assertions) throws Exception {
-		int port = TestSupport.findFreePort();
-		SokletConfig config = SokletConfig.withHttpServer(HttpServer.withPort(port)
-				.host("127.0.0.1").responseCompressor(compressor).build())
+		withServer(compressor, MetricsCollector.disabledInstance(), assertions);
+	}
+
+	private static void withServer(ResponseCompressor compressor, MetricsCollector collector, WireAssertions assertions) throws Exception {
+		HttpServer server = HttpServer.withPort(0).host("127.0.0.1").responseCompressor(compressor).build();
+		SokletConfig config = SokletConfig.withHttpServer(server)
+				.metricsCollector(collector)
 				.jvmShutdownHookEnabled(false)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(CompressionResource.class)))
 				.build();
 		Soklet.run(config, () -> {
 			try (HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
 					.version(HttpClient.Version.HTTP_1_1).build()) {
-				assertions.run(client, URI.create("http://127.0.0.1:" + port + "/conditional-compression/"));
+				assertions.run(client, URI.create("http://127.0.0.1:" + server.getBoundAddress().orElseThrow().getPort() + "/conditional-compression/"));
 			}
 		});
 	}

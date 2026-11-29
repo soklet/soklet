@@ -34,6 +34,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static com.soklet.McpInMemoryTaskManagerTests.assertApplied;
+import static com.soklet.McpInMemoryTaskManagerTests.assertInputAccepted;
 /**
  * End-to-end off-network coverage for MCP Tasks through the public simulator.
  *
@@ -162,8 +164,8 @@ public class McpTasksSimulatorPublicRuntimeTests {
 			performJson(simulator, request("tools/call", TOOL_NAME, "create",
 					"\"name\":\"" + TOOL_NAME + "\",\"arguments\":{}", true));
 			String taskId = fixture.createdTaskId();
-			McpTask persisted = fixture.taskManager().completeTask(taskId,
-					McpCompleteResult.fromToolText("simulation-output-canary"), "Ready");
+			McpTask persisted = assertApplied(fixture.taskManager().completeTask(taskId,
+					McpCompleteResult.fromToolText("simulation-output-canary"), "Ready"));
 			visible.set(false);
 			String error = performJson(simulator, request("tasks/get", taskId, "hidden",
 					"\"taskId\":\"" + taskId + "\"", true), 200,
@@ -206,8 +208,8 @@ public class McpTasksSimulatorPublicRuntimeTests {
 			Map<String, McpInputRequest> inputRequests = new LinkedHashMap<>();
 			inputRequests.put("first", rootsRequest());
 			inputRequests.put("second", rootsRequest());
-			fixture.taskManager().requestTaskInput(taskId, inputRequests,
-					"Waiting for roots");
+			assertInputAccepted(fixture.taskManager().requestTaskInput(taskId, inputRequests,
+					"Waiting for roots"));
 
 			String inputRequired = getTask(simulator, "get-input", taskId);
 			Assertions.assertTrue(inputRequired.contains(
@@ -257,7 +259,7 @@ public class McpTasksSimulatorPublicRuntimeTests {
 							"\"taskId\":\"" + taskId + "\"", false)));
 			Assertions.assertTrue(fixture.taskManager()
 					.isTaskCancelationRequested(taskId));
-			fixture.taskManager().cancelTask(taskId, "Canceled by simulator test");
+			assertApplied(fixture.taskManager().cancelTask(taskId, "Canceled by simulator test"));
 			String canceled = getTask(simulator, "get-canceled", taskId);
 			Assertions.assertTrue(canceled.contains("\"status\":\"cancelled\""),
 					canceled);
@@ -365,9 +367,9 @@ public class McpTasksSimulatorPublicRuntimeTests {
 					awaitCompletion(first).getReason());
 			awaitActiveSubscriptions(simulator.getMcpServer().orElseThrow(), 0);
 
-			McpTask completed = fixture.taskManager().completeTask(taskId,
+			McpTask completed = assertApplied(fixture.taskManager().completeTask(taskId,
 					McpCompleteResult.fromToolText("finished off-network"),
-					"Complete");
+					"Complete"));
 
 			McpSimulation second = openTaskSubscription(simulator,
 					"second-subscription", taskId);

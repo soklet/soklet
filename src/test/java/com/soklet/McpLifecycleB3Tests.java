@@ -1585,11 +1585,10 @@ class McpLifecycleB3Tests {
 	@Test
 	void fixedPortBindIOExceptionPreservesExactCauseForFreshOwnerAfterRelease()
 			throws Exception {
-		int port;
+		int port = TestSupport.findFreePort();
 		try (ServerSocket occupied = new ServerSocket()) {
 			occupied.setReuseAddress(false);
-			occupied.bind(new InetSocketAddress(HOST, 0));
-			port = occupied.getLocalPort();
+			occupied.bind(new InetSocketAddress(HOST, port));
 			McpServer failedServer = serverBuilder(port, endpoint(PATH),
 					Duration.ofSeconds(1))
 					.build();

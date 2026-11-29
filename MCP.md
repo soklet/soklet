@@ -7,14 +7,14 @@ request-scoped POST progress, and static catalog pagination. Explicitly enabled
 sessions retain public client metadata and enable active-request cancelation.
 Configured HTTP transport admission enables verified DELETE and, with selected
 subscriptions and effective change sources, leased GET resource/catalog
-invalidations backed by session-owned URI grants. Skills, Apps UI, durable Tasks,
+invalidations backed by session-owned URI grants. The November 2025 session profile also supports MCP Apps. Skills, durable Tasks,
 and multi-round input remain exclusive to `2026-07-28`. MCP support is part
 of core Soklet and uses a dedicated `McpServer` listener; it is not mounted in
 the ordinary `HttpServer` or `SseServer`. The API and implementation ship in
 the zero-runtime-dependency `com.soklet:soklet` artifact; there is no separate
 `soklet-mcp` component.
 
-The examples in this guide use Soklet `4.0.0`.
+The examples in this guide use Soklet `4.1.0`.
 
 Start with the copy/paste [MCP quickstart](MCP_QUICKSTART.md): it includes the
 dependency and annotation-processor setup, `-parameters`, one annotated tool,
@@ -42,7 +42,7 @@ exactly which host/tool versions were manually exercised.
 | Endpoints | One or more exact, non-root paths on one server; capability and operation catalogs remain endpoint-local |
 | Tools | Annotated and programmatic discovery, typed or JSON-object arguments, complete typed results, content results, rate limiting, interception, and output sanitization |
 | Prompts | Annotated and programmatic catalogs plus string-argument prompt rendering |
-| Resources | Exact URIs, bounded RFC 6570 Level 1 URI templates, reads, static catalogs, and application-owned custom listing/pagination |
+| Resources | Exact URIs, bounded RFC 6570 URI templates, reads, static catalogs, and application-owned custom listing/pagination |
 | Skills | Programmatic immutable bundles, `skills/list` and `skills/get`, authorized canonical file reads, locale groups, and application-owned pagination |
 | Multi-round-trip | Declared `input_required` results and retries for tools, prompt gets, and resource reads; application- or framework-protected request state |
 | Tasks | `tools/call` task augmentation, durable application-owned task state, polling, input, cooperative cancelation, typed deferred-result validation, and optional status notifications |
@@ -53,7 +53,7 @@ exactly which host/tool versions were manually exercised.
 | Bounded observation | Exactly one clean/residual outcome per successfully started listener generation, plus server-wide active-handler, queued-request, queue-full-rejection, and immutable handler-capacity, live-stream, protection, and trace-configuration diagnostics |
 | Trace logging | Default-off pseudonymous correlation and a separate raw-validated-trace-ID opt-in through bounded `MCP_TRACE_CORRELATION` log records; no trace metric dimensions |
 | Policy | Host and Origin checks, application admission, optional request and tool rate limiting, bounded execution, and shared Soklet observation hosts |
-| Schema | Closed Soklet MCP Tool Schema Profile 1 with Java-derived schemas and public authored input-schema registration |
+| Schema | Closed Soklet MCP Tool Schema Profile 1 with Java-derived schemas and authored input and output schemas |
 
 ## Exact protocol revisions
 
@@ -163,7 +163,10 @@ disabled. Tasks select only `V2026_07_28`. Subscription selection may also name 
 use real legacy POST operations and independent authorization grants. Installing
 a server-wide task manager or event publisher alone does not advertise a facility
 on an endpoint. Skills and Apps metadata also select exact revisions. The 2025
-adapter does not include Skills, Apps UI, Tasks, `subscriptions/listen`,
+adapter supports Apps on session-enabled November endpoints. The host advertises
+`extensions.io.modelcontextprotocol/ui.mimeTypes` during initialization. The verified
+session retains that capability for later tool lists and calls. The 2025
+adapter does not include Skills, Tasks, `subscriptions/listen`,
 multi-round input, or server-initiated requests. In a stateless 2025 call after `initialize`, the request context
 cannot attribute the earlier client's capabilities or information to that
 call; application policy must treat those values as unknown.
@@ -186,7 +189,7 @@ Ordinary resources select revisions through `@McpResource(protocolVersions = ...
 or the exact-URI and URI-template registration factories. Custom listing uses
 `@McpResourceList(protocolVersions = ...)` or `resourceListHandler(handler, protocolVersions)`.
 Each selection must be a subset of the endpoint's revisions. Exact and RFC 6570
-Level 1 template reads use the same admission, request limiter, interceptor,
+template reads use the same admission, request limiter, interceptor,
 and handler pipeline. A custom list receives exact registrations enabled for
 the selected revision; its returned URIs must have readable routes in that
 revision. Application handlers remain responsible for resource permissions and
@@ -201,8 +204,8 @@ their content metadata. The adapter omits 2026 cache fields and result framing,
 omits June catalog icons, and retains November icons. Missing resources use the
 legacy `-32002` error. Template completion selects its own explicit subset of
 the registered template's revisions. Resource input requests and request
-state remain 2026-only. Apps resource declarations and returned Apps content are
-rejected on the legacy adapter.
+state remain 2026-only. The session-enabled November adapter preserves Apps resource
+MIME types and UI metadata in resource lists and reads.
 
 The client is configured with the endpoint URL. Soklet does not discover or
 choose a sibling URL on the client's behalf. Client support depends on the
@@ -528,6 +531,17 @@ whereas `getRequest().getId()` identifies the underlying HTTP request. Optional
 trace-correlation keys produce privacy-preserving tokens from validated trace
 metadata; those tokens do not replace either request identifier.
 
+For pre-connection discovery, `McpServerCard.fromEndpoint(endpoint, publicEndpointUri)`
+uses the same implementation identity and exact revisions as the configured endpoint.
+Use a namespaced name such as `org.example/catalog`, a concrete version and a description
+of up to 100 Unicode characters. Host the card at the `/server-card` child path on
+your ordinary HTTP listener or publish `card.getJson()` on a gateway with media
+type `application/mcp-server-card+json`. Supply an ETag for the full card and an
+appropriate cache lifetime. A GET with a matching `If-None-Match` should return a
+bodyless `304` with the same validators and cache policy. For browser discovery,
+enable credential-free cross-origin GET and preflight on the public card route.
+[Server Card HTTP example](https://www.soklet.com/docs/mcp-server-operations#public-server-cards)
+
 MCP `2026-07-28` is stateless. Clients do not initialize a session and do not
 need to reuse a connection. A client may call `server/discover` immediately.
 Every request restates its protocol version and client capabilities; Soklet
@@ -751,7 +765,11 @@ endpoint visible from the context class loader in binary-name order and is the
 server builder's default. Discovery is provider-neutral. Each annotated
 operation acquires its endpoint instance
 from the `InstanceProvider` on the `SokletConfig` that owns the MCP server, at
-the point of handler invocation. The provider is not called during discovery or
+the point of handler invocation. With the default provider, startup checks that
+each generated handler's endpoint class is concrete and has an accessible
+no-argument constructor without constructing the instance. The check also covers generated
+registrations and handlers reused in programmatically assembled endpoints. Configure
+a custom provider for constructor injection. The provider is not called during discovery or
 framework-owned static catalog listing; a custom annotated resource-list handler
 is an operation invocation and therefore does acquire its endpoint instance.
 Soklet does not retain or close the returned instance. This is the same
@@ -861,13 +879,14 @@ before a handler can be supplied:
 | `argumentType(argumentType)` | Input should be converted to Java, but the advanced handler needs to return a recognized `McpOperationResult` directly. |
 | `jsonObjectArguments()` | The handler wants the immutable `McpJsonObject` directly. Soklet publishes and enforces the fixed `{"type":"object"}` input schema. |
 | `inputSchema(inputSchema)` | The handler wants the validated immutable `McpJsonObject` directly under an authored Profile 1 object-root schema, including constraints or mirrored headers that Java derivation cannot express. |
+| `inputAndOutputSchemas(inputSchema, outputSchema)` | The tool uses JSON for both sides of the contract. A complete handler returns an immutable `McpJsonValue`. An advanced handler can complete, request more input, or create a task under the declared output schema. |
 
 Class tokens cover ordinary types; `TypeReference<T>` preserves nested generic
 types such as `List<Item>`. Advanced handlers may produce supported text,
 image, audio, embedded-resource, and structured tool content. Soklet rejects a
 null result, an unknown `McpOperationResult` implementation, a result that is
 wrong for the selected method, or structured output that does not match the
-derived output schema.
+declared output schema.
 
 Typed derivation accepts this closed Java shape family:
 
@@ -927,23 +946,30 @@ expose those internal diagnostics through a public API.
 
 Soklet MCP Tool Schema Profile 1 is a closed generation and evaluation profile
 based on JSON Schema Draft 2020-12. It is not complete Draft 2020-12 support.
-Applications may inspect an `McpToolSchema` and may provide an authored
-object-root input document through `inputSchema(...)`; Soklet compiles it
-synchronously, publishes the exact immutable document, and evaluates every
-invocation before the handler runs. Applications cannot construct or replace
-an `McpToolSchema` directly or author an output schema, and Soklet never fetches
-a network reference.
+Applications may supply an authored object-root input document through
+`inputSchema(...)` or supply both documents through
+`inputAndOutputSchemas(inputSchema, outputSchema)`. Soklet compiles them at
+registration and publishes the immutable documents in `tools/list`. It checks
+input before calling the handler and checks structured output after result
+sanitization, including on the final round of an input request and when
+retrieving a completed task. A task retains the output schema in its origin.
+A successful result must supply structured content. An error result can omit
+it. The 2025 adapters require an output schema with `"type": "object"`.
 
 Profile 1 recognizes `$schema`, `$defs`, `$anchor`, `$ref`, `$comment`,
 `properties`, `additionalProperties`, `items`, `allOf`, `anyOf`, `if`, `then`,
 `else`, `type`, `enum`, `const`, `required`, `minimum`, `maximum`, `title`,
-`description`, `default`, `examples`, `deprecated`, `readOnly`, `writeOnly`,
+`minLength`, `maxLength`, `minItems`, `maxItems`, `description`, `default`,
+`examples`, `deprecated`, `readOnly`, `writeOnly`,
 `format`, and `x-mcp-header`.
+
+String length bounds count Unicode code points. Array size bounds count elements.
+These inclusive limits accept nonnegative integer values.
 
 Every other keyword fails closed. In particular, Profile 1 explicitly rejects
 `$id`, `$vocabulary`, `$dynamicAnchor`, `$dynamicRef`, `oneOf`, `not`,
 dependent schemas, tuple/contains keywords, regex-bearing `pattern` and
-`patternProperties`, property-name constraints, length/item/property-count
+`patternProperties`, property-name constraints, property-count
 constraints, `multipleOf`, exclusive numeric bounds, unevaluated keywords, and
 content-schema keywords. `$ref` is limited to same-document `#` JSON Pointer
 fragments and local plain-name anchors.
@@ -1162,7 +1188,7 @@ A resource-read handler that cannot find the selected URI can report the standar
 revision-specific error explicitly:
 
 ```java
-throw new McpJsonRpcException(
+return McpProtocolErrorResult.fromError(
     McpJsonRpcError.fromResourceNotFound(resourceReadContext.getUri()));
 ```
 
@@ -1174,14 +1200,14 @@ Soklet renders `-32002` for `2025-06-18` and `2025-11-25`, and `-32602` for
 errors use HTTP 400. A plain `fromInvalidParameters(...)` error retains `-32602`
 on every revision, even with the same message and URI data. These two errors
 are unequal because their revision intent differs. An interceptor can inspect
-and rethrow the exact handler exception to preserve that intent. Interceptor
+and forward the exact handler result to preserve that intent. A handler with a narrower return type can throw `McpJsonRpcException`, which an interceptor may rethrow unchanged. Interceptor
 failures remain private internal errors; constructing a new exception with this
 factory does not turn an interceptor failure into a client-visible resource error.
 
 
 An exact resource registration has one concrete URI and contributes to the
 static `resources/list` fallback. A URI-template registration uses bounded RFC
-6570 Level 1 variables, is advertised by `resources/templates/list`, and is
+6570 expressions, is advertised by `resources/templates/list`, and is
 selected for reads only after exact-resource matching. Exact URI identity uses
 RFC 3986 syntax equivalence; declared descriptor spelling is preserved.
 Resource URIs and URI templates exclude IPv6 zone identifiers, such as
@@ -1194,7 +1220,7 @@ syntax. Exact and template builders reject malformed values at the setter;
 characters, and duplicate parameter names are rejected. Valid spelling is
 preserved, and omitting the MIME type remains supported.
 
-The same Level 1 routing subset applies to all three supported revisions.
+The same routing subset applies to all three supported revisions.
 Simple `{variable}` expansion encodes a slash inside a variable as `%2F`;
 a variable cannot consume a raw `/`. For the template `file:///{path}`:
 
@@ -1211,12 +1237,23 @@ strings decoded exactly once using UTF-8 percent escapes. Do not decode these
 values again. Encoded separators do not authorize filesystem access; the
 application still owns path validation, containment and symlink policy.
 
-Reserved expansion (`{+path}`), explode (`{path*}`) and prefix (`{path:5}`)
-modifiers are unsupported and fail server construction. For known raw
-multi-segment URIs, register an exact resource; for a fixed path structure,
-use literal separators such as `file:///{directory}/{name}`. There is no
-arbitrary-depth raw-slash wildcard. See [RFC 6570 simple expansion](https://www.rfc-editor.org/rfc/rfc6570.html#section-3.2.2)
-and [reserved expansion](https://www.rfc-editor.org/rfc/rfc6570.html#section-3.2.3).
+A terminal reserved expansion beginning in the path, such as
+`repo://tree/{+path}`, captures `src/main/App.java` from
+`repo://tree/src/main/App.java`. It can capture any number of segments.
+RFC 6570 reserved expansion also passes through reserved delimiters, including
+`?` and `#`. If present, their query or fragment text becomes part of the
+capture. Exact registrations still take precedence.
+
+A trailing query expression such as `catalog://items{?q,limit}` matches the
+base URI and any subset of its scalar fields in declaration order.
+`catalog://items?limit=5` supplies only `limit`. A present `q=` supplies an
+empty string. Percent-encode a space as `%20` and a plus as `%2B`.
+Each supplied field requires `=`. Unknown, repeated or reordered fields
+do not match. Annotated query fields bind as `Optional<String>`; simple and
+reserved variables bind as `String`. Completion uses the declared names
+(`q`, `limit`, or `path`). Explode and prefix modifiers remain unsupported.
+See [reserved expansion](https://www.rfc-editor.org/rfc/rfc6570.html#section-3.2.3)
+and [query expansion](https://www.rfc-editor.org/rfc/rfc6570.html#section-3.2.8).
 
 Programmatic exact-resource registrations and exact-routed read URIs have a
 1,048,576-byte ASCII wire ceiling, aligned with the production JSON string
@@ -1828,15 +1865,23 @@ capability on a poll. Working and terminal snapshots require no elicitation
 capability. Unknown and unauthorized tasks retain the same neutral error
 before this check.
 
-Task construction validates status-specific payload shape. It does not
-validate a stored result against the origin tool's output schema or verify
-outstanding input requests against its declarations. The development manager's
-`completeTask` and `requestTaskInput` methods also defer those checks to
-delivery. Application workers must validate their output and input requests
-before storing them, including required typed structured content. Soklet
-supplies no worker-side API for running the complete delivery pipeline;
-preserve the origin as opaque data instead of interpreting its persisted
-members.
+Before committing a completed result, a worker can call
+`task.getTaskOrigin().checkCompletedResult(result)`. This works with a
+restored origin, including on a worker without an MCP server. If the original
+tool declared an output schema, successful results require structured content
+and all supplied structured content must satisfy that schema. A violation returns
+`McpTaskValidationResult.Invalid` with a fixed reason. The worker can correct
+the result or record a failure while the task is still active.
+
+Task construction and the development manager's `completeTask` method check
+the status-specific payload shape. Use the worker check before `completeTask`
+or before a custom manager commits the result. Before storing an input round,
+pass its keyed requests to `task.getTaskOrigin().checkInputRequests(requests)`.
+It checks each request's parameters and its declaration against the restored
+origin. The manager enforces key reuse across rounds, and the server evaluates
+the polling client's current capabilities. During delivery Soklet checks
+current access, runs the sanitizer, and validates the resulting output and
+transport limits.
 
 Invalid stored payloads cause a fixed internal error (`-32603`, HTTP 200) on
 `tasks/get`; invalid notification projections are suppressed. Reads do not
@@ -1878,19 +1923,31 @@ provided the application uses shared durable backing.
 returns a bounded
 [`McpInMemoryTaskManager`](https://javadoc.soklet.com/com/soklet/McpInMemoryTaskManager.html)
 for tests, simulation, development, and deliberately ephemeral single-process
-applications:
+applications.
+
+Create one `McpInMemoryTaskManager` with `McpTaskManager.fromInMemoryDefaults()` during
+server assembly. Supply it to `McpServer.Builder.taskManager(taskManager)` and pass the same
+instance to the tool handler. Soklet looks up the returned task ID on that manager.
 
 ```java
-McpInMemoryTaskManager taskManager =
-    McpTaskManager.fromInMemoryDefaults();
-
 McpTask task = taskManager.createTask(taskCreationContext);
-// Application-owned test or development work runs separately.
-taskManager.completeTask(
-    task.getTaskId(),
-    McpCompleteResult.fromToolStructuredContent(resultJson),
-    "Report ready");
+// In the application worker, after generating the report:
+McpCompleteResult result = McpCompleteResult.fromToolStructuredContent(resultJson);
+McpTaskTransitionResult transition;
+if (task.getTaskOrigin().checkCompletedResult(result) instanceof McpTaskValidationResult.Valid)
+  transition = taskManager.completeTask(task.getTaskId(), result, "Report ready");
+else
+  transition = taskManager.failTask(task.getTaskId(),
+      McpJsonRpcError.fromApplication(1001, "Report unavailable"), null);
+if (transition instanceof McpTaskTransitionResult.Applied applied)
+  recordWorkerTransition(applied.getTask());
 ```
+
+`recordWorkerTransition` is an application hook for the committed completion or failure. A worker that receives
+`AlreadyTerminal` can inspect the winning snapshot. `NotFound` covers absent
+and expired tasks. A worker requesting input receives `Accepted` even for an
+identical outstanding retry. `KeyConflict` identifies a key to replace,
+and `PendingInputResponses` tells the worker to take responses first.
 
 The manager is task-count bounded and expires tasks opportunistically. It owns
 no executor or worker and provides no durable storage, outbox, replication,
@@ -3396,10 +3453,9 @@ Use lifecycle observers for request tracing and audit hooks, and metrics
 collectors for bounded counters, gauges and histograms. `McpHandlerInterceptor`
 is an application-handler hook, not a replacement for either observation API.
 
-`com.soklet:soklet-otel:2.0.0` is the supported OpenTelemetry integration for
+`com.soklet:soklet-otel:2.1.0` is the supported OpenTelemetry integration for
 Soklet 4.0.0 and 4.1.0. Its POM declares core as a provided dependency.
-Declare the core version directly in your application. For the development
-build of 4.1.0, use `com.soklet:soklet:4.1.0-SNAPSHOT`.
+Declare the core version directly in your application.
 
 ### Request and server lifecycle
 
@@ -3811,8 +3867,9 @@ grants. GET admission alone grants no URI permission. Sessions are node-local:
 initialization and later POST, GET, and DELETE traffic require affinity to the
 initializing node; node loss requires reinitialization and resubscription.
 
-Skills, Apps UI, Tasks, `subscriptions/listen`, multi-round input, and
-server-initiated requests are not exposed through either 2025 profile.
+A session-enabled `2025-11-25` endpoint can negotiate MCP Apps in `initialize`.
+Skills, Tasks, `subscriptions/listen`, multi-round input, and server-initiated
+requests are unavailable in the 2025 profiles.
 Notification delivery is best effort without event history, replay, or
 lost-POST-result recovery. `2025-03-26` is unsupported. There is no implicit
 latest revision; see [exact protocol revisions](#exact-protocol-revisions) for
@@ -3870,9 +3927,9 @@ annotations, limits, and the request-wide policy boundary.
 
 Soklet does not provide stdio transport, public arbitrary JSON Schema
 registration, MCP logging capability, or an application result-extension
-registry. OAuth protected-
-resource metadata and identity-provider behavior remain deployment
-responsibilities; core Soklet does not implement DPoP-bound access tokens. A deployment claiming MCP Authorization must publish RFC
+registry. Applications can generate the RFC 9728 document and its matching
+Bearer challenge from one `McpProtectedResourceMetadata` configuration.
+The deployment hosts the document and supplies the identity provider. Core Soklet does not implement DPoP-bound access tokens. A deployment claiming MCP Authorization must publish RFC
 9728 protected-resource metadata with at least one authorization server through
 the applicable challenge URL or well-known URI, and it must not require
 `offline_access` as a protected-resource scope. Applications may implement

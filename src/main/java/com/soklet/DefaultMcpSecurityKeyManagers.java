@@ -432,7 +432,7 @@ final class DefaultMcpSecurityKeyManagers
 
 	@Override
 	@NonNull
-	public Boolean removeVerificationKey(@NonNull String keyId) {
+	public RemovalResult removeVerificationKey(@NonNull String keyId) {
 		requireNonNull(keyId);
 		synchronized (this.lock) {
 			requireProductionRing();
@@ -442,13 +442,13 @@ final class DefaultMcpSecurityKeyManagers
 						"The active MCP protection key cannot be removed.");
 			if (this.outstandingSealingReservations.getOrDefault(keyId, 0L)
 					> 0L)
-				throw new McpProtectionKeyInUseException();
+				return RemovalResult.IN_USE;
 			OwnedSecretKey removed =
 					this.verificationProtectionKeys.remove(keyId);
 			if (removed == null)
-				return false;
+				return RemovalResult.ABSENT;
 			removed.clear();
-			return true;
+			return RemovalResult.REMOVED;
 		}
 	}
 

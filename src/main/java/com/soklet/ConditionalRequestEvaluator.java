@@ -133,6 +133,13 @@ final class ConditionalRequestEvaluator {
 		return Instant.ofEpochSecond(instant.getEpochSecond());
 	}
 
+	@Nullable
+	static Instant effectiveLastModified(@Nullable Instant lastModified, @NonNull Instant responseTime) {
+		if (lastModified == null)
+			return null;
+		return truncateToSeconds(lastModified.isAfter(responseTime) ? responseTime : lastModified);
+	}
+
 	@NonNull
 	private static EntityTagCondition entityTagConditionFor(@NonNull String headerValue) {
 		requireNonNull(headerValue);

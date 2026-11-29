@@ -20,7 +20,9 @@ import com.soklet.annotation.GET;
 import com.soklet.annotation.POST;
 import com.soklet.annotation.PathParameter;
 import com.soklet.annotation.RequestBody;
-import com.soklet.converter.ValueConversionException;
+import com.soklet.annotation.QueryParameter;
+import com.soklet.converter.FromStringValueConverter;
+import com.soklet.converter.ValueConversionResult;
 import com.soklet.converter.ValueConverter;
 import com.soklet.converter.ValueConverterRegistry;
 import org.jspecify.annotations.NonNull;
@@ -31,7 +33,6 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -97,6 +98,55 @@ final class RequestParameterFailureDiagnosticsTests {
 		}
 	}
 
+	@Test
+	void explicitRejectionsAndImplementationFaultsTakeDifferentHttpPaths() {
+		var converter = new FromStringValueConverter<Integer>() {
+			@Override
+			public ValueConversionResult<Integer> performConversion(String from) {
+				return switch (from) {
+					case null -> ValueConversionResult.empty();
+					case "skip" -> ValueConversionResult.empty();
+					case "one" -> ValueConversionResult.converted(1);
+					case "bad" -> ValueConversionResult.invalid("Expected a spelled-out number.");
+					case "broken" -> throw new NullPointerException("bug in custom converter");
+					default -> null; // Deliberately violate the SPI contract.
+				};
+			}
+		};
+		List<LogEvent> events = new CopyOnWriteArrayList<>();
+		var config = SimulatorConfig.builder().httpServer()
+				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(FailureResource.class)))
+				.valueConverterRegistry(ValueConverterRegistry.fromDefaultsSupplementedBy(Set.of(converter)))
+				.lifecycleObserver(new LifecycleObserver() {
+					@Override public void didReceiveLogEvent(@NonNull LogEvent event) { events.add(event); }
+				}).build();
+		SokletSimulator.run(config, simulator -> {
+			var success = simulator.performHttpRequest(Request.withRawUrl(HttpMethod.GET,
+					"/binding-failure/list?value=one&value=skip&value=one").build()).getMarshaledResponse();
+			Assertions.assertEquals(200, success.getStatusCode());
+			Assertions.assertEquals("[1, 1]", new String(success.bodyBytesOrEmpty(), StandardCharsets.UTF_8));
+			for (String value : List.of("skip", "bad", "broken", "null-result")) {
+				int expectedStatus = value.equals("skip") || value.equals("bad") ? 400 : 500;
+				for (Request request : List.of(
+						Request.withRawUrl(HttpMethod.GET, "/binding-failure/list?value=" + value).build(),
+						Request.withPath(HttpMethod.POST, "/binding-failure/body")
+								.body(value.getBytes(StandardCharsets.UTF_8)).build())) {
+					var response = simulator.performHttpRequest(request).getMarshaledResponse();
+					Assertions.assertEquals(expectedStatus, response.getStatusCode(), value);
+					Assertions.assertFalse(new String(response.bodyBytesOrEmpty(), StandardCharsets.UTF_8)
+							.contains("Expected a spelled-out number."));
+				}
+			}
+			Assertions.assertEquals(400, simulator.performHttpRequest(Request.withRawUrl(HttpMethod.GET,
+					"/binding-failure/list?value=one&value=bad").build()).getMarshaledResponse().getStatusCode());
+		});
+		for (LogEvent event : events) {
+			Assertions.assertFalse(event.getMessage().contains("Expected a spelled-out number."));
+			event.getThrowable().ifPresent(failure ->
+					Assertions.assertFalse(failure.toString().contains("Expected a spelled-out number.")));
+		}
+	}
+
 	private static void assertGenericServerError(@NonNull HttpRequestResult result,
 			@NonNull String secret) {
 		String body = new String(result.getMarshaledResponse().bodyBytesOrEmpty(),
@@ -106,6 +156,9 @@ final class RequestParameterFailureDiagnosticsTests {
 	}
 
 	public static final class FailureResource {
+		@GET("/binding-failure/list")
+		public String list(@QueryParameter(name = "value") List<Integer> values) { return values.toString(); }
+
 		@GET("/binding-failure/path/{value}")
 		public void path(@PathParameter Integer value) {
 		}
@@ -126,8 +179,7 @@ final class RequestParameterFailureDiagnosticsTests {
 
 		@Override
 		@NonNull
-		public Optional<@NonNull Integer> convert(@Nullable String from)
-				throws ValueConversionException {
+		public ValueConversionResult<@NonNull Integer> convert(@Nullable String from) {
 			throw this.failure;
 		}
 

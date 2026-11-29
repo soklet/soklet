@@ -185,6 +185,7 @@ public sealed interface SseHandshakeResult permits SseHandshakeResult.Accepted, 
 			private Object clientContext;
 			@Nullable
 			private SseClientInitializer clientInitializer;
+			private boolean replayEnabled;
 
 			private Builder() {
 				// Only permit construction through Handshake builder methods
@@ -193,12 +194,15 @@ public sealed interface SseHandshakeResult permits SseHandshakeResult.Accepted, 
 			/**
 			 * Replaces the custom response headers to be sent with the handshake.
 			 * <p>
-			 * Soklet owns the streaming connection framing. Application-provided
-			 * {@code Connection} and {@code Keep-Alive} headers are ignored and the
-			 * canonical {@code Connection: keep-alive} header is retained. Framing-
-			 * dangerous headers such as {@code Content-Length} and
+			 * The built-in HTTP/1.1 writer sets {@code Connection: close} and removes
+			 * {@code Keep-Alive} after response postprocessing and transport decoration.
+			 * Closing the socket marks the end of the event stream. A {@code Connection}
+			 * option other than {@code close} or {@code keep-alive} fails the handshake.
+			 * Framing headers such as {@code Content-Length} and
 			 * {@code Transfer-Encoding}, and other unsupported hop-by-hop headers,
-			 * cause the accepted handshake to fail closed.
+			 * cause the accepted handshake to fail closed. Accepted event streams support only
+			 * absent or identity {@code Content-Encoding}. A supplied {@code text/event-stream}
+			 * media type may omit the charset or declare UTF-8 once.
 			 *
 			 * @param headers custom response headers to send, or {@code null} or an empty map to configure no custom headers
 			 * @return this builder, for chaining
@@ -257,7 +261,8 @@ public sealed interface SseHandshakeResult permits SseHandshakeResult.Accepted, 
 			 * The unicaster is for this one-time initialization and must not be retained.
 			 * Broadcasts published before this client joins the broadcaster are not
 			 * buffered for it; gap-free replay-to-live handoff requires application
-			 * coordination beyond initializer ordering.
+			 * coordination beyond initializer ordering. Use {@link #replayInitializer(String, SseReplayInitializer)}
+			 * to retain matching broadcasts while reading history.
 			 * Passing {@code null} clears a previously configured initializer.
 			 * <p>
 			 * Full documentation is available at <a href="https://www.soklet.com/docs/server-sent-events">https://www.soklet.com/docs/server-sent-events</a>.
@@ -268,6 +273,28 @@ public sealed interface SseHandshakeResult permits SseHandshakeResult.Accepted, 
 			@NonNull
 			public Builder clientInitializer(@Nullable SseClientInitializer clientInitializer) {
 				this.clientInitializer = clientInitializer;
+				this.replayEnabled = false;
+				return this;
+			}
+
+			/**
+			 * Subscribes the client before reading application history. Broadcasts selected while the
+			 * initializer runs are held until all replay writes can be sent first. Both sets of
+			 * writes share the configured connection queue capacity. Overflow closes the connection
+			 * with {@link StreamTerminationReason#BACKPRESSURE} and {@link SseReplayOverflowException}.
+			 * Applications should persist before broadcasting and use stable event IDs to handle
+			 * overlap between history and held broadcasts. A snapshot should carry the stream
+			 * position it covers so clients can skip all updates already represented in its state.
+			 * This replaces any previous initializer.
+			 *
+			 * @param cursor application-defined starting position, or null for a fresh subscription
+			 * @param initializer reads history after subscription and unicasts its events
+			 * @return this builder
+			 */
+			public @NonNull Builder replayInitializer(@Nullable String cursor, @NonNull SseReplayInitializer initializer) {
+				requireNonNull(initializer);
+				this.clientInitializer = unicaster -> initializer.initialize(cursor, unicaster);
+				this.replayEnabled = true;
 				return this;
 			}
 
@@ -279,12 +306,15 @@ public sealed interface SseHandshakeResult permits SseHandshakeResult.Accepted, 
 
 		@NonNull
 		private final Map<@NonNull String, @NonNull List<@NonNull String>> headers;
+		@Nullable
+		private volatile Headers headerFields;
 		@NonNull
 		private final List<@NonNull ResponseCookie> cookies;
 		@Nullable
 		private final Object clientContext;
 		@Nullable
 		private final SseClientInitializer clientInitializer;
+		private final boolean replayEnabled;
 
 		private Accepted(@NonNull Builder builder) {
 			requireNonNull(builder);
@@ -297,16 +327,36 @@ public sealed interface SseHandshakeResult permits SseHandshakeResult.Accepted, 
 			this.cookies = cookies;
 			this.clientContext = builder.clientContext;
 			this.clientInitializer = builder.clientInitializer;
+			this.replayEnabled = builder.replayEnabled;
 		}
 
 		/**
 		 * Returns the headers explicitly specified when this handshake was accepted (which may be different from the finalized map of headers sent to the client).
+		 * Lookup ignores field-name case. The map exposes the stored spelling in its entries and hash code.
+		 * For case-independent comparisons and hash keys, use {@link #getHeaderFields()}.
+		 * A differently cased ordinary map can compare equal to this map in only one direction.
 		 *
 		 * @return the headers explicitly specified when this handshake was accepted
 		 */
 		@NonNull
 		public Map<@NonNull String, @NonNull List<@NonNull String>> getHeaders() {
 			return this.headers;
+		}
+
+		/**
+		 * Returns immutable header fields for case-insensitive lookup and comparison.
+		 * {@link Headers#asMap()} exposes the same occurrences under lowercase names.
+		 *
+		 * @return the header fields
+		 */
+		@NonNull
+		public Headers getHeaderFields() {
+			Headers result = this.headerFields;
+			if (result == null) {
+				result = Headers.fromMap(getHeaders());
+				this.headerFields = result;
+			}
+			return result;
 		}
 
 		/**
@@ -342,6 +392,11 @@ public sealed interface SseHandshakeResult permits SseHandshakeResult.Accepted, 
 			return Optional.ofNullable(this.clientInitializer);
 		}
 
+		/** @return whether matching broadcasts must be retained during initialization */
+		public @NonNull Boolean isReplayEnabled() {
+			return this.replayEnabled;
+		}
+
 		@Override
 		@NonNull
 		public String toString() {
@@ -359,15 +414,16 @@ public sealed interface SseHandshakeResult permits SseHandshakeResult.Accepted, 
 			if (!(object instanceof Accepted accepted))
 				return false;
 
-			return Objects.equals(getHeaders(), accepted.getHeaders())
+			return Utilities.headersEqual(getHeaders(), accepted.getHeaders())
 					&& Objects.equals(getCookies(), accepted.getCookies())
 					&& Objects.equals(getClientContext(), accepted.getClientContext())
+					&& this.replayEnabled == accepted.replayEnabled
 					&& Objects.equals(getClientInitializer(), accepted.getClientInitializer());
 		}
 
 		@Override
 		public int hashCode() {
-			return Objects.hash(Utilities.headerHashCode(getHeaders()), getCookies(), getClientContext(), getClientInitializer());
+			return Objects.hash(Utilities.headerHashCode(getHeaders()), getCookies(), getClientContext(), getClientInitializer(), this.replayEnabled);
 		}
 	}
 
@@ -377,9 +433,10 @@ public sealed interface SseHandshakeResult permits SseHandshakeResult.Accepted, 
 	 * Instances can be acquired via the {@link SseHandshakeResult#rejectWithResponse(Response)} factory method.
 	 * <p>
 	 * The standard SSE transport closes the connection after writing a rejected handshake.
-	 * It replaces application framing headers with {@code Connection: close} and the actual
-	 * finite body length, omitting a length where the status forbids it. Application hop-by-hop
-	 * headers and fields named by {@code Connection} are removed; other headers and cookies remain.
+	 * It sets {@code Connection: close} and computes the finite body length where the status permits it.
+	 * A 426 response must specify valid protocols in {@code Upgrade}. The transport preserves that field
+	 * and sets {@code Connection: Upgrade, close}. It removes other hop-by-hop fields and fields nominated
+	 * by the application in {@code Connection}.
 	 * <p>
 	 * Full documentation is available at <a href="https://www.soklet.com/docs/server-sent-events#rejecting-handshakes">https://www.soklet.com/docs/server-sent-events#rejecting-handshakes</a>.
 	 *

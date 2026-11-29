@@ -17,7 +17,6 @@
 package com.soklet;
 
 import com.soklet.annotation.GET;
-import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -46,8 +45,6 @@ public class HttpResponseStreamingMetricsTests {
     }
     @org.junit.jupiter.api.Test
     public void liveStreamRetainsActiveRequestAndRecordsTransportPayloadAtTermination() throws Exception {
-        int port;
-        try (ServerSocket reserve = new ServerSocket(0)) { port = reserve.getLocalPort(); }
         DefaultMetricsCollector defaults = DefaultMetricsCollector.defaultInstance();
         MetricsCollector collector = new MetricsCollector() {
             @Override public void didStartRequestHandling(ServerType type, Request request, ResourceMethod method) {
@@ -76,7 +73,8 @@ public class HttpResponseStreamingMetricsTests {
                 terminal.set(termination); terminated.countDown();
             }
         };
-        SokletConfig config = SokletConfig.withHttpServer(HttpServer.withPort(port).build())
+        HttpServer server = HttpServer.withPort(0).build();
+        SokletConfig config = SokletConfig.withHttpServer(server)
             .lifecyclePolicy(LifecyclePolicy.builder().startupTimeout(Duration.ofSeconds(10))
                 .startupCancelationTimeout(Duration.ofSeconds(1)).gracefulShutdownTimeout(Duration.ofSeconds(1))
                 .forcedShutdownTimeout(Duration.ofSeconds(1)).build())
@@ -85,6 +83,7 @@ public class HttpResponseStreamingMetricsTests {
         ExecutorService client = Executors.newSingleThreadExecutor();
         try {
             Soklet.run(config, () -> {
+                int port = server.getBoundAddress().orElseThrow().getPort();
                 Future<String> wire = client.submit(() -> {
                     try (Socket socket = new Socket("127.0.0.1", port)) {
                         socket.setSoTimeout(5000);

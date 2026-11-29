@@ -2,8 +2,10 @@
 
 These checks exercise the selected Soklet JAR through the public MCP HTTP
 transport with locked TypeScript and Go SDK dependencies. Both clients negotiate
-`2026-07-28`, list the fixture's tools, call `test_simple_text`, validate its exact
-result, close, and require the fixture to shut down cleanly.
+`2026-07-28`, list the fixture's tools, and check the text returned by
+`test_simple_text`. They then call `test_returned_protocol_error` and verify
+that the SDK delivers the handler's JSON-RPC error code, message, and structured
+data. Each client closes its connection and the fixture shuts down cleanly.
 
 From `soklet/`, with Java 21, Node/npm, and Go 1.25 or newer on `PATH`:
 

@@ -22,7 +22,6 @@ import javax.annotation.concurrent.ThreadSafe;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import static com.soklet.internal.ObjectIdentity.sameInstance;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -53,21 +52,7 @@ final class DefaultMcpSubscriptionEventPublisher
 	@Override
 	public void publish(@NonNull McpSubscriptionEvent event) {
 		requireNonNull(event);
-		RuntimeException firstFailure = null;
-
-		for (Registration registration : this.registrations) {
-			try {
-				registration.deliver(event);
-			} catch (RuntimeException exception) {
-				if (firstFailure == null)
-					firstFailure = exception;
-				else if (!sameInstance(firstFailure, exception))
-					firstFailure.addSuppressed(exception);
-			}
-		}
-
-		if (firstFailure != null)
-			throw firstFailure;
+		McpEventDelivery.broadcast(this.registrations, registration -> registration.deliver(event));
 	}
 
 	private void unregister(@NonNull Registration registration) {

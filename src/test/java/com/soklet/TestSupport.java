@@ -19,57 +19,61 @@ package com.soklet;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.BindException;
+import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.net.SocketException;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  */
 final class TestSupport {
-	/**
-	 * Ports are handed out from a fixed private range that sits below every
-	 * platform's ephemeral range (macOS and Linux both start at 32768 or higher),
-	 * so the operating system can never assign the same number to an outbound
-	 * client socket between this probe and the caller's own bind.
-	 */
-	private static final int PORT_RANGE_SPAN = 4_096;
-	private static final int PORT_RANGE_START = 20_000
-			+ (forkIndex() * PORT_RANGE_SPAN);
-	private static final Set<Integer> ISSUED_PORTS = ConcurrentHashMap.newKeySet();
-	private static final AtomicInteger PORT_CURSOR = new AtomicInteger();
+	private static final int FIRST_PORT = 20_000;
+	private static final int END_PORT = 32_768;
+	private static final int BLOCK_SIZE = 128;
+	private static final List<DatagramSocket> BLOCK_RESERVATIONS = new ArrayList<>();
+	private static int nextPort = FIRST_PORT;
 
 	private TestSupport() {}
 
 	/**
-	 * Returns a port that is bindable right now and that has not already been
-	 * handed to another test in this JVM.
-	 * <p>
-	 * The obvious implementation - bind {@code new ServerSocket(0)}, close it, and
-	 * return the number - is racy: the port it reports comes from the ephemeral
-	 * range, so between the close and the caller's bind the kernel is free to hand
-	 * that exact number to any outbound connection the suite makes, and the caller
-	 * then fails with "port N is already in use". Drawing from a private range and
-	 * never reusing a number removes both halves of that race.
+	 * Use port zero and getBoundAddress() when the client can discover the listener.
+	 * For fixtures that need a port in advance, each JVM claims its own blocks
+	 * below the usual ephemeral range. It never issues the same TCP port twice.
 	 */
-	static int findFreePort() throws IOException {
-		for (int attempt = 0; attempt < PORT_RANGE_SPAN; ++attempt) {
-			int candidate = PORT_RANGE_START
-					+ Math.floorMod(PORT_CURSOR.getAndIncrement(), PORT_RANGE_SPAN);
-
-			if (!ISSUED_PORTS.add(candidate))
+	static synchronized int findFreePort() throws IOException {
+		while (nextPort < END_PORT) {
+			if ((nextPort - FIRST_PORT) % BLOCK_SIZE == 0 && !reserveBlock(nextPort)) {
+				nextPort += BLOCK_SIZE;
 				continue;
-
+			}
+			int candidate = nextPort++;
 			if (isBindable(candidate))
 				return candidate;
 		}
+		throw new IOException("No available test ports between " + FIRST_PORT + " and " + (END_PORT - 1));
+	}
 
-		throw new IOException(String.format(
-				"Unable to find a free port in [%d, %d].", PORT_RANGE_START,
-				PORT_RANGE_START + PORT_RANGE_SPAN - 1));
+	// Each block has one exclusive loopback UDP socket. Its owner can still
+	// bind TCP listeners at every port in the block. The OS releases the
+	// reservation on JVM exit, including after a failed or killed test run.
+	private static boolean reserveBlock(int firstPort) throws SocketException {
+		DatagramSocket reservation = new DatagramSocket(null);
+		try {
+			reservation.setReuseAddress(false);
+			reservation.bind(new InetSocketAddress("127.0.0.1", firstPort));
+			BLOCK_RESERVATIONS.add(reservation);
+			return true;
+		} catch (BindException occupied) {
+			return false;
+		} finally {
+			if (!reservation.isBound())
+				reservation.close();
+		}
 	}
 
 	/**
@@ -84,20 +88,6 @@ final class TestSupport {
 			return true;
 		} catch (IOException ignored) {
 			return false;
-		}
-	}
-
-	/**
-	 * Surefire numbers forks from one and leaves the property unset when it does
-	 * not fork, so each fork gets its own slice and concurrent forks cannot collide.
-	 */
-	private static int forkIndex() {
-		try {
-			int forkNumber = Integer.parseInt(
-					System.getProperty("surefire.forkNumber", "1"));
-			return Math.max(0, Math.min(forkNumber - 1, 2));
-		} catch (NumberFormatException ignored) {
-			return 0;
 		}
 	}
 

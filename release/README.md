@@ -21,16 +21,19 @@ leg is **Compatibility check**. Validation prints SHA-256 values for the four
 publication files; compare them with `promotion-preparation.json` when selecting
 artifacts for signing.
 
-The sibling job targets the Toy Store 4.1 SSE port on `feature/soklet-4.1`.
-That ref must be available in the Toy Store remote when the job runs. Supply
-`toystore_ref` to select its commit or use `main` once it contains the port.
-The javax and Jakarta adapters default to `feature/2.0.0`. OpenTelemetry and
-barebones default to `feature/mcp-v2`. Their dispatch inputs accept a branch,
-tag, or commit.
+The sibling job builds the javax, Jakarta, and OpenTelemetry 2.1.0 adapter
+candidates against the selected core JAR. The default adapter refs are
+`v2.1.0`. Before those tags exist, supply the candidate commits or branches
+in `javax_ref`, `jakarta_ref`, and `otel_ref`. A second job checks the
+published `v2.0.0` adapter sources against the same JAR. Toy Store defaults to
+its 4.1 SSE port on `feature/soklet-4.1`, and Barebones defaults to `main`.
+Use `toystore_ref` and `barebones_ref` to select other branches, tags, or commits.
 
-By default, core checkouts use the selected branch's dispatch commit, so a
-branch advancing does not change the core source on a failed-job retry. An
-explicit `candidate_commit` still selects the supplied Git ref.
+The workflow resolves `candidate_commit` to one core commit at the start and
+uses its SHA for both JDK builds and every consumer checkout. With no input,
+it uses the dispatch commit. Retrying a failed build or consumer reuses the
+successful resolver's SHA. Rerunning all jobs resolves an explicitly supplied
+branch again. Supply a commit SHA to keep that revision across full reruns.
 
 Publication inputs use one artifact name per workflow run. Retrying a failed
 consumer reuses the successful JDK 21 build; rerunning that build replaces the
@@ -84,7 +87,7 @@ The runner snapshots those source trees into temporary directories, installs the
 selected JAR under a hash-specific local version in an isolated Maven repository,
 and verifies the JAR actually used by the tests. It runs the javax/Jakarta
 adapters and OpenTelemetry on Java 21, ToyStore on Java 25, and compiles/runs the
-barebones app with real HTTP and clean-shutdown checks. The original checkouts
+barebones app through its documented main class on an ephemeral port. The check verifies its bundled JAR against the selected candidate, requests both example routes, and stops the process. The original checkouts
 and the usual Maven repository are not modified. Use `--project NAME` to select
 projects. An optional `--maven-cache /path/to/cache --offline` seeds the temporary
 repository from an existing dependency cache; no cached Soklet release can replace
@@ -98,7 +101,7 @@ node scripts/verify-mcp-interoperability.mjs "target/soklet-$(sh scripts/soklet-
 
 Append `typescript` or `go` to select one. The checked-in package lock and Go sums
 verify SDK dependencies; no SDK Git checkout is required. The clients initialize,
-list tools, call a tool, verify the response, and close the selected-JAR fixture.
+list tools, verify a successful call and a returned JSON-RPC error, and close the selected-JAR fixture.
 See [SDK check details](../verification/interoperability/README.md).
 
 Normal CI also enforces Soklet's zero-runtime-dependency convention. Gitleaks

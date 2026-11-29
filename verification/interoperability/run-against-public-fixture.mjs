@@ -369,7 +369,7 @@ async function main(arguments_) {
 
     fixture = spawnManaged(
       'java',
-      ['-cp', classpath, fixtureMain, '--scenario', 'tools-list'],
+      ['-cp', classpath, fixtureMain, '--scenario', 'sdk-interoperability'],
       {
         cwd: projectRoot,
         env: boundedEnvironment(),

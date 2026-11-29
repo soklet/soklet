@@ -26,7 +26,7 @@ import javax.annotation.concurrent.ThreadSafe;
 import static java.util.Objects.requireNonNull;
 
 /**
- * Immutable production bridge for one persisted tool-output schema.
+ * Immutable production bridge for an authored or persisted tool-output schema.
  *
  * <p>This bridge lets Soklet validate deferred tool output against the exact
  * Profile 1 schema retained with its task origin, without depending on the
@@ -53,7 +53,7 @@ public final class McpRuntimeToolOutputSchemaBridge {
 	private final McpToolSchemaProfileProgram program;
 
 	/**
-	 * Compiles and validates a persisted Profile 1 tool-output schema.
+	 * Compiles and validates an authored or persisted Profile 1 tool-output schema.
 	 *
 	 * @param schemaDocument immutable public-JSON schema document
 	 * @return compiled production bridge

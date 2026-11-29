@@ -112,6 +112,7 @@ public final class StaticFiles {
 	private final AccessResolver accessResolver;
 	@NonNull
 	private final LastModifiedResolver lastModifiedResolver;
+	private final boolean strongLastModified;
 	@NonNull
 	private final CacheControlResolver cacheControlResolver;
 	@NonNull
@@ -153,6 +154,7 @@ public final class StaticFiles {
 		this.entityTagResolver = builder.entityTagResolver == null ? EntityTagResolver.defaultInstance() : builder.entityTagResolver;
 		this.accessResolver = builder.accessResolver == null ? AccessResolver.allowAllInstance() : builder.accessResolver;
 		this.lastModifiedResolver = builder.lastModifiedResolver == null ? LastModifiedResolver.fromAttributes() : builder.lastModifiedResolver;
+		this.strongLastModified = Boolean.TRUE.equals(builder.strongLastModified);
 		this.cacheControlResolver = builder.cacheControlResolver == null ? CacheControlResolver.disabledInstance() : builder.cacheControlResolver;
 		this.headersResolver = builder.headersResolver == null ? HeadersResolver.disabledInstance() : builder.headersResolver;
 		this.rangeRequestsResolver = builder.rangeRequestsResolver == null ? RangeRequestsResolver.enabledInstance() : builder.rangeRequestsResolver;
@@ -278,6 +280,7 @@ public final class StaticFiles {
 				.contentType(contentType)
 				.entityTag(entityTag)
 				.lastModified(lastModified)
+				.strongLastModified(this.strongLastModified)
 				.cacheControl(cacheControl)
 				.headers(headers)
 				.rangeRequests(rangeRequests)
@@ -720,6 +723,8 @@ public final class StaticFiles {
 		@Nullable
 		private LastModifiedResolver lastModifiedResolver;
 		@Nullable
+		private Boolean strongLastModified;
+		@Nullable
 		private CacheControlResolver cacheControlResolver;
 		@Nullable
 		private HeadersResolver headersResolver;
@@ -838,6 +843,21 @@ public final class StaticFiles {
 		}
 
 		/**
+		 * Allows a matching HTTP date in {@code If-Range} to select a partial file response.
+		 * Enable this only when distinct versions served at each URL always have distinct
+		 * whole-second last-modified times, including across deployments.
+		 *
+		 * @param strongLastModified {@code true} to declare that guarantee for the root, or
+		 *                           {@code false} or {@code null} to use the default weak dates
+		 * @return this builder
+		 */
+		@NonNull
+		public Builder strongLastModified(@Nullable Boolean strongLastModified) {
+			this.strongLastModified = strongLastModified;
+			return this;
+		}
+
+		/**
 		 * Sets the resolver used to produce {@code Cache-Control} values.
 		 * <p>
 		 * Passing {@code null} restores the disabled resolver, which omits {@code Cache-Control}.
@@ -931,11 +951,9 @@ public final class StaticFiles {
 		/**
 		 * Returns the default weak metadata-based ETag resolver.
 		 * <p>
-		 * The default resolver produces a weak ETag derived from the file's last-modified epoch second
-		 * and size. This is deterministic across processes serving the same filesystem. Configure a
-		 * custom resolver, such as a content-hash resolver, when serving from filesystems that do not
-		 * preserve modification times, when same-second overwrites are common, or when stronger
-		 * collision resistance is required.
+		 * The default resolver combines the file size with the last-modified time at the precision
+		 * reported by the filesystem. Processes serving the same metadata produce the same tag.
+		 * Use a content hash or a manifest when different versions can share a size and timestamp.
 		 *
 		 * @return the default entity-tag resolver
 		 */
@@ -1361,7 +1379,7 @@ public final class StaticFiles {
 																						 @NonNull BasicFileAttributes attributes) {
 			requireNonNull(path);
 			requireNonNull(attributes);
-			return Optional.of(Instant.ofEpochSecond(attributes.lastModifiedTime().toInstant().getEpochSecond()));
+			return Optional.of(attributes.lastModifiedTime().toInstant());
 		}
 	}
 
@@ -1409,9 +1427,9 @@ public final class StaticFiles {
 																						@NonNull BasicFileAttributes attributes) {
 			requireNonNull(path);
 			requireNonNull(attributes);
-			Long epochSecond = attributes.lastModifiedTime().toInstant().getEpochSecond();
-			Long size = attributes.size();
-			return Optional.of(EntityTag.fromWeakValue("mtime-" + epochSecond + "-size-" + size));
+			Instant lastModified = attributes.lastModifiedTime().toInstant();
+			return Optional.of(EntityTag.fromWeakValue("mtime-" + lastModified.getEpochSecond()
+					+ "-" + lastModified.getNano() + "-size-" + attributes.size()));
 		}
 	}
 

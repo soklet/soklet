@@ -274,7 +274,10 @@ public final class McpEndpointRegistry {
 	 * it acquires its endpoint instance through the
 	 * {@link SokletConfig#getInstanceProvider() instance provider} configured on
 	 * the {@link SokletConfig} that owns the MCP server. Soklet does not retain or
-	 * close the returned endpoint instance. Direct invocation of a generated
+	 * close the returned endpoint instance. When the default provider is in use,
+	 * startup checks each handler class for an accessible no-argument constructor
+	 * without creating an instance, including when another endpoint reuses a
+	 * generated registration or handler. Direct invocation of a generated
 	 * registration handler outside a Soklet-managed request uses
 	 * {@link InstanceProvider#defaultInstance()}.
 	 *
@@ -289,7 +292,7 @@ public final class McpEndpointRegistry {
 		if (classLoader == null)
 			classLoader = McpEndpointRegistry.class.getClassLoader();
 		try {
-			return new McpEndpointRegistry(
+			return fromGeneratedEndpoints(
 					McpGeneratedEndpointProviderLoader.loadAllWithProvenance(
 							classLoader));
 		} catch (IllegalArgumentException exception) {
@@ -306,7 +309,10 @@ public final class McpEndpointRegistry {
 	 * it acquires its endpoint instance through the
 	 * {@link SokletConfig#getInstanceProvider() instance provider} configured on
 	 * the {@link SokletConfig} that owns the MCP server. Soklet does not retain or
-	 * close the returned endpoint instance. Direct invocation of a generated
+	 * close the returned endpoint instance. When the default provider is in use,
+	 * startup checks each handler class for an accessible no-argument constructor
+	 * without creating an instance, including when another endpoint reuses a
+	 * generated registration or handler. Direct invocation of a generated
 	 * registration handler outside a Soklet-managed request uses
 	 * {@link InstanceProvider#defaultInstance()}.
 	 *
@@ -324,9 +330,18 @@ public final class McpEndpointRegistry {
 	public static McpEndpointRegistry fromClasses(
 			@NonNull Class<?> @NonNull ... endpointClasses) {
 		requireNonNull(endpointClasses);
-		return new McpEndpointRegistry(
+		return fromGeneratedEndpoints(
 				McpGeneratedEndpointProviderLoader.loadClassesWithProvenance(
 						Arrays.asList(endpointClasses.clone())));
+	}
+
+	@NonNull
+	private static McpEndpointRegistry fromGeneratedEndpoints(
+			@NonNull Map<@NonNull Class<?>, @NonNull McpEndpoint> descriptors) {
+		Map<Class<?>, McpEndpoint> endpoints = new LinkedHashMap<>();
+		descriptors.forEach((receiverClass, endpoint) ->
+				endpoints.put(receiverClass, endpoint.withGeneratedReceiver(receiverClass)));
+		return new McpEndpointRegistry(endpoints);
 	}
 
 	/**

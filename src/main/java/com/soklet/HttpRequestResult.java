@@ -217,8 +217,16 @@ public final class HttpRequestResult {
 		return Optional.ofNullable(this.headResponseBodyLength);
 	}
 
+	/**
+	 * Returns the original failure recorded while Soklet handled an SSE request.
+	 * A custom {@link SseServer} can pass it to failed-handshake observers when
+	 * {@link #getSseHandshakeResult()} is empty. Transport failures that occur
+	 * while preparing or writing the response are observed by the transport itself.
+	 *
+	 * @return the handling failure, or empty for ordinary HTTP results and SSE requests without a recorded failure
+	 */
 	@NonNull
-	Optional<@NonNull Throwable> getRequestHandlingFailure() {
+	public Optional<@NonNull Throwable> getSseRequestHandlingFailure() {
 		return Optional.ofNullable(this.requestHandlingFailure);
 	}
 
@@ -400,7 +408,7 @@ public final class HttpRequestResult {
 					.sseHandshakeResult(requestResult.getSseHandshakeResult().orElse(null))
 					.headResponseCompressionBody(requestResult.getHeadResponseCompressionBody().orElse(null))
 					.headResponseBodyLength(requestResult.getHeadResponseBodyLength().orElse(null))
-					.requestHandlingFailure(requestResult.getRequestHandlingFailure().orElse(null))
+					.requestHandlingFailure(requestResult.getSseRequestHandlingFailure().orElse(null))
 					.responseStreamObservation(requestResult.getResponseStreamObservation())
 					.effectiveSseRequest(requestResult.getEffectiveSseRequest().orElse(null));
 		}

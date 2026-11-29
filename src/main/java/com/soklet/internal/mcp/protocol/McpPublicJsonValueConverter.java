@@ -52,6 +52,12 @@ public final class McpPublicJsonValueConverter {
 	private McpPublicJsonValueConverter() {
 	}
 
+	/** Encodes a public JSON document under the same limits as the wire protocol. */
+	public static @NonNull String toJson(com.soklet.@NonNull McpJsonValue value) {
+		nodeCount(requireNonNull(value), PRODUCTION_LIMITS);
+		return PRODUCTION_CODEC.toJson(convert(value));
+	}
+
 	/**
 	 * Converts one public JSON value under the production JSON limits.
 	 *

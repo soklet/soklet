@@ -16,11 +16,22 @@
 
 package com.soklet;
 
+import com.soklet.internal.util.GenericTypes;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.ThreadSafe;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Parameter;
+import java.lang.reflect.Type;
+import java.lang.reflect.TypeVariable;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 
 import static java.lang.String.format;
@@ -44,6 +55,14 @@ public final class ResourceMethod {
 	@NonNull
 	private final Method method;
 	@NonNull
+	private final Method bindingMethod;
+	@NonNull
+	private final Map<@NonNull Parameter, @NonNull Type> resolvedParameterTypes;
+	@NonNull
+	private final Class<?> resourceClass;
+	@Nullable
+	private final MethodHandle inheritedInvoker;
+	@NonNull
 	private final Boolean sseEventSource;
 	private volatile boolean bindingsValidated;
 
@@ -57,31 +76,122 @@ public final class ResourceMethod {
 	 * @return a <em>Resource Method</em> for the supplied components
 	 */
 	@NonNull
-public static ResourceMethod fromComponents(@NonNull HttpMethod httpMethod,
-																							@NonNull ResourcePathDeclaration resourcePathDeclaration,
-																							@NonNull Method method,
-																							@NonNull Boolean sseEventSource) {
-		requireNonNull(httpMethod);
-		requireNonNull(resourcePathDeclaration);
-		requireNonNull(method);
-		requireNonNull(sseEventSource);
-
-		return new ResourceMethod(httpMethod, resourcePathDeclaration, method, sseEventSource);
+	public static ResourceMethod fromComponents(@NonNull HttpMethod httpMethod,
+			@NonNull ResourcePathDeclaration resourcePathDeclaration, @NonNull Method method,
+			@NonNull Boolean sseEventSource) {
+		return new ResourceMethod(httpMethod, resourcePathDeclaration, method, sseEventSource,
+				requireNonNull(method).getDeclaringClass());
 	}
 
-	private ResourceMethod(@NonNull HttpMethod httpMethod,
-												 @NonNull ResourcePathDeclaration resourcePathDeclaration,
-												 @NonNull Method method,
-												 @NonNull Boolean sseEventSource) {
-		requireNonNull(httpMethod);
-		requireNonNull(resourcePathDeclaration);
-		requireNonNull(method);
-		requireNonNull(sseEventSource);
+	ResourceMethod(@NonNull HttpMethod httpMethod, @NonNull ResourcePathDeclaration resourcePathDeclaration,
+			@NonNull Method method, @NonNull Boolean sseEventSource, @NonNull Class<?> resourceClass) {
+		this.httpMethod = requireNonNull(httpMethod);
+		this.resourcePathDeclaration = requireNonNull(resourcePathDeclaration);
+		this.method = requireNonNull(method);
+		this.bindingMethod = bindingMethod(method);
+		this.sseEventSource = requireNonNull(sseEventSource);
+		this.resourceClass = requireNonNull(resourceClass);
+		this.resolvedParameterTypes = resolvedParameterTypes(resourceClass, this.bindingMethod);
+		this.inheritedInvoker = inheritedInvoker(resourceClass, method);
+	}
 
-		this.httpMethod = httpMethod;
-		this.resourcePathDeclaration = resourcePathDeclaration;
-		this.method = method;
-		this.sseEventSource = sseEventSource;
+	/**
+	 * Creates an alias for this handler at the supplied path. The HTTP method, resource class,
+	 * Java method and SSE configuration are inherited from this resource method.
+	 *
+	 * @param resourcePathDeclaration the path declaration for the alias
+	 * @return the resource method for the supplied path
+	 */
+	@NonNull
+	public ResourceMethod withResourcePathDeclaration(@NonNull ResourcePathDeclaration resourcePathDeclaration) {
+		return new ResourceMethod(this.httpMethod, resourcePathDeclaration, this.method, this.sseEventSource, this.resourceClass);
+	}
+
+	private static @NonNull Map<@NonNull Parameter, @NonNull Type> resolvedParameterTypes(@NonNull Class<?> receiver, @NonNull Method method) {
+		Map<TypeVariable<?>, Type> bindings = GenericTypes.bindingsFor(receiver, method.getDeclaringClass());
+		if (bindings.isEmpty())
+			return Map.of();
+		Map<Parameter, Type> resolved = new HashMap<>();
+		for (Parameter parameter : method.getParameters()) {
+			Type declared = parameter.getParameterizedType();
+			Type type = GenericTypes.resolve(declared, bindings);
+			if (!declared.equals(type))
+				resolved.put(parameter, type);
+		}
+		return Map.copyOf(resolved);
+	}
+
+	private static @NonNull Method bindingMethod(@NonNull Method method) {
+		Class<?> receiver = method.getDeclaringClass();
+		Class<?> parent = receiver.getSuperclass();
+		if (!method.isBridge() || parent == null)
+			return method;
+
+		// A visibility bridge forwards the exact JVM descriptor of an effective public
+		// superclass method. Other overloads (including overridden ones) are unrelated.
+		Method inherited;
+		try {
+			inherited = parent.getMethod(method.getName(), method.getParameterTypes());
+		} catch (NoSuchMethodException ignored) {
+			return method;
+		}
+		if (Modifier.isAbstract(inherited.getModifiers()) || inherited.getReturnType() != method.getReturnType())
+			return method;
+		inherited = bindingMethod(inherited);
+		if (inherited.isBridge())
+			return method;
+
+		// A real override on this class can also have a bridge with its superclass's erased
+		// descriptor. Distinguish it using the inherited signature as specialized here.
+		var bindings = GenericTypes.bindingsFor(receiver, inherited.getDeclaringClass());
+		Type[] parameters = inherited.getGenericParameterTypes();
+		Class<?>[] signature = new Class<?>[parameters.length];
+		for (int i = 0; i < parameters.length; i++)
+			signature[i] = GenericTypes.erasure(parameters[i], bindings);
+		try {
+			if (!receiver.getDeclaredMethod(method.getName(), signature).isBridge())
+				return method;
+		} catch (NoSuchMethodException ignored) {
+			// The implementation is inherited as-is.
+		}
+		return inherited;
+	}
+
+	static boolean isTypeAdaptationBridge(@NonNull Method method) {
+		return method.isBridge() && bindingMethod(method).isBridge();
+	}
+
+	// A public receiver may expose a public default method from a hidden interface.
+	// Reflective invocation checks the declaration, whereas Java can call it through the receiver.
+	private static @Nullable MethodHandle inheritedInvoker(@NonNull Class<?> resourceClass, @NonNull Method method) {
+		if (resourceClass == method.getDeclaringClass() || Modifier.isStatic(method.getModifiers()))
+			return null;
+		MethodHandles.Lookup lookup = MethodHandles.lookup();
+		try {
+			lookup.accessClass(method.getDeclaringClass());
+			return null;
+		} catch (IllegalAccessException hiddenDeclaration) {
+			try {
+				MethodType signature = MethodType.methodType(method.getReturnType(), method.getParameterTypes());
+				return lookup.findVirtual(resourceClass, method.getName(), signature).asFixedArity()
+						.asSpreader(Object[].class, method.getParameterCount())
+						.asType(MethodType.methodType(Object.class, Object.class, Object[].class));
+			} catch (NoSuchMethodException | IllegalAccessException inaccessibleReceiver) {
+				// Preserve ordinary reflection for a Method made accessible by the caller.
+				return null;
+			}
+		}
+	}
+
+	@Nullable
+	Object invoke(@NonNull Object receiver, @Nullable Object @NonNull [] arguments) throws Throwable {
+		if (this.inheritedInvoker != null)
+			return this.inheritedInvoker.invokeExact(receiver, arguments);
+		try {
+			return this.method.invoke(receiver, arguments);
+		} catch (InvocationTargetException failure) {
+			throw failure.getCause() == null ? failure : failure.getCause();
+		}
 	}
 
 	@Override
@@ -102,12 +212,13 @@ public static ResourceMethod fromComponents(@NonNull HttpMethod httpMethod,
 		return Objects.equals(getHttpMethod(), resourceMethod.getHttpMethod())
 				&& Objects.equals(getResourcePathDeclaration(), resourceMethod.getResourcePathDeclaration())
 				&& Objects.equals(getMethod(), resourceMethod.getMethod())
+				&& getResourceClass().equals(resourceMethod.getResourceClass())
 				&& Objects.equals(isSseEventSource(), resourceMethod.isSseEventSource());
 	}
 
 	@Override
 	public int hashCode() {
-		return Objects.hash(getHttpMethod(), getResourcePathDeclaration(), getMethod(), isSseEventSource());
+		return Objects.hash(getHttpMethod(), getResourcePathDeclaration(), getMethod(), getResourceClass(), isSseEventSource());
 	}
 
 	boolean hasValidatedBindings() {
@@ -146,6 +257,48 @@ public static ResourceMethod fromComponents(@NonNull HttpMethod httpMethod,
 	@NonNull
 	public Method getMethod() {
 		return this.method;
+	}
+
+	/**
+	 * Returns the declaration supplying parameter names, annotations and generic types for
+	 * request binding. For compiler-generated visibility bridges this is the inherited
+	 * declaration. In other cases it is {@link #getMethod()}.
+	 *
+	 * @return the method whose parameters describe request binding
+	 */
+	@NonNull
+	public Method getBindingMethod() {
+		return this.bindingMethod;
+	}
+
+	/**
+	 * Resolves a binding parameter's generic type through the registered resource class.
+	 * For example, a parameter declared as {@code List<T>} on a superclass resolves to
+	 * {@code List<Long>} when the registered subclass binds {@code T} to {@code Long}.
+	 * Variables left open by the resource class or declared by the method remain variables.
+	 *
+	 * @param parameter a parameter of {@link #getBindingMethod()}
+	 * @return the type used for request binding
+	 * @throws IllegalArgumentException if the parameter belongs to a different declaration
+	 */
+	@NonNull
+	public Type getBindingParameterType(@NonNull Parameter parameter) {
+		if (!requireNonNull(parameter).getDeclaringExecutable().equals(this.bindingMethod))
+			throw new IllegalArgumentException("Parameter must belong to the binding method.");
+		Type resolved = this.resolvedParameterTypes.get(parameter);
+		return resolved == null ? parameter.getParameterizedType() : resolved;
+	}
+
+	/**
+	 * Returns the class requested from the {@link InstanceProvider} to invoke this method.
+	 * {@link ResourceMethodResolver#fromClasses(java.util.Set)} retains the registered
+	 * class for inherited methods. Explicit methods use their declaring class.
+	 *
+	 * @return the resource class used for instance acquisition
+	 */
+	@NonNull
+	public Class<?> getResourceClass() {
+		return this.resourceClass;
 	}
 
 	/**

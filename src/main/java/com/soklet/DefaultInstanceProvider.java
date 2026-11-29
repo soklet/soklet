@@ -20,6 +20,7 @@ import org.jspecify.annotations.NonNull;
 
 import javax.annotation.concurrent.ThreadSafe;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Parameter;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Modifier;
 
@@ -31,6 +32,22 @@ import static java.util.Objects.requireNonNull;
  */
 @ThreadSafe
 final class DefaultInstanceProvider implements InstanceProvider {
+	// Retain qualifier-aware providers' existing Parameter overload on inherited bindings.
+	private static final @NonNull ClassValue<@NonNull Boolean> CUSTOM_PARAMETER_PROVIDER = new ClassValue<>() {
+		@Override
+		protected @NonNull Boolean computeValue(@NonNull Class<?> type) {
+			try {
+				return type.getMethod("provide", Parameter.class).getDeclaringClass() != InstanceProvider.class;
+			} catch (NoSuchMethodException e) {
+				throw new IllegalStateException("InstanceProvider lacks its parameter overload", e);
+			}
+		}
+	};
+
+	static boolean overridesParameterProvider(@NonNull Class<?> type) {
+		return CUSTOM_PARAMETER_PROVIDER.get(type);
+	}
+
 	@NonNull
 	private static final DefaultInstanceProvider DEFAULT_INSTANCE;
 

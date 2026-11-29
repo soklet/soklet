@@ -126,10 +126,10 @@ public final class McpJsonRpcError {
 	 * Creates a resource-not-found error with the requested URI in its
 	 * {@code data.uri} member. Its canonical code is {@code -32602}.
 	 * <p>
-	 * When thrown by a resource-read handler in {@link McpJsonRpcException},
-	 * Soklet renders code {@code -32002} for the two supported 2025 revisions
-	 * and {@code -32602} for the 2026 revision. Ordinary invalid-parameters
-	 * errors retain their code on every revision.
+	 * When a resource-read handler returns this error in a {@link McpProtocolErrorResult}
+	 * or throws it in a {@link McpJsonRpcException}, Soklet renders code {@code -32002}
+	 * for the two supported 2025 revisions and {@code -32602} for the 2026 revision.
+	 * Ordinary invalid-parameters errors retain their code on every revision.
 	 *
 	 * @param resourceUri the absolute, normalized resource URI in ASCII wire form
 	 * @return the resource-not-found error

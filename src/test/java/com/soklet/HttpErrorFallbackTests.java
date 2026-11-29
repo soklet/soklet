@@ -149,17 +149,15 @@ class HttpErrorFallbackTests {
 
 	@Test
 	void liveFallbackIsWrittenBeforeHandlerTimeoutAndShutdownRemainsGraceful() throws Exception {
-		int port;
-		try (java.net.ServerSocket reservation = new java.net.ServerSocket(0)) { port = reservation.getLocalPort(); }
 		DefaultMetricsCollector metrics = DefaultMetricsCollector.defaultInstance();
 		RecordingObserver observer = new RecordingObserver();
-		HttpServer server = HttpServer.withPort(port).host("127.0.0.1").requestHandlerTimeout(Duration.ofSeconds(5)).build();
+		HttpServer server = HttpServer.withPort(0).host("127.0.0.1").requestHandlerTimeout(Duration.ofSeconds(5)).build();
 		ShutdownResult shutdown = Soklet.run(SokletConfig.withHttpServer(server)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(Resource.class))).lifecyclePolicy(policy())
 				.requestInterceptor(throwingInterceptor()).metricsCollector(metrics).lifecycleObserver(observer)
 				.responseMarshaler(ResponseMarshaler.builder().throwableHandler((request, failure, method) -> null).build()).build(), () -> {
 			try (Socket socket = new Socket()) {
-				socket.connect(new java.net.InetSocketAddress("127.0.0.1", port), 2_000);
+				socket.connect(server.getBoundAddress().orElseThrow(), 2_000);
 				socket.setSoTimeout(2_000);
 				socket.getOutputStream().write("GET /throws HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
 				String wire = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);

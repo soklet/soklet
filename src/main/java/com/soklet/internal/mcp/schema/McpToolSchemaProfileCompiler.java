@@ -22,6 +22,7 @@ import com.soklet.internal.mcp.protocol.McpJsonNumber;
 import com.soklet.internal.mcp.protocol.McpJsonObject;
 import com.soklet.internal.mcp.protocol.McpJsonString;
 import com.soklet.internal.mcp.protocol.McpJsonValue;
+import com.soklet.internal.mcp.schema.McpToolSchemaProfileNode.SizeBounds;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
@@ -59,7 +60,8 @@ final class McpToolSchemaProfileCompiler {
 			"$schema", "$defs", "$anchor", "$ref", "$comment",
 			"properties", "additionalProperties", "items", "allOf",
 			"anyOf", "if", "then", "else", "type", "enum", "const",
-			"required", "minimum", "maximum", "title", "description",
+			"required", "minimum", "maximum", "minLength", "maxLength",
+			"minItems", "maxItems", "title", "description",
 			"default", "examples", "deprecated", "readOnly", "writeOnly",
 			"format", "x-mcp-header");
 	@NonNull
@@ -67,8 +69,7 @@ final class McpToolSchemaProfileCompiler {
 			"$id", "$vocabulary", "$dynamicAnchor", "$dynamicRef", "oneOf",
 			"not", "dependentRequired", "dependentSchemas", "prefixItems",
 			"contains", "minContains", "maxContains", "pattern",
-			"patternProperties", "propertyNames", "minLength", "maxLength",
-			"minItems", "maxItems", "uniqueItems", "minProperties",
+			"patternProperties", "propertyNames", "uniqueItems", "minProperties",
 			"maxProperties", "multipleOf", "exclusiveMinimum",
 			"exclusiveMaximum", "unevaluatedItems", "unevaluatedProperties",
 			"contentEncoding", "contentMediaType", "contentSchema");
@@ -168,6 +169,8 @@ final class McpToolSchemaProfileCompiler {
 			builder.requiredProperties = readRequired(object, location);
 			builder.minimum = readNumber(object, "minimum", location);
 			builder.maximum = readNumber(object, "maximum", location);
+			builder.stringLength = readSizeBounds(object, "minLength", "maxLength", location);
+			builder.arraySize = readSizeBounds(object, "minItems", "maxItems", location);
 
 			compileMapChildren(object, "$defs", location, depth,
 					builder.ignoredDefinitionSchemas);
@@ -378,6 +381,29 @@ final class McpToolSchemaProfileCompiler {
 				throw invalidKeywordValue(location, keyword,
 						"The numeric bound must contain a JSON number.");
 			return Optional.of(number.value());
+		}
+
+		@NonNull
+		private SizeBounds readSizeBounds(@NonNull McpJsonObject schema,
+				@NonNull String minKeyword, @NonNull String maxKeyword, @NonNull McpSchemaLocation location) {
+			if (!schema.members().containsKey(minKeyword) && !schema.members().containsKey(maxKeyword))
+				return SizeBounds.UNRESTRICTED;
+			return new SizeBounds(
+					readSizeBound(schema, minKeyword, location, 0),
+					readSizeBound(schema, maxKeyword, location, SizeBounds.ABOVE_MAXIMUM_SIZE));
+		}
+
+		private long readSizeBound(@NonNull McpJsonObject schema, @NonNull String keyword,
+				@NonNull McpSchemaLocation location, long defaultBound) {
+			McpJsonValue value = schema.members().get(keyword);
+			if (value == null)
+				return defaultBound;
+			if (!(value instanceof McpJsonNumber number) || number.value().signum() < 0
+					|| !McpSchemaType.INTEGER.matches(number))
+				throw invalidKeywordValue(location, keyword, "A size bound must be a nonnegative integer.");
+			// Cap before conversion so even an exponent-form bound needs no large integer allocation.
+			return number.value().min(BigDecimal.valueOf(SizeBounds.ABOVE_MAXIMUM_SIZE))
+					.longValueExact();
 		}
 
 		private void compileMapChildren(@NonNull McpJsonObject schema,
@@ -998,6 +1024,10 @@ final class McpToolSchemaProfileCompiler {
 		@NonNull
 		private Optional<@NonNull BigDecimal> maximum = Optional.empty();
 		@NonNull
+		private SizeBounds stringLength = SizeBounds.UNRESTRICTED;
+		@NonNull
+		private SizeBounds arraySize = SizeBounds.UNRESTRICTED;
+		@NonNull
 		private Optional<@NonNull McpSchemaNodeId> referenceTarget = Optional.empty();
 
 		private NodeBuilder(@NonNull McpSchemaNodeId id,
@@ -1012,7 +1042,7 @@ final class McpToolSchemaProfileCompiler {
 					acceptedTypes, directType, constant, enumeration, propertySchemas,
 					requiredProperties, additionalPropertiesSchema, itemSchema,
 					allOfSchemas, anyOfSchemas, ifSchema, thenSchema, elseSchema,
-					minimum, maximum, referenceTarget);
+					minimum, maximum, stringLength, arraySize, referenceTarget);
 		}
 	}
 }

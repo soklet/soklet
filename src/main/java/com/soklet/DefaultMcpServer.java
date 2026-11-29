@@ -17,6 +17,7 @@
 package com.soklet;
 
 import com.soklet.internal.mcp.generated.McpGeneratedEndpointProviderLoader.GeneratedInvocationContext;
+import com.soklet.internal.mcp.protocol.McpResourceTemplateValidation;
 import com.soklet.internal.mcp.protocol.McpAppMimeType;
 import com.soklet.internal.mcp.protocol.McpJsonLimits;
 import com.soklet.internal.mcp.protocol.McpApplicationExecutionObserver;
@@ -25,7 +26,6 @@ import com.soklet.internal.mcp.protocol.McpLocalizationContextUnavailableExcepti
 import com.soklet.internal.mcp.protocol.McpPublicJsonValueConverter;
 import com.soklet.internal.mcp.protocol.McpRuntimeCatalogLocalizer;
 import com.soklet.internal.mcp.protocol.McpServerRuntimeBridge;
-import com.soklet.internal.mcp.protocol.McpTaskOriginPersistedStateCodec;
 import com.soklet.internal.mcp.protocol.McpServerRuntimeBridge.AdmissionInput;
 import com.soklet.internal.mcp.protocol.McpServerRuntimeBridge.CachePlan;
 import com.soklet.internal.mcp.protocol.McpServerRuntimeBridge.CacheScope;
@@ -69,7 +69,6 @@ import com.soklet.internal.mcp.protocol.McpServerRuntimeBridge.TaskSnapshot;
 import com.soklet.internal.mcp.protocol.McpServerRuntimeBridge.ToolInvocation;
 import com.soklet.internal.mcp.protocol.McpServerRuntimeBridge.ToolInvocationResult;
 import com.soklet.internal.mcp.protocol.McpServerRuntimeBridge.ToolPlan;
-import com.soklet.internal.mcp.schema.McpRuntimeToolOutputSchemaBridge;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
@@ -103,7 +102,6 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
-import java.util.regex.Pattern;
 
 import static com.soklet.internal.ObjectIdentity.sameInstance;
 import static java.util.Objects.requireNonNull;
@@ -140,12 +138,6 @@ final class DefaultMcpServer implements McpServer {
 	@NonNull
 	private static final String TASKS_EXTENSION_IDENTIFIER =
 			"io.modelcontextprotocol/tasks";
-	@NonNull
-	private static final String MCP_TASK_ORIGIN_PROTOCOL_VERSION =
-			"2026-07-28";
-	@NonNull
-	private static final Pattern MCP_TOOL_NAME_PATTERN =
-			Pattern.compile("[A-Za-z0-9_.-]+");
 	@NonNull
 	private final Object lifecycleLock;
 	private final int configuredPort;
@@ -847,7 +839,7 @@ final class DefaultMcpServer implements McpServer {
 					&& resource.getCompletionHandler().isPresent())
 				completionPlans.add(new CompletionPlan(CompletionPlan.ReferenceType.RESOURCE,
 					resource.getUriTemplate().orElseThrow(),
-					resourceTemplateVariableNames(resource.getUriTemplate().orElseThrow()),
+					List.copyOf(McpResourceTemplateValidation.parse(resource.getUriTemplate().orElseThrow()).variableNames()),
 					resource.getCompletionProtocolVersions(),
 					invocation -> invokeCompletion(resource, invocation)));
 		Map<McpProtocolVersion, List<McpResourceDescriptor>> registeredResourceDescriptorsByVersion = new LinkedHashMap<>();
@@ -923,14 +915,12 @@ final class DefaultMcpServer implements McpServer {
 					? Optional.empty() : Optional.of(evaluator.discover(request, ranges, features, base.pastDeadline()));
 			McpSkillPage page;
 			if (endpoint.getSkillListHandler().isPresent()) {
-				McpOperationResult result;
-				try {
-					result = interceptHandler(request, base.handlerEntryGuard(), features,
-							() -> requireNonNull(endpoint.getSkillListHandler().orElseThrow().handle(request,
-									McpSkillListContext.from(invocation.cursor(), initial), features),
-									"The MCP Skills-list handler returned null."));
-				} catch (ApplicationHandlerJsonRpcException exception) {
-					McpJsonRpcError error = exception.getError();
+				McpOperationResult result = interceptHandler(request, base.handlerEntryGuard(), features,
+						() -> requireNonNull(endpoint.getSkillListHandler().orElseThrow().handle(request,
+								McpSkillListContext.from(invocation.cursor(), initial), features),
+								"The MCP Skills-list handler returned null."));
+				if (result instanceof McpProtocolErrorResult errorResult) {
+					McpJsonRpcError error = errorResult.getError();
 					return ResourceListInvocationResult.jsonRpcError(error.getCode(), error.getMessage(), error.getData());
 				}
 				if (!(result instanceof McpSkillPage skillPage))
@@ -1003,20 +993,6 @@ final class DefaultMcpServer implements McpServer {
 		fields.put("ttlMs", McpJsonNumber.fromValue(java.math.BigDecimal.valueOf(cache.timeToLiveMilliseconds())));
 		fields.put("cacheScope", McpJsonString.fromValue(cache.scope() == CacheScope.PUBLIC ? "public" : "private"));
 		return ResourceListInvocationResult.complete(McpJsonObject.fromMembers(fields), McpJsonObject.emptyInstance());
-	}
-
-	@NonNull
-	private static List<@NonNull String> resourceTemplateVariableNames(
-			@NonNull String template) {
-		List<String> names = new ArrayList<>();
-		for (int start = template.indexOf('{'); start >= 0;
-				start = template.indexOf('{', start + 1)) {
-			int end = template.indexOf('}', start + 1);
-			if (end < 0)
-				throw new IllegalArgumentException("Invalid MCP resource template.");
-			names.add(template.substring(start + 1, end));
-		}
-		return List.copyOf(names);
 	}
 
 	/**
@@ -2332,14 +2308,15 @@ final class DefaultMcpServer implements McpServer {
 									invocationFeatures)
 							: tool.invoke(requestContext,
 									invocation.rawArguments(), invocationFeatures));
-		} catch (ApplicationHandlerJsonRpcException exception) {
-			McpJsonRpcError error = exception.getError();
-			return ToolInvocationResult.jsonRpcError(error.getCode(),
-					error.getMessage(), error.getData());
 		} catch (McpInvalidToolArgumentsException exception) {
 			return invalidToolArgumentsResult(tool, invocation);
 		} catch (McpTaskOriginBoundaryException exception) {
 			return ToolInvocationResult.invalidInput();
+		}
+		if (result instanceof McpProtocolErrorResult errorResult) {
+			McpJsonRpcError error = errorResult.getError();
+			return ToolInvocationResult.jsonRpcError(error.getCode(),
+					error.getMessage(), error.getData());
 		}
 
 		if (result instanceof McpTaskCreatedResult<?> taskCreatedResult) {
@@ -2476,9 +2453,10 @@ final class DefaultMcpServer implements McpServer {
 			@NonNull Optional<@NonNull CatalogAccessSession>
 					catalogAccessView)
 			throws Exception {
-		TaskOriginResolution origin = resolveTaskOrigin(endpoint,
-				requireNonNull(task).getTaskOrigin());
-		requireTaskInputRequestsDeclared(task, origin);
+		McpTaskOrigin.Resolved origin = requireNonNull(task).getTaskOrigin()
+				.resolve(endpoint.getPath());
+		if (task.getTaskStatus() == McpTaskStatus.INPUT_REQUIRED)
+			task.getInputRequests().values().forEach(origin::validateInputRequest);
 		if (task.getTaskStatus() != McpTaskStatus.COMPLETED
 				|| !includeDetailedResult)
 			return new TaskSnapshot(task, Optional.empty(), Optional.empty(),
@@ -2508,184 +2486,11 @@ final class DefaultMcpServer implements McpServer {
 				(McpToolOutput) sanitizedResult.getPayload();
 		requireToolResultFitsJsonNodeBudget(sanitizedOutput,
 				sanitizedResult.getMetadata());
-		Optional<McpJsonValue> structuredContent =
-				sanitizedOutput.getStructuredContent();
-		if (origin.outputSchemaBridge().isPresent()
-				&& !sanitizedOutput.isError()
-				&& structuredContent.isEmpty())
-			throw new IllegalArgumentException(
-					"A successful deferred MCP tool result with an output schema must include structured content.");
-		if (structuredContent.isPresent()
-				&& origin.outputSchemaBridge().isPresent()
-				&& !origin.outputSchemaBridge().orElseThrow().isValid(
-						structuredContent.orElseThrow()))
-			throw new IllegalArgumentException(
-					"MCP deferred structured tool output does not satisfy its output schema.");
+		origin.validateToolOutput(sanitizedOutput);
 		return new TaskSnapshot(task,
 				Optional.of(toolOutputFields(sanitizedOutput)),
 				Optional.of(sanitizedResult.getMetadata()),
 				origin.structuredContentMirroredAsText());
-	}
-
-	@NonNull
-	private static TaskOriginResolution resolveTaskOrigin(
-			@NonNull McpEndpoint endpoint, @NonNull McpTaskOrigin taskOrigin) {
-		Map<String, McpJsonValue> fields = requireNonNull(taskOrigin)
-				.getPersistedState().getMembers();
-		McpJsonValue formatVersion = fields.get("formatVersion");
-		if (!(formatVersion instanceof McpJsonNumber number)
-				|| number.getValue().compareTo(java.math.BigDecimal.ONE) != 0)
-			throw invalidTaskOrigin();
-		String endpointPath = taskOriginString(fields, "endpointPath");
-		if (!requireNonNull(endpoint).getPath().equals(endpointPath))
-			throw invalidTaskOrigin();
-		if (!"tools_call".equals(taskOriginString(fields, "operationType")))
-			throw invalidTaskOrigin();
-		String toolName = taskOriginString(fields, "operationName");
-		if (toolName.length() > 128
-				|| !MCP_TOOL_NAME_PATTERN.matcher(toolName).matches())
-			throw invalidTaskOrigin();
-		if (!(fields.get("rawArguments") instanceof McpJsonObject rawArguments))
-			throw invalidTaskOrigin();
-		McpTaskOriginPersistedStateCodec.requireRestorableRawArguments(
-				rawArguments);
-		McpJsonValue persistedOutputSchema = fields.get("outputSchema");
-		Optional<McpRuntimeToolOutputSchemaBridge> outputSchemaBridge;
-		if (persistedOutputSchema == McpJsonNull.INSTANCE)
-			outputSchemaBridge = Optional.empty();
-		else if (persistedOutputSchema instanceof McpJsonObject outputSchema)
-			outputSchemaBridge = Optional.of(
-					McpRuntimeToolOutputSchemaBridge.compileToolOutput(outputSchema));
-		else
-			throw invalidTaskOrigin();
-		McpJsonValue mirrorValue = fields.get(
-				"structuredContentMirroredAsText");
-		if (!(mirrorValue instanceof McpJsonBoolean mirror))
-			throw invalidTaskOrigin();
-		String protocolVersion = taskOriginString(fields, "protocolVersion");
-		if (!MCP_TASK_ORIGIN_PROTOCOL_VERSION.equals(protocolVersion))
-			throw invalidTaskOrigin();
-		List<McpInputRequestDeclaration> inputRequestDeclarations =
-				taskInputRequestDeclarations(fields);
-		return new TaskOriginResolution(toolName, rawArguments,
-				outputSchemaBridge, mirror.getValue(), inputRequestDeclarations);
-	}
-
-	private static void requireTaskInputRequestsDeclared(
-			@NonNull McpTask task,
-			@NonNull TaskOriginResolution origin) {
-		requireNonNull(task);
-		requireNonNull(origin);
-		if (task.getTaskStatus() != McpTaskStatus.INPUT_REQUIRED)
-			return;
-
-		for (McpInputRequest inputRequest : task.getInputRequests().values()) {
-			inputRequest.requireValidParams();
-			if (!origin.inputRequestDeclarations().contains(
-					inputRequest.getDeclaration()))
-				throw new IllegalArgumentException(
-						"An MCP task input request was not declared by its originating tool.");
-		}
-	}
-
-	@NonNull
-	private static List<@NonNull McpInputRequestDeclaration>
-			taskInputRequestDeclarations(
-					@NonNull Map<@NonNull String, @NonNull McpJsonValue> fields) {
-		McpJsonValue value = requireNonNull(fields).get(
-				"inputRequestDeclarations");
-		if (!(value instanceof McpJsonArray array))
-			throw invalidTaskOrigin();
-
-		List<McpInputRequestDeclaration> declarations = new ArrayList<>();
-		for (McpJsonValue element : array.getElements()) {
-			if (!(element instanceof McpJsonObject object))
-				throw invalidTaskOrigin();
-			declarations.add(taskInputRequestDeclaration(object));
-		}
-		return List.copyOf(declarations);
-	}
-
-	@NonNull
-	private static McpInputRequestDeclaration taskInputRequestDeclaration(
-			@NonNull McpJsonObject persistedDeclaration) {
-		Map<String, McpJsonValue> fields = requireNonNull(persistedDeclaration)
-				.getMembers();
-		McpInputRequestType inputRequestType = switch (taskOriginString(fields,
-				"inputRequestType")) {
-			case "elicitation_form" -> McpInputRequestType.ELICITATION_FORM;
-			case "elicitation_url" -> McpInputRequestType.ELICITATION_URL;
-			default -> throw invalidTaskOrigin();
-		};
-		McpInputRequirement requirement = switch (taskOriginString(fields,
-				"requirement")) {
-			case "required" -> McpInputRequirement.REQUIRED;
-			case "conditional" -> McpInputRequirement.CONDITIONAL;
-			default -> throw invalidTaskOrigin();
-		};
-		McpJsonValue capabilitiesValue = fields.get("capabilities");
-		if (!(capabilitiesValue instanceof McpJsonArray capabilitiesArray))
-			throw invalidTaskOrigin();
-		Set<McpClientCapability> capabilities = new java.util.LinkedHashSet<>();
-		for (McpJsonValue capabilityValue : capabilitiesArray.getElements()) {
-			if (!(capabilityValue instanceof McpJsonString capabilityString)
-					|| !capabilities.add(taskClientCapability(
-							capabilityString.getValue())))
-				throw invalidTaskOrigin();
-		}
-
-		McpInputRequestDeclaration declaration = switch (inputRequestType) {
-			case ELICITATION_FORM -> McpInputRequestDeclaration
-					.fromElicitationForm(requirement);
-			case ELICITATION_URL -> McpInputRequestDeclaration
-					.fromElicitationUrl(requirement);
-		};
-		if (!declaration.getCapabilities().equals(capabilities))
-			throw invalidTaskOrigin();
-		return declaration;
-	}
-
-	@NonNull
-	private static McpClientCapability taskClientCapability(
-			@NonNull String persistedCapability) {
-		return switch (requireNonNull(persistedCapability)) {
-			case "elicitation_form" -> McpClientCapability.ELICITATION_FORM;
-			case "elicitation_url" -> McpClientCapability.ELICITATION_URL;
-			default -> throw invalidTaskOrigin();
-		};
-	}
-
-	@NonNull
-	private static String taskOriginString(
-			@NonNull Map<@NonNull String, @NonNull McpJsonValue> fields,
-			@NonNull String name) {
-		McpJsonValue value = requireNonNull(fields).get(requireNonNull(name));
-		if (!(value instanceof McpJsonString string))
-			throw invalidTaskOrigin();
-		return string.getValue();
-	}
-
-	@NonNull
-	private static IllegalArgumentException invalidTaskOrigin() {
-		return new IllegalArgumentException(
-				"The MCP task carries an invalid origin.");
-	}
-
-	private record TaskOriginResolution(
-			@NonNull String toolName,
-			@NonNull McpJsonObject rawArguments,
-			@NonNull Optional<@NonNull McpRuntimeToolOutputSchemaBridge>
-					outputSchemaBridge,
-			boolean structuredContentMirroredAsText,
-			@NonNull List<@NonNull McpInputRequestDeclaration>
-					inputRequestDeclarations) {
-		private TaskOriginResolution {
-			requireNonNull(toolName);
-			requireNonNull(rawArguments);
-			requireNonNull(outputSchemaBridge);
-			inputRequestDeclarations = List.copyOf(
-					requireNonNull(inputRequestDeclarations));
-		}
 	}
 
 	@NonNull
@@ -2705,12 +2510,13 @@ final class DefaultMcpServer implements McpServer {
 					invocationFeatures,
 					() -> prompt.invoke(requestContext,
 							invocation.rawArguments(), invocationFeatures));
-		} catch (ApplicationHandlerJsonRpcException exception) {
-			McpJsonRpcError error = exception.getError();
-			return PromptInvocationResult.jsonRpcError(error.getCode(),
-					error.getMessage(), error.getData());
 		} catch (McpInvalidPromptArgumentsException exception) {
 			return PromptInvocationResult.invalidInput();
+		}
+		if (result instanceof McpProtocolErrorResult errorResult) {
+			McpJsonRpcError error = errorResult.getError();
+			return PromptInvocationResult.jsonRpcError(error.getCode(),
+					error.getMessage(), error.getData());
 		}
 
 		if (result instanceof McpInputRequiredResult inputRequiredResult)
@@ -2757,13 +2563,11 @@ final class DefaultMcpServer implements McpServer {
 				invocation.pastDeadline(), invocation.continuationLocale(),
 				invocation.selectedLocaleSlot(), Optional.empty(), Optional.empty(),
 				invocation.localizationContext());
-		McpOperationResult result;
-		try {
-			result = interceptHandler(requestContext,
-					invocation.handlerEntryGuard(), features,
-					() -> handler.handle(requestContext, completionContext, features));
-		} catch (ApplicationHandlerJsonRpcException exception) {
-			throw McpServerRuntimeBridge.applicationHandlerJsonRpcFailure(exception.getError());
+		McpOperationResult result = interceptHandler(requestContext,
+				invocation.handlerEntryGuard(), features,
+				() -> handler.handle(requestContext, completionContext, features));
+		if (result instanceof McpProtocolErrorResult errorResult) {
+			throw McpServerRuntimeBridge.applicationHandlerJsonRpcFailure(errorResult.getError());
 		}
 		if (!(result instanceof McpArgumentCompletionResult completionResult))
 			throw new IllegalArgumentException(
@@ -2823,15 +2627,13 @@ final class DefaultMcpServer implements McpServer {
 				invocation.cancelationToken(), invocation.progressEmitter(),
 				invocation.pastDeadline(), invocation.continuationLocale(),
 				invocation.selectedLocaleSlot());
-		McpOperationResult result;
-		try {
-			result = interceptHandler(requestContext, invocation.handlerEntryGuard(),
-					invocationFeatures,
-					() -> requireNonNull(resource.getHandler().handle(requestContext,
-							new DefaultMcpResourceReadContext(invocation), invocationFeatures),
-							"The MCP resource handler returned null."));
-		} catch (ApplicationHandlerJsonRpcException exception) {
-			McpJsonRpcError error = exception.getError();
+		McpOperationResult result = interceptHandler(requestContext, invocation.handlerEntryGuard(),
+				invocationFeatures,
+				() -> requireNonNull(resource.getHandler().handle(requestContext,
+						new DefaultMcpResourceReadContext(invocation), invocationFeatures),
+						"The MCP resource handler returned null."));
+		if (result instanceof McpProtocolErrorResult errorResult) {
+			McpJsonRpcError error = errorResult.getError();
 			if (error.resourceNotFoundUri().isPresent())
 				return ResourceInvocationResult.resourceNotFound(
 						error.resourceNotFoundUri().orElseThrow());
@@ -2848,7 +2650,7 @@ final class DefaultMcpServer implements McpServer {
 		if (!(completeResult.getPayload() instanceof McpResourceOutput output))
 			throw new IllegalArgumentException(
 					"An MCP resource handler must return resource output.");
-		requireMatchingAppResourceContents(resource, output);
+		requireMatchingAppResourceContents(resource, output, requestContext.getProtocolVersion());
 		requireResourceResultFitsJsonNodeBudget(output,
 				completeResult.getMetadata());
 
@@ -2858,17 +2660,18 @@ final class DefaultMcpServer implements McpServer {
 
 	private static void requireMatchingAppResourceContents(
 			@NonNull McpResourceRegistration resource,
-			@NonNull McpResourceOutput output) {
-		if (resource.getAddressType() != McpResourceAddressType.URI)
+			@NonNull McpResourceOutput output, @NonNull McpProtocolVersion version) {
+		URI registeredUri = resource.getUri().orElse(null);
+		boolean registeredApp = McpAppMetadataValidation.isUiResourceUri(registeredUri) && hasAppsMimeType(resource.getMimeType());
+		if (!registeredApp) {
+			if (version == McpProtocolVersion.V2025_11_25 && output.getContents().stream()
+					.anyMatch(content -> hasAppsMimeType(content.getMimeType()) || content.getAppResourceMetadata().isPresent()
+							|| content.getMetadata().getMembers().containsKey("ui")))
+				throw new IllegalArgumentException("November MCP Apps contents require a registered UI resource.");
 			return;
-		URI registeredUri = resource.getUri().orElseThrow();
-		if (!"ui".equalsIgnoreCase(registeredUri.getScheme())
-				|| registeredUri.isOpaque() || registeredUri.getRawAuthority() == null
-				|| registeredUri.getRawAuthority().isEmpty()
-				|| !hasAppsMimeType(resource.getMimeType()))
-			return;
+		}
 		for (McpResourceContents contents : output.getContents()) {
-			if (!registeredUri.equals(contents.getUri())
+			if (!contents.getUri().equals(registeredUri)
 					|| !hasAppsMimeType(contents.getMimeType()))
 				throw new IllegalArgumentException(
 						"MCP Apps resource contents must match the registered UI URI and MIME profile.");
@@ -2915,6 +2718,7 @@ final class DefaultMcpServer implements McpServer {
 		AtomicBoolean active = new AtomicBoolean(true);
 		AtomicBoolean invoked = new AtomicBoolean();
 		AtomicReference<@Nullable McpJsonRpcException> handlerFailure = new AtomicReference<>();
+		AtomicReference<@Nullable McpProtocolErrorResult> returnedError = new AtomicReference<>();
 		Thread interceptorThread = Thread.currentThread();
 		McpOperationResult result;
 		try {
@@ -2939,26 +2743,32 @@ final class DefaultMcpServer implements McpServer {
 										"An MCP interceptor continuation may be invoked only once.");
 							handlerEntryGuard.requireEntry();
 							try {
-								return requireNonNull(continuation.proceed(),
+								McpOperationResult downstream = requireNonNull(continuation.proceed(),
 										"The MCP downstream handler returned null.");
+								if (downstream instanceof McpProtocolErrorResult error)
+									returnedError.set(error);
+								return downstream;
 							} catch (McpJsonRpcException exception) {
 								handlerFailure.set(exception);
 								throw exception;
 							}
 						}
 					});
+			if (result instanceof McpProtocolErrorResult && !sameInstance(result, returnedError.get()))
+				throw new IllegalStateException("An interceptor may only forward a protocol error returned by this handler invocation.");
+			return requireNonNull(result,
+					"The MCP handler interceptor returned null.");
 		} catch (McpJsonRpcException exception) {
 			// Interceptors see the original public exception. Only that exact
 			// downstream object from this call can cross the client-visible boundary.
 			if (sameInstance(exception, handlerFailure.get()))
-				throw new ApplicationHandlerJsonRpcException(exception.getError());
+				return McpProtocolErrorResult.fromError(exception.getError());
 			throw exception;
 		} finally {
 			active.set(false);
 			handlerFailure.set(null);
+			returnedError.set(null);
 		}
-		return requireNonNull(result,
-				"The MCP handler interceptor returned null.");
 	}
 
 	@NonNull
@@ -2972,15 +2782,13 @@ final class DefaultMcpServer implements McpServer {
 				invocation.cancelationToken(), invocation.progressEmitter(),
 				invocation.pastDeadline(), invocation.continuationLocale(),
 				invocation.selectedLocaleSlot(), invocation.cursor());
-		McpOperationResult result;
-		try {
-			result = interceptHandler(requestContext, invocation.handlerEntryGuard(),
-					invocationFeatures,
-					() -> requireNonNull(handler.handle(requestContext,
-							new DefaultMcpResourceListContext(invocation.cursor(), registeredDescriptors),
-							invocationFeatures), "The MCP resource-list handler returned null."));
-		} catch (ApplicationHandlerJsonRpcException exception) {
-			McpJsonRpcError error = exception.getError();
+		McpOperationResult result = interceptHandler(requestContext, invocation.handlerEntryGuard(),
+				invocationFeatures,
+				() -> requireNonNull(handler.handle(requestContext,
+						new DefaultMcpResourceListContext(invocation.cursor(), registeredDescriptors),
+						invocationFeatures), "The MCP resource-list handler returned null."));
+		if (result instanceof McpProtocolErrorResult errorResult) {
+			McpJsonRpcError error = errorResult.getError();
 			return ResourceListInvocationResult.jsonRpcError(error.getCode(),
 					error.getMessage(), error.getData());
 		}
@@ -3505,33 +3313,6 @@ final class DefaultMcpServer implements McpServer {
 			// without pinning a virtual-thread carrier while the outbound queue waits.
 			DefaultMcpServer.this.mcpMetricEventDelivery.recordAndDrain(
 					McpMetricsEvent.progressEmitted(this.endpointPath, this.jsonRpcMethod), this.metricSequence);
-		}
-	}
-
-	/**
-	 * Internal control signal that distinguishes an intentional JSON-RPC error
-	 * thrown by an application handler and rethrown unchanged through interception
-	 * from one authored by its interceptor. This signal is created only after
-	 * the public exception has left the interceptor chain.
-	 *
-	 * @author <a href="https://www.revetkn.com">Mark Allen</a>
-	 */
-	@NotThreadSafe
-	private static final class ApplicationHandlerJsonRpcException
-			extends Exception {
-		private static final long serialVersionUID = 1L;
-		@NonNull
-		private final McpJsonRpcError error;
-
-		private ApplicationHandlerJsonRpcException(
-				@NonNull McpJsonRpcError error) {
-			super(null, null, false, false);
-			this.error = requireNonNull(error);
-		}
-
-		@NonNull
-		private McpJsonRpcError getError() {
-			return this.error;
 		}
 	}
 

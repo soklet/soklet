@@ -480,15 +480,8 @@ public class McpFiniteBoundInventoryTests {
 						"MAXIMUM_MCP_RESOURCE_URI_TEMPLATE_UTF_8_BYTES"));
 		put(values, "uri.variables-per-template",
 				McpLevelOneUriTemplate.MAXIMUM_VARIABLE_COUNT);
-		Assertions.assertEquals(McpLevelOneUriTemplate.MAXIMUM_VARIABLE_COUNT,
-				staticNumber("com.soklet.SokletProcessor",
-						"MAXIMUM_MCP_RESOURCE_URI_TEMPLATE_VARIABLES"));
 		put(values, "uri.variable-name-bytes",
 				McpLevelOneUriTemplate.MAXIMUM_VARIABLE_NAME_UTF_8_BYTES);
-		Assertions.assertEquals(
-				McpLevelOneUriTemplate.MAXIMUM_VARIABLE_NAME_UTF_8_BYTES,
-				staticNumber("com.soklet.SokletProcessor",
-						"MAXIMUM_MCP_RESOURCE_URI_TEMPLATE_VARIABLE_NAME_UTF_8_BYTES"));
 		put(values, "uri.match-dp-cells",
 				McpLevelOneUriTemplate.MAXIMUM_TEMPLATE_MATCH_DYNAMIC_PROGRAMMING_CELLS);
 		// Annotation processing delegates overlap validation to this runtime parser;

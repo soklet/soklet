@@ -9,9 +9,12 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
-import java.net.InetSocketAddress;
-import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -91,6 +94,66 @@ class FiniteHttpResponseSafetyTests {
 			assertFalse(response.headers().containsKey("transfer-encoding"));
 		});
 	}
+
+	@Test
+	void upgradeAdvertisementIsRequiredBeforeWritingFilesOrStartingProducers(@TempDir Path directory) throws Exception {
+		Path file = Files.writeString(directory.resolve("upgrade.txt"), "upgrade");
+		Fixture fixture = new Fixture(file, RequestInterceptor.defaultInstance(), ResponseMarshaler.defaultInstance());
+		Soklet.run(fixture.config, () -> {
+			int port = fixture.server.getBoundAddress().orElseThrow().getPort();
+			try (HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()) {
+				for (String body : List.of("file", "stream")) {
+					for (String variant : List.of("missing", "malformed", "valid")) {
+						String target = "/upgrade/" + body + "/" + variant;
+						HttpResponse<String> response = client.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + target))
+								.timeout(java.time.Duration.ofSeconds(5)).build(), HttpResponse.BodyHandlers.ofString());
+						if (variant.equals("valid")) {
+							assertEquals(426, response.statusCode());
+							assertEquals(List.of("widget/2"), response.headers().allValues("Upgrade"));
+							assertEquals(List.of("Upgrade"), response.headers().allValues("Connection"));
+							assertEquals("upgrade", response.body());
+						} else {
+							assertEquals(500, response.statusCode());
+							assertTrue(response.headers().allValues("Upgrade").isEmpty());
+							if (body.equals("file")) assertFalse(fixture.resource.upgradeChannel.isOpen());
+						}
+					}
+				}
+			}
+		});
+		assertEquals(1, fixture.resource.upgradeWrites.get());
+		SokletSimulator.run(SimulatorConfig.fromSokletConfig(fixture.config), simulator -> {
+			for (String body : List.of("file", "stream")) {
+				for (String variant : List.of("missing", "malformed", "valid")) {
+					String target = "/upgrade/" + body + "/" + variant;
+					var response = simulator.performHttpRequest(Request.fromPath(HttpMethod.GET, target)).getMarshaledResponse();
+					if (variant.equals("valid")) {
+						assertEquals(426, response.getStatusCode());
+						assertEquals(List.of("widget/2"), response.getHeaders().get("Upgrade"));
+						assertEquals(List.of("Upgrade"), response.getHeaders().get("Connection"));
+						assertArrayEquals("upgrade".getBytes(StandardCharsets.US_ASCII), response.bodyBytesOrNull());
+					} else {
+						assertEquals(500, response.getStatusCode());
+						assertFalse(response.getHeaders().containsKey("Upgrade"));
+						if (body.equals("file")) assertFalse(fixture.resource.upgradeChannel.isOpen());
+					}
+				}
+			}
+		});
+		assertEquals(2, fixture.resource.upgradeWrites.get());
+	}
+
+	@Test
+	void unparsedResponseUsesTheSameUpgradeValidationAndClosesTheConnection() {
+		var valid = MarshaledResponse.withStatusCode(426).headers(Map.of(
+				"Connection", List.of("Upgrade, X-Local"), "X-Local", List.of("filtered"), "Upgrade", List.of("widget/2"))).build();
+		String wire = new String(UnparsedRequestResponseSupport.prepare(valid).serializedBytes(), StandardCharsets.ISO_8859_1);
+		assertTrue(wire.contains("Connection: Upgrade, close\r\n"));
+		assertTrue(wire.contains("Upgrade: widget/2\r\n"));
+		assertFalse(wire.contains("X-Local:"));
+		assertThrows(IllegalArgumentException.class, () ->
+				UnparsedRequestResponseSupport.prepare(MarshaledResponse.fromStatusCode(426)));
+	}
 	@Test
 	void applicationFramingCannotDesynchronizePipelinedFiniteResponses() throws Exception {
 		Fixture fixture = new Fixture(null, RequestInterceptor.defaultInstance(), ResponseMarshaler.defaultInstance());
@@ -105,6 +168,29 @@ class FiniteHttpResponseSafetyTests {
 					assertFalse(first.headers().containsKey(forbidden), first.headers().toString());
 				assertEquals(List.of("z", "a"), first.headers().get("x-order"));
 				assertEquals(200, responses.get(1).status()); assertEquals("def", responses.get(1).body());
+			}
+		});
+	}
+
+	@Test
+	void simulatorAndLiveWriterFilterRawAndStructuredCookiesTogether() throws Exception {
+		Fixture fixture = new Fixture(null, RequestInterceptor.defaultInstance(), ResponseMarshaler.defaultInstance());
+		Soklet.run(fixture.config, () -> {
+			for (boolean nominated : List.of(false, true)) {
+				WireResponse response = fixture.pipeline("GET", "/cookies/" + nominated, "/clean").getFirst();
+				assertEquals(nominated ? List.of() : List.of("raw=value", "structured=value"),
+						response.headers().getOrDefault("set-cookie", List.of()));
+				assertTrue(HttpDate.fromHeaderValue(response.headers().get("date").getFirst()).isPresent());
+			}
+		});
+		SokletSimulator.run(SimulatorConfig.fromSokletConfig(fixture.config), simulator -> {
+			for (boolean nominated : List.of(false, true)) {
+				MarshaledResponse response = simulator.performHttpRequest(Request.fromPath(HttpMethod.GET,
+						"/cookies/" + nominated)).getMarshaledResponse();
+				assertEquals(nominated ? List.of() : List.of("raw=value"), response.getHeaders().getOrDefault("Set-Cookie", List.of()));
+				assertEquals(nominated ? List.of() : List.of("structured=value"),
+						response.getCookies().stream().map(ResponseCookie::toSetCookieHeaderRepresentation).toList());
+				assertTrue(HttpDate.fromHeaderValue(response.getHeaders().get("Date").getFirst()).isPresent());
 			}
 		});
 	}
@@ -186,6 +272,8 @@ class FiniteHttpResponseSafetyTests {
 
 	public static final class Resource {
 		private final Path file;
+		private volatile FileChannel upgradeChannel;
+		private final AtomicInteger upgradeWrites = new AtomicInteger();
 		private Resource(Path file) { this.file = file; }
 		@GET("/unsafe") public MarshaledResponse unsafe() {
 			return MarshaledResponse.withStatusCode(200).headers(unsafeHeaders("X-Hop")).body("abc".getBytes(StandardCharsets.US_ASCII)).build();
@@ -198,6 +286,25 @@ class FiniteHttpResponseSafetyTests {
 					.body(new MarshaledResponseBody.File(this.file, 0L, 5L)).build();
 		}
 		@GET("/clean") public String clean() { return "def"; }
+		@GET("/upgrade/{body}/{variant}") public MarshaledResponse upgradeBody(
+				@PathParameter(name = "body") String body, @PathParameter(name = "variant") String variant) throws Exception {
+			MarshaledResponse.Builder response = MarshaledResponse.withStatusCode(426);
+			if (!variant.equals("missing"))
+				response.headers(Map.of("Upgrade", variant.equals("valid") ? List.of("widget/2") : List.of("widget/2", "bad/")));
+			if (body.equals("stream"))
+				return response.stream(stream -> {
+					this.upgradeWrites.incrementAndGet();
+					stream.write("upgrade".getBytes(StandardCharsets.US_ASCII));
+				}).build();
+			FileChannel channel = FileChannel.open(this.file);
+			this.upgradeChannel = channel;
+			return response.body(new MarshaledResponseBody.FileChannel(channel, 0L, channel.size(), true)).build();
+		}
+		@GET("/cookies/{nominated}") public MarshaledResponse cookies(@PathParameter(name = "nominated") boolean nominated) {
+			return MarshaledResponse.withStatusCode(200).headers(Map.of("Connection", List.of(nominated ? "sEt-CoOkIe" : "keep-alive"),
+							"Set-Cookie", List.of("raw=value"), "Date", List.of()))
+					.cookies(List.of(ResponseCookie.with("structured", "value").build())).build();
+		}
 		@GET("/upgrade") public MarshaledResponse upgrade() {
 			return MarshaledResponse.withStatusCode(426).headers(Map.of("Upgrade", List.of("HTTP/2.0"),
 					"Connection", List.of("Upgrade"), "Transfer-Encoding", List.of("chunked"))).build();
@@ -235,15 +342,15 @@ class FiniteHttpResponseSafetyTests {
 	}
 
 	private static final class Fixture {
-		private final int port;
+		private final HttpServer server = HttpServer.withPort(0).host("127.0.0.1").build();
 		private final SokletConfig config;
+		private final Resource resource;
 		private final DefaultMetricsCollector metrics = DefaultMetricsCollector.defaultInstance();
 		private final AtomicInteger finishes = new AtomicInteger();
 		private int expectedFinishes;
 		private Fixture(Path file, RequestInterceptor interceptor, ResponseMarshaler marshaler) throws Exception {
-			try (ServerSocket reserved = new ServerSocket(0)) { this.port = reserved.getLocalPort(); }
-			Resource resource = new Resource(file);
-			this.config = SokletConfig.withHttpServer(HttpServer.withPort(this.port).host("127.0.0.1").build())
+			this.resource = new Resource(file);
+			this.config = SokletConfig.withHttpServer(this.server)
 					.lifecyclePolicy(LifecyclePolicy.builder().startupTimeout(java.time.Duration.ofSeconds(10))
 							.startupCancelationTimeout(java.time.Duration.ofSeconds(1)).gracefulShutdownTimeout(java.time.Duration.ofSeconds(1))
 							.forcedShutdownTimeout(java.time.Duration.ofSeconds(1)).build())
@@ -258,11 +365,11 @@ class FiniteHttpResponseSafetyTests {
 					})
 					.instanceProvider(new InstanceProvider() { @Override public <T> T provide(Class<T> type) { return type.cast(resource); } }).build();
 		}
-		private Socket socket() throws Exception { Socket socket = new Socket("127.0.0.1", this.port); socket.setSoTimeout(5000); return socket; }
+		private Socket socket() throws Exception { Socket socket = new Socket("127.0.0.1", this.server.getBoundAddress().orElseThrow().getPort()); socket.setSoTimeout(5000); return socket; }
 		private List<WireResponse> boundedPipeline(String method, String firstPath, String secondPath) throws Exception {
 			this.expectedFinishes += 2;
 			try (Socket socket = new Socket()) {
-				socket.connect(new InetSocketAddress("127.0.0.1", this.port), 5_000);
+				socket.connect(this.server.getBoundAddress().orElseThrow(), 5_000);
 				socket.getOutputStream().write((request(method, firstPath, false) + request("GET", secondPath, true)).getBytes(StandardCharsets.US_ASCII));
 				long readDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
 				ByteArrayOutputStream wireBytes = new ByteArrayOutputStream();

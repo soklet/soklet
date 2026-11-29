@@ -3,6 +3,7 @@ package com.soklet;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
 
+import java.net.Socket;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -39,6 +40,28 @@ class SokletListenerAuthorityTests {
 	}
 
 	@Test
+	void boundAddressesIdentifyBothEphemeralListenersAndRemainAvailableAfterShutdown() throws Exception {
+		HttpServer http = HttpServer.withPort(0).host("127.0.0.1").build();
+		SseServer sse = SseServer.withPort(0).host("127.0.0.1").build();
+		assertTrue(http.getBoundAddress().isEmpty());
+		assertTrue(sse.getBoundAddress().isEmpty());
+		SokletConfig config = SokletConfig.withHttpServer(http).sseServer(sse)
+				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(BoundResource.class))).build();
+		Soklet.run(config, () -> {
+			assertNotEquals(http.getBoundAddress(), sse.getBoundAddress());
+			for (ServerListener listener : List.of(http, sse)) {
+				var address = listener.getBoundAddress().orElseThrow();
+				assertTrue(address.getPort() > 0);
+				try (Socket socket = new Socket()) {
+					socket.connect(address, 2_000);
+				}
+			}
+		});
+		assertTrue(http.getBoundAddress().isPresent());
+		assertTrue(sse.getBoundAddress().isPresent());
+	}
+
+	@Test
 	void unresolvedHostnamesAreRejectedConservativelyWithoutResolution() {
 		assertOverlap("HTTP", "MCP", () -> config(HttpServer.withPort(PORT).host("one.invalid").build(), null, mcp(PORT, "two.invalid")));
 		assertOverlap("HTTP", "MCP", () -> config(HttpServer.withPort(PORT).host("localhost").build(), null, mcp(PORT, "127.0.0.1")));
@@ -65,6 +88,10 @@ class SokletListenerAuthorityTests {
 		SokletConfig config = config(server, server, mcp(PORT, "127.0.0.1"));
 		IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> Soklet.fromConfig(config));
 		assertEquals("HTTP and SSE transport slots require distinct transport identities; one transport identity was configured more than once", failure.getMessage());
+	}
+
+	public static final class BoundResource {
+		@com.soklet.annotation.GET("/bound") public String bound() { return "ready"; }
 	}
 
 	private static void assertOverlap(String first, String second, Runnable build) {

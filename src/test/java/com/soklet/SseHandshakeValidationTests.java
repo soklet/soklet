@@ -67,19 +67,19 @@ class SseHandshakeValidationTests {
 		for (boolean live : List.of(false, true)) {
 			Fixture fixture = new Fixture(ResponseMarshaler.defaultInstance());
 			fixture.run(live, () -> {
-				for (String mode : List.of("json", "empty", "multiple", "comma")) {
+				for (String mode : List.of("json", "empty", "multiple", "comma", "latin1", "duplicate-charset", "empty-charset")) {
 					Outcome result = fixture.request(mode, Map.of(), null);
 					assertEquals(500, result.status, mode);
 					assertFalse(result.accepted, mode);
 				}
-				for (String mode : List.of("default", "case"))
+				for (String mode : List.of("default", "case", "quoted-charset"))
 					assertTrue(fixture.request(mode, Map.of(), null).accepted, mode);
 				Outcome denied = fixture.request("denial", Map.of(), null);
 				assertEquals(200, denied.status);
 				assertFalse(denied.accepted);
 				assertEquals("denied", denied.body);
-				await(() -> fixture.failures.size() == 5 && fixture.resource.initializers.get() == 2);
-				assertEquals(7, fixture.resource.calls.get());
+				await(() -> fixture.failures.size() == 8 && fixture.resource.initializers.get() == 3);
+				assertEquals(11, fixture.resource.calls.get());
 				for (Failure failure : fixture.failures) {
 					if (failure.path.endsWith("/denial")) {
 						assertEquals(SseConnection.HandshakeFailureReason.HANDSHAKE_REJECTED, failure.reason);
@@ -94,6 +94,118 @@ class SseHandshakeValidationTests {
 						.map(failure -> failure.getMessage() != null && failure.getMessage().contains("Content-Type")).orElse(false)));
 			});
 		}
+	}
+
+	@Test
+	void acceptedStreamUsesIdentityEncodingThroughFinalization() throws Exception {
+		for (boolean live : List.of(false, true)) {
+			Fixture fixture = new Fixture(ResponseMarshaler.defaultInstance());
+			fixture.run(live, () -> {
+				for (String mode : List.of("gzip", "empty-encoding", "multiple-encodings", "intercepted-coding")) {
+					Outcome outcome = fixture.request(mode, Map.of(), null);
+					assertEquals(500, outcome.status, mode);
+					assertFalse(outcome.accepted, mode);
+				}
+				assertTrue(fixture.request("identity", Map.of(), null).accepted);
+				await(() -> fixture.failures.size() == 4);
+				assertEquals(1, fixture.resource.initializers.get());
+				assertTrue(fixture.failures.stream().allMatch(failure -> failure.cause.getMessage().contains("Content-Encoding")));
+			});
+			Fixture processed = new Fixture(ResponseMarshaler.builder().postProcessor(response ->
+					response.getHeaders().containsKey("Content-Type") && response.getStatusCode() == 200
+							? response.copy().headers(headers -> headers.put("Content-Encoding", List.of("br"))).finish()
+							: response).build());
+			processed.run(live, () -> {
+				assertEquals(500, processed.request("default", Map.of(), null).status);
+				assertEquals(0, processed.resource.initializers.get());
+			});
+		}
+	}
+
+	@Test
+	void acceptedConnectionFramingIsFinalizedAfterPostprocessing() throws Exception {
+		for (boolean live : List.of(false, true)) {
+			Fixture fixture = new Fixture(ResponseMarshaler.builder().postProcessor(response -> response.copy().headers(headers -> {
+				if (!headers.containsKey("X-Mode")) return;
+				String mode = headers.get("X-Mode").getFirst();
+				headers.put("Keep-Alive", List.of("timeout=60"));
+				switch (mode) {
+					case "missing-connection" -> headers.remove("Connection");
+					case "post-nomination" -> headers.put("connection", List.of("keep-alive, Content-Type"));
+					default -> headers.put("connection", List.of(" KEEP-ALIVE, Close ", "keep-alive"));
+				}
+				headers.put("X-Processed", List.of("yes"));
+			}).finish()).build());
+			fixture.run(live, () -> {
+				for (String mode : List.of("missing-connection", "replace-connection")) {
+					Outcome outcome = fixture.request(mode, Map.of(), null);
+					assertTrue(outcome.accepted);
+					assertEquals(List.of("close"), outcome.headers.get("Connection"));
+					assertFalse(outcome.headers.containsKey("Keep-Alive"));
+					assertEquals(List.of("yes"), outcome.headers.get("X-Processed"));
+				}
+				for (String mode : List.of("post-nomination", "builder-nomination"))
+					assertEquals(500, fixture.request(mode, Map.of(), null).status);
+				await(() -> fixture.failures.size() == 2);
+				assertEquals(2, fixture.resource.initializers.get());
+				for (Failure failure : fixture.failures)
+					assertTrue(failure.cause.getMessage().contains("Connection"));
+			});
+		}
+	}
+
+	@Test
+	void liveAndDerivedHandshakesHonorTheDecoratorsReplayCapability() throws Exception {
+		for (boolean forwardReplaySupport : List.of(false, true)) {
+			for (boolean live : List.of(false, true)) {
+				Fixture fixture = new Fixture(ResponseMarshaler.defaultInstance(),
+						delegate -> decoratedServer(delegate, forwardReplaySupport));
+				if (!live) {
+					SimulatorConfig derived = SimulatorConfig.fromSokletConfig(fixture.config);
+					SimulatorConfig derivedAgain = SimulatorConfig.fromSokletConfig(derived.getSokletConfig());
+					assertEquals(forwardReplaySupport, derivedAgain.simulatedSseServer().supportsReplayInitialization());
+				}
+				fixture.run(live, () -> {
+					Outcome outcome = fixture.request("replay", Map.of(), null);
+					assertEquals(forwardReplaySupport, outcome.accepted);
+					if (forwardReplaySupport) {
+						assertEquals(200, outcome.status);
+						assertEquals(1, fixture.resource.initializers.get());
+					} else {
+						assertEquals(500, outcome.status);
+						await(() -> fixture.failures.size() == 1);
+						assertInstanceOf(UnsupportedOperationException.class, fixture.failures.getFirst().cause);
+						assertEquals(0, fixture.resource.initializers.get());
+					}
+					assertTrue(fixture.request("default", Map.of(), null).accepted);
+				});
+			}
+		}
+	}
+
+	private static SseServer decoratedServer(SseServer delegate, boolean forwardReplaySupport) {
+		return (SseServer) java.lang.reflect.Proxy.newProxyInstance(SseServer.class.getClassLoader(),
+				new Class<?>[]{SseServer.class}, (proxy, method, arguments) -> {
+					if (!forwardReplaySupport && method.getName().equals("supportsReplayInitialization"))
+						return java.lang.reflect.InvocationHandler.invokeDefault(proxy, method);
+					try {
+						return method.invoke(delegate, arguments);
+					} catch (java.lang.reflect.InvocationTargetException failure) {
+						throw failure.getCause();
+					}
+				});
+	}
+
+	@Test
+	void standaloneSimulatorSupportsReplay() {
+		SimulatorConfig config = SimulatorConfig.builder().sseServer()
+				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(Resource.class))).build();
+		SokletSimulator.run(config, simulator -> {
+			try (var accepted = assertInstanceOf(SseRequestResult.HandshakeAccepted.class,
+					simulator.performSseRequest(Request.fromPath(HttpMethod.GET, "/events/replay")))) {
+				assertEquals(200, accepted.getHttpRequestResult().getMarshaledResponse().getStatusCode());
+			}
+		});
 	}
 
 	@Test
@@ -167,27 +279,33 @@ class SseHandshakeValidationTests {
 	}
 
 	@Test
-	void failedAdmissionPreparationReleasesOnlyOwnedChannels(@TempDir Path directory)
-			throws Exception {
-		Path file = Files.writeString(directory.resolve("response.txt"), "custom");
-		for (boolean owned : List.of(false, true)) {
-			for (String phase : List.of("invalid-status", "runtime-post", "checked-post")) {
-				Throwable expected = phase.equals("checked-post")
-						? new Exception("checked post-process canary") : new IllegalStateException("post-process canary");
-				try (FileChannel channel = FileChannel.open(file)) {
-					ResponseMarshaler marshaler = ResponseMarshaler.builder()
-							.throwableHandler((request, failure, method) -> MarshaledResponse.withStatusCode(phase.equals("invalid-status") ? 100 : 422)
-									.body(channel, 0L, 6L, owned).build())
-							.postProcessor(response -> { if (!phase.equals("invalid-status")) throw unchecked(expected); return response; }).build();
-					Fixture fixture = new Fixture(marshaler);
-					fixture.run(false, () -> {
-						Throwable observed = assertThrows(Throwable.class,
-								() -> fixture.request("default", Map.of("Content-Length", List.of("1")), null));
-						if (!phase.equals("invalid-status")) assertSame(expected, observed);
-						else assertInstanceOf(IllegalStateException.class, observed);
-						assertEquals(!owned, channel.isOpen());
-						await(() -> fixture.failures.size() == 1);
-					});
+	void failedAdmissionPreparationReleasesOnlyOwnedChannels(@TempDir Path directory) throws Exception {
+		Path file = directory.resolve("response.txt");
+		for (boolean live : List.of(false, true)) {
+			for (boolean owned : List.of(false, true)) {
+				for (String phase : List.of("invalid-status", "runtime-post", "checked-post", "short-file")) {
+					Throwable expected = phase.equals("checked-post")
+							? new Exception("checked post-process canary") : new IllegalStateException("post-process canary");
+					Files.writeString(file, "custom");
+					try (FileChannel channel = FileChannel.open(file)) {
+						ResponseMarshaler marshaler = ResponseMarshaler.builder()
+								.throwableHandler((request, failure, method) -> MarshaledResponse.withStatusCode(phase.equals("invalid-status") ? 100 : 422)
+										.body(channel, 0L, 6L, owned).build())
+								.postProcessor(response -> {
+									if (phase.endsWith("-post")) throw unchecked(expected);
+									if (phase.equals("short-file")) {
+										try { Files.writeString(file, ""); }
+										catch (java.io.IOException failure) { throw new java.io.UncheckedIOException(failure); }
+									}
+									return response;
+								}).build();
+						Fixture fixture = new Fixture(marshaler);
+						fixture.run(live, () -> {
+							Throwable diagnostic = assertFailsafeAdmissionRejection(fixture);
+							if (phase.endsWith("-post")) assertSame(expected, diagnostic);
+							assertEquals(!owned, channel.isOpen(), phase);
+						});
+					}
 				}
 			}
 		}
@@ -196,14 +314,25 @@ class SseHandshakeValidationTests {
 	@Test
 	void failedErrorMarshalerStillReportsAdmissionRejection() throws Exception {
 		IllegalStateException expected = new IllegalStateException("error-marshaler canary");
-		Fixture fixture = new Fixture(ResponseMarshaler.builder().throwableHandler((request, failure, method) -> { throw expected; }).build());
-		fixture.run(false, () -> {
-			assertSame(expected, assertThrows(IllegalStateException.class,
-					() -> fixture.request("default", Map.of("Content-Length", List.of("1")), null)));
-			await(() -> fixture.failures.size() == 1);
-			assertEquals(SseConnection.HandshakeFailureReason.HANDSHAKE_REJECTED, fixture.failures.get(0).reason);
-			assertInstanceOf(IllegalRequestException.class, fixture.failures.get(0).cause);
-		});
+		for (boolean live : List.of(false, true)) {
+			Fixture fixture = new Fixture(ResponseMarshaler.builder().throwableHandler((request, failure, method) -> { throw expected; }).build());
+			fixture.run(live, () -> assertSame(expected, assertFailsafeAdmissionRejection(fixture)));
+		}
+	}
+
+	private static Throwable assertFailsafeAdmissionRejection(Fixture fixture) throws Exception {
+		Outcome outcome = fixture.request("default", Map.of("Content-Length", List.of("1")), null);
+		assertEquals(500, outcome.status);
+		assertEquals("HTTP 500: Internal Server Error", outcome.body);
+		assertEquals(List.of("close"), outcome.headers.get("Connection"));
+		assertFalse(outcome.accepted);
+		assertEquals(0, fixture.resource.calls.get());
+		assertEquals(0, fixture.interceptions.get());
+		await(() -> fixture.failures.size() == 1);
+		assertEquals(SseConnection.HandshakeFailureReason.HANDSHAKE_REJECTED, fixture.failures.getFirst().reason);
+		assertInstanceOf(IllegalRequestException.class, fixture.failures.getFirst().cause);
+		return fixture.logs.stream().filter(event -> event.getLogEventType() == LogEventType.SSE_SERVER_INTERNAL_ERROR)
+				.findFirst().orElseThrow().getThrowable().orElseThrow();
 	}
 
 	@SuppressWarnings("unchecked")
@@ -235,9 +364,13 @@ class SseHandshakeValidationTests {
 		private InetSocketAddress address;
 
 		private Fixture(ResponseMarshaler marshaler) {
+			this(marshaler, server -> server);
+		}
+
+		private Fixture(ResponseMarshaler marshaler, java.util.function.UnaryOperator<SseServer> decorate) {
 			this.server = (DefaultSseServer) SseServer.withPort(0).host("127.0.0.1")
 					.requestHandlerTimeout(Duration.ofSeconds(5)).build();
-			this.config = SokletConfig.withSseServer(this.server).resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(Resource.class)))
+			this.config = SokletConfig.withSseServer(decorate.apply(this.server)).resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(Resource.class)))
 					.instanceProvider(new InstanceProvider() {
 						@Override public <T> T provide(@NonNull Class<T> type) { return type.cast(resource); }
 					}).responseMarshaler(marshaler).requestInterceptor(new RequestInterceptor() {
@@ -245,6 +378,8 @@ class SseHandshakeValidationTests {
 								Function<Request, MarshaledResponse> generator, Consumer<MarshaledResponse> writer) {
 							interceptions.incrementAndGet();
 							MarshaledResponse response = generator.apply(request);
+							if (request.getPath().endsWith("/intercepted-coding"))
+								response = response.copy().headers(headers -> headers.put("Content-Encoding", List.of("gzip"))).finish();
 							writer.accept(request.getPath().endsWith("/denial")
 									? MarshaledResponse.withStatusCode(200).headers(Map.of("Content-Type", List.of("application/json")))
 											.body("denied".getBytes(StandardCharsets.UTF_8)).build() : response);
@@ -333,12 +468,25 @@ class SseHandshakeValidationTests {
 		@SseEventSource("/events/{mode}")
 		public SseHandshakeResult events(@PathParameter String mode) {
 			this.calls.incrementAndGet();
+			if (mode.equals("replay"))
+				return SseHandshakeResult.Accepted.builder()
+						.replayInitializer(null, (cursor, client) -> this.initializers.incrementAndGet()).build();
 			Map<String, List<String>> headers = switch (mode) {
+				case "missing-connection", "replace-connection", "post-nomination" -> Map.of("X-Mode", List.of(mode));
+				case "builder-nomination" -> Map.of("cOnNeCtIoN", List.of("keep-alive", "X-Private"), "X-Private", List.of("value"));
+				case "gzip" -> Map.of("content-encoding", List.of("gzip"));
+				case "empty-encoding" -> Map.of("Content-Encoding", List.of(""));
+				case "multiple-encodings" -> Map.of("Content-Encoding", List.of("identity", "identity"));
+				case "identity" -> Map.of("Content-Encoding", List.of("Identity"));
 				case "json" -> Map.of("Content-Type", List.of("application/json"));
 				case "empty" -> Map.of("Content-Type", List.of());
 				case "multiple" -> Map.of("Content-Type", List.of("text/event-stream", "text/event-stream"));
 				case "comma" -> Map.of("Content-Type", List.of("text/event-stream, text/event-stream"));
 				case "case" -> Map.of("content-type", List.of("Text/Event-Stream;charset=utf-8"));
+				case "quoted-charset" -> Map.of("Content-Type", List.of("text/event-stream; feature=\"x;charset=other\"; Charset=\"UTF-8\""));
+				case "latin1" -> Map.of("Content-Type", List.of("text/event-stream; charset=ISO-8859-1"));
+				case "duplicate-charset" -> Map.of("Content-Type", List.of("text/event-stream; charset=UTF-8; charset=UTF-8"));
+				case "empty-charset" -> Map.of("Content-Type", List.of("text/event-stream; charset="));
 				default -> Map.of();
 			};
 			return SseHandshakeResult.Accepted.builder().headers(headers)

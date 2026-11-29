@@ -33,6 +33,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static com.soklet.McpInMemoryTaskManagerTests.assertApplied;
+import static com.soklet.McpInMemoryTaskManagerTests.assertInputAccepted;
 /**
  * Real-listener coverage for durable task input and update semantics using the
  * public in-memory manager rather than a recording test double.
@@ -130,7 +132,7 @@ public class McpTaskInputUpdateRuntimeTests {
 			Map<String, McpInputRequest> firstRound = new LinkedHashMap<>();
 			firstRound.put("first", rootsRequest());
 			firstRound.put("second", rootsRequest());
-			taskManager.requestTaskInput(taskId, firstRound, "Waiting for roots");
+			assertInputAccepted(taskManager.requestTaskInput(taskId, firstRound, "Waiting for roots"));
 
 			HttpResponse<String> initial = getTask(port, "get-initial", taskId);
 			assertSuccess(initial);
@@ -178,17 +180,17 @@ public class McpTaskInputUpdateRuntimeTests {
 					taskManager.takeTaskInputResponses(taskId)
 							.find("second").orElseThrow());
 
-			taskManager.requestTaskInput(taskId,
-					Map.of("superseded", rootsRequest()), null);
-			taskManager.markTaskWorking(taskId, "Worker resumed independently");
+			assertInputAccepted(taskManager.requestTaskInput(taskId,
+					Map.of("superseded", rootsRequest()), null));
+			assertApplied(taskManager.markTaskWorking(taskId, "Worker resumed independently"));
 			assertEmptyAcknowledgement(updateTask(port, "superseded", taskId,
 					"\"superseded\":{\"action\":\"accept\"}"));
 			Assertions.assertTrue(taskManager.takeTaskInputResponses(taskId)
 					.asMap().isEmpty());
 
-			taskManager.requestTaskInput(taskId,
-					Map.of("terminal", rootsRequest()), null);
-			taskManager.cancelTask(taskId, "Canceled by worker");
+			assertInputAccepted(taskManager.requestTaskInput(taskId,
+					Map.of("terminal", rootsRequest()), null));
+			assertApplied(taskManager.cancelTask(taskId, "Canceled by worker"));
 			assertEmptyAcknowledgement(updateTask(port, "terminal", taskId,
 					"\"terminal\":{\"action\":\"accept\"}"));
 			Assertions.assertEquals(McpTaskStatus.CANCELED,
@@ -202,8 +204,8 @@ public class McpTaskInputUpdateRuntimeTests {
 			assertSuccess(undeclaredCreation);
 			String undeclaredTaskId = createdTaskId.get();
 			Assertions.assertNotEquals(taskId, undeclaredTaskId);
-			taskManager.requestTaskInput(undeclaredTaskId,
-					Map.of("undeclared", formRequest()), null);
+			assertInputAccepted(taskManager.requestTaskInput(undeclaredTaskId,
+					Map.of("undeclared", formRequest()), null));
 			HttpResponse<String> undeclared = getTask(port, "undeclared",
 					undeclaredTaskId);
 			Assertions.assertEquals(200, undeclared.statusCode(), undeclared.body());

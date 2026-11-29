@@ -21,7 +21,6 @@ import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.ThreadSafe;
 import java.lang.reflect.Type;
-import java.util.Optional;
 
 /**
  * Contract for converting objects from one type to another.
@@ -44,11 +43,11 @@ public interface ValueConverter<F, T> {
 	 * Converts {@code from} to an instance of {@code T}.
 	 *
 	 * @param from the value from which to convert. May be {@code null}
-	 * @return the {@code T} representation of {@code from}
-	 * @throws ValueConversionException if an error occurs during conversion
+	 * @return the converted value, an intentional empty result, or a rejection describing the expected format.
+	 *         Unexpected implementation failures propagate to the caller.
 	 */
 	@NonNull
-	Optional<@NonNull T> convert(@Nullable F from) throws ValueConversionException;
+	ValueConversionResult<@NonNull T> convert(@Nullable F from);
 
 	/**
 	 * The 'converting from' type.

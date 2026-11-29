@@ -198,14 +198,11 @@ public final class McpEndpoint {
 						"The 2025 tools adapter cannot serve input requests, request state, or mirrored headers for tool "
 								+ tool.getName() + versionContext(tool.getProtocolVersions()));
 			tool.getAppToolMetadata().ifPresent(metadata -> {
-				if (containsLegacyVersion(metadata.getProtocolVersions()))
-					throw new IllegalStateException(
-							"MCP Apps metadata for tool '" + tool.getName() + "' is not implemented by the 2025 adapter"
-									+ versionContext(metadata.getProtocolVersions()));
+				requireAppsVersions(metadata.getProtocolVersions(), "metadata for tool " + tool.getName());
 				if (!metadata.getVisibility().contains(McpAppToolMetadata.Visibility.MODEL)
-						&& containsLegacyVersion(tool.getProtocolVersions()))
+						&& !metadata.getProtocolVersions().containsAll(tool.getProtocolVersions()))
 					throw new IllegalStateException(
-							"App-only tools cannot be exposed by the 2025 tools-only adapter: " + tool.getName()
+							"App-only tools must enable Apps on every tool revision: " + tool.getName()
 									+ versionContext(tool.getProtocolVersions()));
 			});
 			if (tool.isTaskRequired())
@@ -240,11 +237,12 @@ public final class McpEndpoint {
 					throw new IllegalStateException(
 							"The 2025 resource adapter cannot serve input requests or request state for resource "
 									+ resource.getName() + versionContext(resource.getProtocolVersions()));
-				if (hasAppsMimeType(resource)
-						|| resource.getMetadata().getMembers().containsKey("ui"))
-					throw new IllegalStateException(
-							"MCP Apps resources are not implemented by the 2025 adapter: " + resource.getName()
-									+ versionContext(resource.getProtocolVersions()));
+				if (hasAppsMimeType(resource) || resource.getMetadata().getMembers().containsKey("ui")) {
+					requireAppsVersions(resource.getProtocolVersions(), "resource " + resource.getName());
+					if (!McpAppMetadataValidation.isUiResourceUri(resource.getUri().orElse(null)) || !hasAppsMimeType(resource))
+						throw new IllegalStateException("November MCP Apps requires an exact ui:// resource with the Apps MIME profile"
+								+ versionContext(resource.getProtocolVersions()));
+				}
 			}
 			if (resource.getAddressType() == McpResourceAddressType.URI) {
 				URI uri = resource.getUri().orElseThrow();
@@ -295,6 +293,14 @@ public final class McpEndpoint {
 							+ versionContext(skill.getProtocolVersions()));
 	}
 
+	private void requireAppsVersions(@NonNull Set<@NonNull McpProtocolVersion> versions, @NonNull String feature) {
+		if (versions.contains(McpProtocolVersion.V2025_06_18))
+			throw new IllegalStateException("MCP Apps " + feature + " cannot use 2025-06-18" + versionContext(versions));
+		if (versions.contains(McpProtocolVersion.V2025_11_25)
+				&& !this.sessionProtocolVersions.contains(McpProtocolVersion.V2025_11_25))
+			throw new IllegalStateException("MCP Apps " + feature + " requires sessions on 2025-11-25" + versionContext(versions));
+	}
+
 	private void requireModernOnly(
 			@NonNull Set<@NonNull McpProtocolVersion> protocolVersions,
 			@NonNull String feature) {
@@ -341,6 +347,19 @@ public final class McpEndpoint {
 			@NonNull List<@NonNull McpSkillGroup> skillGroups,
 			@NonNull McpSkillEndpointIndex skillIndex,
 			@Nullable McpSubscriptionConfig subscriptionConfig) {
+		this(endpoint, endpoint.toolRegistrations, endpoint.promptRegistrations, endpoint.resourceRegistrations,
+				endpoint.resourceListHandler, skillRegistrations, skillGroups, skillIndex, subscriptionConfig);
+	}
+
+	private McpEndpoint(@NonNull McpEndpoint endpoint,
+			@NonNull List<@NonNull McpToolRegistration<?>> toolRegistrations,
+			@NonNull List<@NonNull McpPromptRegistration> promptRegistrations,
+			@NonNull List<@NonNull McpResourceRegistration> resourceRegistrations,
+			@Nullable McpResourceListHandler resourceListHandler,
+			@NonNull List<@NonNull McpSkillRegistration> skillRegistrations,
+			@NonNull List<@NonNull McpSkillGroup> skillGroups,
+			@NonNull McpSkillEndpointIndex skillIndex,
+			@Nullable McpSubscriptionConfig subscriptionConfig) {
 		requireNonNull(endpoint);
 		this.path = endpoint.path;
 		this.protocolVersions = endpoint.protocolVersions;
@@ -350,16 +369,16 @@ public final class McpEndpoint {
 		this.serverInformation = endpoint.serverInformation;
 		this.serverInformationIncluded = endpoint.serverInformationIncluded;
 		this.instructions = endpoint.instructions;
-		this.toolRegistrations = endpoint.toolRegistrations;
-		this.promptRegistrations = endpoint.promptRegistrations;
-		this.resourceRegistrations = endpoint.resourceRegistrations;
+		this.toolRegistrations = toolRegistrations;
+		this.promptRegistrations = promptRegistrations;
+		this.resourceRegistrations = resourceRegistrations;
 		this.skillRegistrations = skillRegistrations;
 		this.skillGroups = skillGroups;
 		this.skillIndex = skillIndex;
 		this.skillListHandler = endpoint.skillListHandler;
 		this.skillListHandlerProtocolVersions = endpoint.skillListHandlerProtocolVersions;
 		this.skillListCachePolicy = endpoint.skillListCachePolicy;
-		this.resourceListHandler = endpoint.resourceListHandler;
+		this.resourceListHandler = resourceListHandler;
 		this.resourceListHandlerProtocolVersions = endpoint.resourceListHandlerProtocolVersions;
 		this.resourceListCachePolicy = endpoint.resourceListCachePolicy;
 		this.resourceTemplateListCachePolicy =
@@ -609,6 +628,40 @@ public final class McpEndpoint {
 	@NonNull
 	public Optional<@NonNull McpSubscriptionConfig> getSubscriptionConfig() {
 		return Optional.ofNullable(this.subscriptionConfig);
+	}
+
+	// Bind only callables published by the returned descriptor. Building typed
+	// schemas can also initialize application classes and their own registrations.
+	@NonNull
+	McpEndpoint withGeneratedReceiver(@NonNull Class<?> receiverClass) {
+		return new McpEndpoint(this,
+				this.toolRegistrations.stream().<McpToolRegistration<?>>map(
+						tool -> new McpToolRegistration<>(receiverClass, tool)).toList(),
+				this.promptRegistrations.stream().map(prompt -> new McpPromptRegistration(receiverClass, prompt)).toList(),
+				this.resourceRegistrations.stream().map(resource -> new McpResourceRegistration(receiverClass, resource)).toList(),
+				McpGeneratedHandler.bindOptional(receiverClass, this.resourceListHandler, McpGeneratedHandler.ResourceList::new),
+				this.skillRegistrations, this.skillGroups, this.skillIndex, this.subscriptionConfig);
+	}
+
+	void validateDefaultInstanceProvider() {
+		Set<Class<?>> receivers = new LinkedHashSet<>();
+		for (McpToolRegistration<?> tool : this.toolRegistrations)
+			addGeneratedReceiver(receivers, tool.getHandler());
+		for (McpPromptRegistration prompt : this.promptRegistrations) {
+			addGeneratedReceiver(receivers, prompt.getHandler());
+			prompt.getCompletionHandler().ifPresent(handler -> addGeneratedReceiver(receivers, handler));
+		}
+		for (McpResourceRegistration resource : this.resourceRegistrations) {
+			addGeneratedReceiver(receivers, resource.getHandler());
+			resource.getCompletionHandler().ifPresent(handler -> addGeneratedReceiver(receivers, handler));
+		}
+		addGeneratedReceiver(receivers, this.resourceListHandler);
+		receivers.forEach(DefaultInstanceProvider::validateInstanceClass);
+	}
+
+	private static void addGeneratedReceiver(@NonNull Set<@NonNull Class<?>> receivers, @Nullable Object handler) {
+		if (handler instanceof McpGeneratedHandler generated)
+			receivers.add(generated.receiverClass());
 	}
 
 	@NonNull

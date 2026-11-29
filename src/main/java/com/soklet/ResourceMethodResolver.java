@@ -105,6 +105,10 @@ public interface ResourceMethodResolver {
 	/**
 	 * Acquires a threadsafe {@link ResourceMethodResolver} implementation which locates <em>Resource Methods</em> by examining the provided {@code classes}.
 	 * <p>
+	 * Inherited handlers are invoked on instances of the registered class. Registering
+	 * multiple classes that expose the same route is ambiguous. Annotated handlers
+	 * must be public instance methods.
+	 * <p>
 	 * This method is guaranteed to return a new instance.
 	 *
 	 * @param classes the classes to inspect for <em>Resource Methods</em>
@@ -117,7 +121,8 @@ static ResourceMethodResolver fromClasses(@NonNull Set<@NonNull Class<?>> classe
 }
 
 	/**
-	 * Acquires a threadsafe {@link ResourceMethodResolver} implementation which locates <em>Resource Methods</em> by examining the provided {@code methods}.
+	 * Acquires a threadsafe {@link ResourceMethodResolver} implementation which locates <em>Resource Methods</em> by examining the provided {@code methods}. Annotated handlers must be public instance methods.
+	 * Explicit selection preserves the supplied method, including a compiler bridge.
 	 * <p>
 	 * This method is guaranteed to return a new instance.
 	 *

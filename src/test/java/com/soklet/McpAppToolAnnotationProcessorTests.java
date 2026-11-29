@@ -88,6 +88,30 @@ public class McpAppToolAnnotationProcessorTests {
 	}
 
 	@Test
+	void novemberEndpointCompilesAppsWhenSessionsRetainHostCapabilities() {
+		String source = """
+				package example;
+				import com.soklet.*;
+				import com.soklet.annotation.*;
+				import static com.soklet.McpProtocolVersion.V2025_11_25;
+				@McpServerEndpoint(path = "/apps", name = "apps", version = "1",
+				    protocolVersions = V2025_11_25, sessionProtocolVersions = V2025_11_25)
+				public final class NovemberApps {
+				  @McpTool(name = "catalog", protocolVersions = V2025_11_25)
+				  @McpAppTool(resourceUri = "ui://catalog/view", protocolVersions = V2025_11_25)
+				  public McpOperationResult catalog() { return McpCompleteResult.fromToolText("Catalog"); }
+
+				  @McpResource(name = "view", uri = "ui://catalog/view", protocolVersions = V2025_11_25,
+				      mimeType = "text/html;profile=mcp-app")
+				  public McpResourceOutput view() { throw new AssertionError(); }
+				}
+				""";
+		assertThat(compile("NovemberApps", source)).succeeded();
+		assertThat(compile("NovemberApps", source.replace("V2025_11_25", "V2025_06_18")))
+				.hadErrorContaining("MCP Apps cannot use 2025-06-18");
+	}
+
+	@Test
 	void generatedRegistrationsPreserveMetadataAndAllThreeHandlerKinds(
 			@TempDir Path temporaryDirectory) throws Exception {
 		try (CompiledEndpoint compiled = compileEndpoint(temporaryDirectory,

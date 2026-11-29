@@ -93,8 +93,8 @@ public class McpToolSchemaProfileOfficialSuiteTests {
 					selection.file());
 		}
 
-		Assertions.assertEquals(133, groupCount);
-		Assertions.assertEquals(500, caseCount);
+		Assertions.assertEquals(145, groupCount);
+		Assertions.assertEquals(538, caseCount);
 		Assertions.assertEquals(suite.expectedSelectedGroupCount(), groupCount);
 		Assertions.assertEquals(suite.expectedSelectedCaseCount(), caseCount);
 		// Bounded path-stack traversal avoids the former per-child ancestor copies.
@@ -137,7 +137,7 @@ public class McpToolSchemaProfileOfficialSuiteTests {
 			}
 		}
 
-		Assertions.assertEquals(56, rejectedGroupCount);
+		Assertions.assertEquals(52, rejectedGroupCount);
 		Assertions.assertEquals(suite.expectedRejectedGroupCount(),
 				rejectedGroupCount);
 	}

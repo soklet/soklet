@@ -163,6 +163,10 @@ class Round16RequestResolverRegressionTests {
 				  public static class Covariant implements ResultFactory<String> {
 				    @GET("/covariant") public String get() { return "covariant"; }
 				  }
+				  public static class Captures {
+				    @GET("/widgets/{tenant}/{id}") @GET("/other/{id}/{rest*}")
+				    public String widget(@PathParameter(name="id") String id) { return id; }
+				  }
 				  public static void main(String[] args) throws Exception {
 				    ClassLoader parent=Thread.currentThread().getContextClassLoader();
 				    try(URLClassLoader loader=new URLClassLoader(new URL[]{URI.create(args[0]).toURL()},parent) {
@@ -172,17 +176,21 @@ class Round16RequestResolverRegressionTests {
 				    }) {
 				      Thread.currentThread().setContextClassLoader(loader);
 				      var indexed=ResourceMethodResolver.fromClasspathIntrospection();
-				      var reflected=ResourceMethodResolver.fromClasses(Set.of(Resource.class,Covariant.class));
-				      if(indexed.getResourceMethods().size()!=2 || !indexed.getResourceMethods().equals(reflected.getResourceMethods()))
+				      var reflected=ResourceMethodResolver.fromClasses(Set.of(Resource.class,Covariant.class,Captures.class));
+				      if(indexed.getResourceMethods().size()!=4 || !indexed.getResourceMethods().equals(reflected.getResourceMethods()))
 				        throw new AssertionError("Indexed and reflective routes differ");
 				      if(reflected.getResourceMethods().stream().anyMatch(route->route.getMethod().isBridge()))
 				        throw new AssertionError("Compiler bridge registered as an automatic route");
-				      for(var resolver:List.of(indexed,reflected))
+				      var explicit=ResourceMethodResolver.fromMethods(Set.of(Resource.class.getMethod("handle",String.class),
+				          Covariant.class.getMethod("get"),Captures.class.getMethod("widget",String.class)));
+				      for(var resolver:List.of(indexed,reflected,explicit))
 				        SokletSimulator.run(SimulatorConfig.builder().httpServer().resourceMethodResolver(resolver).build(), simulator -> {
-				          for(String path:List.of("/generic?value=hello","/covariant")) {
+				          var examples=Map.of("/generic?value=hello","hello","/covariant","covariant",
+				              "/widgets/acme/first","first","/other/second/a/b","second");
+				          for(String path:examples.keySet()) {
 				            var response=simulator.performHttpRequest(Request.fromRawUrl(HttpMethod.GET,path)).getMarshaledResponse();
 				            String body=new String(((MarshaledResponseBody.Bytes)response.getBody().orElseThrow()).getBytes(),java.nio.charset.StandardCharsets.UTF_8);
-				            if(response.getStatusCode()!=200 || !body.equals(path.startsWith("/generic")?"hello":"covariant"))
+				            if(response.getStatusCode()!=200 || !body.equals(examples.get(path)))
 				              throw new AssertionError("Unexpected generic response");
 				          }
 				        });

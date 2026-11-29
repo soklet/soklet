@@ -108,7 +108,9 @@ public final class SimulatorConfig {
 	 * rotation or localization invalidation, are deliberately not copied.
 	 * HTTP and SSE streaming lifecycle capacity, callback concurrency, and cleanup
 	 * timeout are copied from Soklet's built-in servers. The SSE connection queue
-	 * capacity is also copied. Custom transports use the simulator's defaults.
+	 * capacity is also copied. Custom transports use the simulator's defaults for
+	 * these settings. SSE replay support follows the configured transport's
+	 * advertised {@link SseServer#supportsReplayInitialization()} capability.
 	 *
 	 * @param sokletConfig source application configuration
 	 * @return a fresh, transport-isolated simulator-configuration builder

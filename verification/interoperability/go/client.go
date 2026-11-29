@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"slices"
@@ -10,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -60,6 +64,7 @@ func main() {
 		"test_error_handling",
 		"test_image_content",
 		"test_multiple_content_types",
+		"test_returned_protocol_error",
 		"test_simple_text",
 		"test_tool_with_progress",
 	}
@@ -83,6 +88,17 @@ func main() {
 	text, ok := result.Content[0].(*mcp.TextContent)
 	if !ok || text.Text != "This is a simple text response for testing." {
 		panic("tool returned unexpected text")
+	}
+	_, err = session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "test_returned_protocol_error", Arguments: map[string]any{},
+	})
+	var rpcError *jsonrpc.Error
+	if !errors.As(err, &rpcError) || rpcError.Code != 3001 || rpcError.Message != "Roundtrip rejected" {
+		panic(fmt.Sprintf("unexpected returned protocol error: %v", err))
+	}
+	var data map[string]string
+	if err := json.Unmarshal(rpcError.Data, &data); err != nil || !maps.Equal(data, map[string]string{"kind": "expected"}) {
+		panic(fmt.Sprintf("unexpected returned protocol error data: %s", rpcError.Data))
 	}
 	fmt.Printf("SOKLET_INTEROP_PASS %s go\n", protocolVersion)
 }

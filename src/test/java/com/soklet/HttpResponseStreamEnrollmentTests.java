@@ -10,7 +10,6 @@ import com.soklet.annotation.GET;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -184,9 +183,7 @@ class HttpResponseStreamEnrollmentTests {
 	@Test
 	@Timeout(90)
 	void copyingRequestDecoratorPreservesDispatchAndHandleIdentityThroughStreamLifecycle() throws Exception {
-		int port;
-		try (ServerSocket reserved = new ServerSocket(0)) { port = reserved.getLocalPort(); }
-		HttpServer delegate = HttpServer.withPort(port).host("127.0.0.1").build();
+		HttpServer delegate = HttpServer.withPort(0).host("127.0.0.1").build();
 		AtomicReference<Request> transportRequest = new AtomicReference<>();
 		AtomicReference<Request> dispatchRequest = new AtomicReference<>();
 		HttpServer decorator = new HttpServer() {
@@ -253,6 +250,7 @@ class HttpResponseStreamEnrollmentTests {
 			order.add("producer"); stream.write("payload".getBytes(StandardCharsets.US_ASCII));
 		});
 		Soklet.run(config(decorator, collector, observer, resource), () -> {
+			int port = delegate.getBoundAddress().orElseThrow().getPort();
 			String wire = exchange(port, "GET", "HTTP/1.1");
 			assertTrue(wire.startsWith("HTTP/1.1 200"), wire); assertTrue(wire.contains("payload"), wire);
 			assertTrue(handlingFinished.await(5, TimeUnit.SECONDS)); assertTrue(terminated.await(5, TimeUnit.SECONDS));
@@ -279,9 +277,7 @@ class HttpResponseStreamEnrollmentTests {
 	@Test
 	@Timeout(90)
 	void copyingRequestDecoratorRetainsDispatchIdentityWhenHttp10RejectsStreamWithoutPreparation() throws Exception {
-		int port;
-		try (ServerSocket reserved = new ServerSocket(0)) { port = reserved.getLocalPort(); }
-		HttpServer delegate = HttpServer.withPort(port).host("127.0.0.1").build();
+		HttpServer delegate = HttpServer.withPort(0).host("127.0.0.1").build();
 		AtomicReference<Request> transportRequest = new AtomicReference<>();
 		AtomicReference<Request> dispatchRequest = new AtomicReference<>();
 		HttpServer decorator = new HttpServer() {
@@ -322,6 +318,7 @@ class HttpResponseStreamEnrollmentTests {
 		};
 		Soklet.run(config(decorator, collector, observer,
 				new Resource(stream -> producers.incrementAndGet())), () -> {
+			int port = delegate.getBoundAddress().orElseThrow().getPort();
 			String wire = exchange(port, "GET", "HTTP/1.0"); assertTrue(wire.startsWith("HTTP/1.0 505"), wire);
 			assertTrue(handlingFinished.await(5, TimeUnit.SECONDS)); assertTrue(terminated.await(5, TimeUnit.SECONDS));
 			assertNotSame(transportRequest.get(), dispatchRequest.get()); assertNotNull(dispatchRequest.get());
@@ -391,8 +388,6 @@ class HttpResponseStreamEnrollmentTests {
 
 	@Test
 	void headAndHttp10ReplacementNeverPrepareOrRunProducer() throws Exception {
-		int port;
-		try (ServerSocket reserved = new ServerSocket(0)) { port = reserved.getLocalPort(); }
 		DefaultMetricsCollector collector = DefaultMetricsCollector.defaultInstance();
 		AtomicInteger prepared = new AtomicInteger();
 		AtomicInteger producers = new AtomicInteger();
@@ -403,8 +398,10 @@ class HttpResponseStreamEnrollmentTests {
 			@Override public void didFinishRequestHandling(ServerType type, Request request, ResourceMethod method,
 					MarshaledResponse response, Duration duration, List<Throwable> throwables) { finished.countDown(); }
 		};
-		Soklet.run(config(HttpServer.withPort(port).host("127.0.0.1").build(), collector,
+		HttpServer server = HttpServer.withPort(0).host("127.0.0.1").build();
+		Soklet.run(config(server, collector,
 				observer, new Resource(stream -> producers.incrementAndGet())), () -> {
+			int port = server.getBoundAddress().orElseThrow().getPort();
 			assertTrue(exchange(port, "HEAD", "HTTP/1.1").startsWith("HTTP/1.1 200"));
 			assertTrue(exchange(port, "GET", "HTTP/1.0").startsWith("HTTP/1.0 505"));
 			assertTrue(finished.await(5, TimeUnit.SECONDS));

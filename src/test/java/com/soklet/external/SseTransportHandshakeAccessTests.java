@@ -99,6 +99,7 @@ class SseTransportHandshakeAccessTests {
 		Soklet.run(fixture.config, () -> {
 			HttpRequestResult result = fixture.request("/events");
 			assertSame(rejected, result.getSseHandshakeResult().orElseThrow());
+			assertTrue(result.getSseRequestHandlingFailure().isEmpty());
 			assertSame(response, result.getResponse().orElseThrow());
 			assertEquals(403, result.getMarshaledResponse().getStatusCode());
 		});
@@ -124,6 +125,17 @@ class SseTransportHandshakeAccessTests {
 			HttpRequestResult result = fixture.request("/missing");
 			assertEquals(404, result.getMarshaledResponse().getStatusCode());
 			assertTrue(result.getSseHandshakeResult().isEmpty());
+		});
+	}
+
+	@Test
+	void handlerFailureIsReadableByCustomTransportsAndSurvivesCopying() {
+		Fixture fixture = new Fixture(SseHandshakeResult.accept());
+		Soklet.run(fixture.config, () -> {
+			HttpRequestResult result = fixture.request("/failure");
+			assertTrue(result.getSseHandshakeResult().isEmpty());
+			assertSame(fixture.resource.failure, result.getSseRequestHandlingFailure().orElseThrow());
+			assertSame(fixture.resource.failure, result.copy().finish().getSseRequestHandlingFailure().orElseThrow());
 		});
 	}
 
@@ -206,6 +218,8 @@ class SseTransportHandshakeAccessTests {
 	public static final class Resource {
 		private final SseHandshakeResult handshake;
 		final AtomicInteger calls = new AtomicInteger();
+		final IOException failure = new IOException("SSE handler failed");
+		@SseEventSource("/failure") public SseHandshakeResult fail() throws IOException { throw this.failure; }
 		Resource(SseHandshakeResult handshake) { this.handshake = handshake; }
 		@SseEventSource("/events") public SseHandshakeResult events() { this.calls.incrementAndGet(); return this.handshake; }
 	}

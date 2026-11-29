@@ -22,13 +22,16 @@ import javax.annotation.concurrent.ThreadSafe;
 
 /**
  * Programmatic handler for a tool that always completes with a structured
- * Java result.
+ * Java or JSON result.
  *
  * <p>Soklet derives the output schema and intrinsic conversion plan from the
  * result type declared by {@link McpToolRegistration.ArgumentTypeStage#argumentAndOutputTypes(
  * Class, Class)}. A bare {@link String} result type is rejected; return prose
  * through an advanced {@link McpToolHandler} and
  * {@link McpCompleteResult#fromToolText(String)} instead.
+ *
+ * <p>For {@link McpToolRegistration.ArgumentTypeStage#inputAndOutputSchemas(McpJsonObject, McpJsonObject)},
+ * the handler returns an immutable {@link McpJsonValue} satisfying the declared output schema.</p>
  *
  * <p>For an operation that creates a durable task while retaining its eventual
  * typed output contract, use

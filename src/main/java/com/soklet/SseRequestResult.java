@@ -24,6 +24,7 @@ import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.ThreadSafe;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -34,7 +35,7 @@ import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 /**
- * Sealed interface used by {@link Simulator#performSseRequest(Request)} during integration tests, which encapsulates the 3 logical outcomes for SSE connections: accepted handshake, rejected handshake, and general request failure.
+ * Sealed interface used by {@link Simulator#performSseRequest(Request)} during integration tests, which describes the accepted stream, termination during establishment, rejection, or request failure.
  * <p>
  * See <a href="https://www.soklet.com/docs/testing#integration-testing">https://www.soklet.com/docs/testing#integration-testing</a> for detailed documentation.
  *
@@ -44,13 +45,15 @@ import static java.util.Objects.requireNonNull;
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  */
 @ThreadSafe
-public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccepted, SseRequestResult.HandshakeRejected, SseRequestResult.RequestFailed {
+public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccepted, SseRequestResult.TerminatedDuringEstablishment, SseRequestResult.HandshakeRejected, SseRequestResult.RequestFailed {
 	/**
 	 * Represents the result of an SSE accepted handshake when simulated by {@link Simulator#performSseRequest(Request)}.
 	 * If the application terminates the stream during establishment, this result is returned with the connection
 	 * already closed. The accepted response remains available, and consumer registration fails.
 	 * <p>
-	 * The {@link #registerEventConsumer(Consumer)} and {@link #registerCommentConsumer(Consumer)} methods can be used to "listen" for Server-Sent Events and Comments, respectively.
+	 * Use {@link #registerConsumers(Consumer, Consumer)} to observe events and comments in their delivery order.
+	 * {@link #registerEventConsumer(Consumer)} and {@link #registerCommentConsumer(Consumer)} register
+	 * independent listeners, each ordered within its own payload type.
 	 * <p>
 	 * Before the first consumer registers, initializer and broadcast payloads are captured up to one combined
 	 * {@link SseServer.Builder#connectionQueueCapacity(Integer) connection queue capacity}. The first registration
@@ -85,6 +88,8 @@ public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccep
 		private final @NonNull Object lock = new Object();
 		private final @NonNull Channel<@NonNull SseEvent> events = new Channel<>();
 		private final @NonNull Channel<@NonNull SseComment> comments = new Channel<>();
+		private final @NonNull DeliveryQueue stream = new DeliveryQueue();
+		private @Nullable ArrayDeque<@NonNull Pending<?>> heldBroadcasts;
 		private final @NonNull ManagedSseLifecycle lifecycle;
 		private final @NonNull MockSseUnicaster unicaster;
 		private final StreamLifecycleCoordinator.@NonNull Reservation reservation;
@@ -92,7 +97,9 @@ public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccep
 		private final @NonNull CountDownLatch establishmentFinished = new CountDownLatch(1);
 		private boolean establishmentEntered;
 		private boolean active;
+		private @Nullable SseReplayOverflowException replayOverflow;
 		private boolean reading;
+		private boolean jointConsumers;
 		private int capturedPayloadCount;
 		private int pendingDeliveryCount;
 
@@ -128,7 +135,8 @@ public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccep
 			this.establishmentFinished.countDown();
 		}
 
-		void initializeAfterAcceptance(@NonNull Runnable replay) throws Exception {
+		@NonNull
+		SseRequestResult initializeAfterAcceptance(@NonNull Runnable replay) throws Exception {
 			try (var establishmentWork = this.lifecycle.retainWork()) {
 				// Replay after request handling releases its interceptor/transaction scope.
 				this.reservation.runProviderCallback(replay);
@@ -136,26 +144,54 @@ public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccep
 				notifyWillEstablish();
 				try {
 					SseClientInitializer initializer = this.sseHandshakeResult.getClientInitializer().orElse(null);
+					if (this.sseHandshakeResult.isReplayEnabled()) {
+						this.lifecycle.runIfOpen(() -> {
+							synchronized (this.lock) {
+								this.heldBroadcasts = new ArrayDeque<>();
+								registerConnection();
+							}
+						});
+					}
 					if (this.lifecycle.isOpen() && initializer != null)
 						runInitializer(initializer);
-					this.lifecycle.runIfOpen(() -> {
-						synchronized (this.lock) {
-							this.server.registerConnection(this, this.request.getResourcePath());
-							this.active = true;
-						}
-					});
+					try {
+						this.lifecycle.runIfOpen(() -> {
+							synchronized (this.lock) {
+								if (this.replayOverflow != null)
+									throw this.replayOverflow;
+								if (this.active) {
+									this.stream.pending.addAll(requireNonNull(this.heldBroadcasts));
+									this.heldBroadcasts = null;
+								} else {
+									registerConnection();
+								}
+							}
+						});
+					} catch (SseReplayOverflowException overflow) {
+						// A concurrent broadcast marked the replay queue full just before activation.
+						this.lifecycle.terminate(StreamTerminationReason.BACKPRESSURE, overflow);
+					}
 				} finally {
 					notifyDidEstablish();
 				}
 			} catch (Exception | Error failure) {
 				if (this.reservation.reason().orElse(null) != StreamTerminationReason.APPLICATION_CANCELED)
 					throw failure;
-				// Cancellation won. Keep the accepted response and its original termination reason.
 			} finally {
 				this.establishmentFinished.countDown();
 			}
-			if (!this.lifecycle.isOpen() && this.reservation.reason().orElse(null) != StreamTerminationReason.APPLICATION_CANCELED)
-				throw new IllegalStateException("The simulated SSE connection terminated during establishment");
+			StreamTermination termination = this.lifecycle.termination().orElse(null);
+			if (termination == null || termination.getReason() == StreamTerminationReason.APPLICATION_CANCELED)
+				return this;
+			if (termination.getReason() == StreamTerminationReason.BACKPRESSURE || termination.getReason() == StreamTerminationReason.SERVER_STOPPING)
+				return new TerminatedDuringEstablishment(this.sseHandshakeResult, this.requestResult, termination);
+			throw new IllegalStateException("The simulated SSE connection terminated during establishment");
+		}
+
+		// Called with the lifecycle open and this.lock held.
+		private void registerConnection() {
+			this.server.registerConnection(this, this.request.getResourcePath());
+			this.active = true;
 		}
 
 		private void runInitializer(@NonNull SseClientInitializer initializer) throws Exception {
@@ -267,6 +303,34 @@ public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccep
 			register(this.comments, requireNonNull(commentConsumer));
 		}
 
+		/**
+		 * Starts reading events and comments together. Both consumers are installed before the first callback.
+		 * Captured and subsequent payloads are delivered serially in stream order, including historical replay
+		 * before broadcasts retained during initialization.
+		 *
+		 * @param eventConsumer receives events
+		 * @param commentConsumer receives comments
+		 * @throws IllegalStateException if reading has already started or the connection has terminated
+		 */
+		public void registerConsumers(@NonNull Consumer<@NonNull SseEvent> eventConsumer,
+				@NonNull Consumer<@NonNull SseComment> commentConsumer) {
+			requireNonNull(eventConsumer);
+			requireNonNull(commentConsumer);
+			boolean drain = this.lifecycle.whileOpen(() -> {
+				synchronized (this.lock) {
+					if (this.reading)
+						throw new IllegalStateException("This simulated SSE connection already has a consumer");
+					this.events.consumer = eventConsumer;
+					this.comments.consumer = commentConsumer;
+					this.reading = true;
+					this.jointConsumers = true;
+					return this.stream.claimDrain();
+				}
+			});
+			if (drain)
+				drain(this.stream);
+		}
+
 		private <T> void register(@NonNull Channel<T> channel, @NonNull Consumer<T> consumer) {
 			boolean drain = this.lifecycle.whileOpen(() -> {
 				synchronized (this.lock) {
@@ -274,11 +338,18 @@ public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccep
 						throw new IllegalStateException("This simulated SSE connection already has a consumer of this type");
 					channel.consumer = consumer;
 					this.reading = true;
-					return claimDrain(channel);
+					// Leave the other type's pre-reading capture for its own later registration.
+					this.stream.pending.removeIf(pending -> {
+						if (pending.channel != channel)
+							return false;
+						channel.deliveries.pending.addLast(pending);
+						return true;
+					});
+					return channel.deliveries.claimDrain();
 				}
 			});
 			if (drain)
-				drain(channel);
+				drain(channel.deliveries);
 		}
 
 		@NonNull
@@ -311,60 +382,61 @@ public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccep
 
 		private <T> void enqueue(@NonNull Channel<T> channel, T payload, boolean broadcast) {
 			requireNonNull(payload);
-			boolean drain;
+			DeliveryQueue toDrain;
 			try {
-				drain = this.lifecycle.whileOpen(() -> {
+				toDrain = this.lifecycle.whileOpen(() -> {
 					synchronized (this.lock) {
 						// A reading client consumes one stream, even when the test only observes one payload type.
 						if (this.reading && channel.consumer == null)
-							return false;
+							return null;
 						boolean capturedBeforeReading = !this.reading;
 						int pendingCount = capturedBeforeReading ? this.capturedPayloadCount : this.pendingDeliveryCount;
-						if (pendingCount >= this.server.connectionQueueCapacity)
-							throw new QueueCapacityExceededException();
-						channel.pending.addLast(new Pending<>(payload, broadcast, capturedBeforeReading));
+						if (this.replayOverflow != null)
+							throw this.replayOverflow;
+						if (pendingCount >= this.server.connectionQueueCapacity) {
+							if (this.heldBroadcasts == null)
+								throw new QueueCapacityExceededException();
+							this.replayOverflow = new SseReplayOverflowException();
+							throw this.replayOverflow;
+						}
+						DeliveryQueue deliveries = capturedBeforeReading || this.jointConsumers ? this.stream : channel.deliveries;
+						var queue = broadcast && this.heldBroadcasts != null ? this.heldBroadcasts : deliveries.pending;
+						queue.addLast(new Pending<>(channel, payload, broadcast, capturedBeforeReading));
 						if (capturedBeforeReading)
 							this.capturedPayloadCount++;
 						else
 							this.pendingDeliveryCount++;
-						return claimDrain(channel);
+						return this.reading && deliveries.claimDrain() ? deliveries : null;
 					}
 				});
-			} catch (QueueCapacityExceededException overflow) {
+			} catch (QueueCapacityExceededException | SseReplayOverflowException overflow) {
 				this.lifecycle.terminate(StreamTerminationReason.BACKPRESSURE, overflow);
 				throw overflow;
 			}
-			if (drain)
-				drain(channel);
+			if (toDrain != null)
+				drain(toDrain);
 		}
 
-		private <T> boolean claimDrain(@NonNull Channel<T> channel) {
-			if (channel.draining || channel.consumer == null || channel.pending.isEmpty())
-				return false;
-			channel.draining = true;
-			return true;
-		}
-
-		private <T> void drain(@NonNull Channel<T> channel) {
+		private void drain(@NonNull DeliveryQueue queue) {
 			StreamLifecycleCoordinator.Reservation.Work work = this.lifecycle.retainWork();
 			if (work == null)
 				return;
 			try (work) {
 				for (;;) {
-					Delivery<T> delivery;
+					Delivery<?> delivery;
 					try {
 						delivery = this.lifecycle.whileOpen(() -> {
 							synchronized (this.lock) {
-								if (channel.consumer == null || channel.pending.isEmpty()) {
-									channel.draining = false;
+								Pending<?> pending = queue.pending.pollFirst();
+								if (pending == null) {
+									queue.draining = false;
 									return null;
 								}
-								Pending<T> pending = channel.pending.removeFirst();
 								if (pending.capturedBeforeReading)
 									this.capturedPayloadCount--;
 								else
 									this.pendingDeliveryCount--;
-								return new Delivery<>(channel.consumer, pending.payload, pending.broadcast);
+								return pending.delivery();
 							}
 						});
 					} catch (IllegalStateException terminated) {
@@ -373,7 +445,7 @@ public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccep
 					if (delivery == null || !this.lifecycle.isOpen())
 						return;
 					try {
-						delivery.consumer.accept(delivery.payload);
+						delivery.accept();
 					} catch (Throwable failure) {
 						handleConsumerError(failure, delivery.broadcast);
 					}
@@ -386,6 +458,8 @@ public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccep
 			synchronized (this.lock) {
 				this.events.clear();
 				this.comments.clear();
+				this.stream.pending.clear();
+				this.heldBroadcasts = null;
 				this.capturedPayloadCount = 0;
 				this.pendingDeliveryCount = 0;
 				if (this.active) {
@@ -424,18 +498,66 @@ public sealed interface SseRequestResult permits SseRequestResult.HandshakeAccep
 		}
 
 		private static final class Channel<T> {
-			private final java.util.@NonNull ArrayDeque<@NonNull Pending<T>> pending = new java.util.ArrayDeque<>();
+			private final @NonNull DeliveryQueue deliveries = new DeliveryQueue();
 			private @Nullable Consumer<T> consumer;
-			private boolean draining;
-			private void clear() { this.pending.clear(); this.consumer = null; this.draining = false; }
+			private void clear() {
+				this.deliveries.pending.clear();
+				this.consumer = null;
+			}
 		}
 
-		private record Pending<T>(T payload, boolean broadcast, boolean capturedBeforeReading) {}
-		private record Delivery<T>(@NonNull Consumer<T> consumer, T payload, boolean broadcast) {}
+		private static final class DeliveryQueue {
+			private final @NonNull ArrayDeque<@NonNull Pending<?>> pending = new ArrayDeque<>();
+			private boolean draining;
+
+			private boolean claimDrain() {
+				if (this.draining || this.pending.isEmpty())
+					return false;
+				this.draining = true;
+				return true;
+			}
+		}
+
+		private record Pending<T>(@NonNull Channel<T> channel, T payload, boolean broadcast, boolean capturedBeforeReading) {
+			private @NonNull Delivery<T> delivery() {
+				return new Delivery<>(requireNonNull(this.channel.consumer), this.payload, this.broadcast);
+			}
+		}
+		private record Delivery<T>(@NonNull Consumer<T> consumer, T payload, boolean broadcast) {
+			private void accept() { this.consumer.accept(this.payload); }
+		}
 		private static final class QueueCapacityExceededException extends IllegalStateException {
 			private QueueCapacityExceededException() { super("The simulated SSE connection queue is full"); }
 		}
 	}
+	/**
+	 * An accepted handshake whose connection encountered backpressure or server shutdown during
+	 * establishment. Its HTTP response and the termination observed by lifecycle callbacks are
+	 * available even though the simulated client cannot register consumers.
+	 */
+	@ThreadSafe
+	final class TerminatedDuringEstablishment implements SseRequestResult {
+		private final SseHandshakeResult.@NonNull Accepted sseHandshakeResult;
+		private final @NonNull HttpRequestResult requestResult;
+		private final @NonNull StreamTermination streamTermination;
+
+		TerminatedDuringEstablishment(SseHandshakeResult.@NonNull Accepted sseHandshakeResult,
+				@NonNull HttpRequestResult requestResult, @NonNull StreamTermination streamTermination) {
+			this.sseHandshakeResult = requireNonNull(sseHandshakeResult);
+			this.requestResult = requireNonNull(requestResult);
+			this.streamTermination = requireNonNull(streamTermination);
+		}
+
+		/** @return the logical acceptance supplied by the Event Source Method */
+		public SseHandshakeResult.@NonNull Accepted getSseHandshakeResult() { return this.sseHandshakeResult; }
+
+		/** @return the accepted HTTP response written before stream termination */
+		public @NonNull HttpRequestResult getHttpRequestResult() { return this.requestResult; }
+
+		/** @return the original termination supplied to stream observers and metrics collectors */
+		public @NonNull StreamTermination getStreamTermination() { return this.streamTermination; }
+	}
+
 	/**
 	 * Represents the result of an SSE rejected handshake (explicit rejection; connection closed) when simulated by {@link Simulator#performSseRequest(Request)}.
 	 * <p>

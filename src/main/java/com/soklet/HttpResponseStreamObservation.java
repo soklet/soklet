@@ -19,11 +19,12 @@ package com.soklet;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
-/** Internal, constant-size ordering record for one HTTP dispatch. */
+/** Internal, constant-size transport observation for one HTTP request or SSE handshake. */
 @javax.annotation.concurrent.ThreadSafe
 final class HttpResponseStreamObservation {
 	@NonNull
@@ -36,6 +37,8 @@ final class HttpResponseStreamObservation {
 	private volatile StreamingResponseHandle preparedHandle;
 	private volatile long establishedNanos;
 	private volatile boolean streaming;
+	private volatile long encodedFiniteBodySize = -1;
+	private volatile @Nullable MarshaledResponse writtenSseHandshake;
 
 	HttpResponseStreamObservation(@NonNull Request request, long processingStartedNanos) {
 		this.request = java.util.Objects.requireNonNull(request);
@@ -45,6 +48,26 @@ final class HttpResponseStreamObservation {
 	/** The original framework dispatch identity, before interceptor replacement. */
 	@NonNull
 	Request getRequest() { return this.request; }
+
+	void recordWrittenSseHandshake(@NonNull MarshaledResponse response) {
+		this.writtenSseHandshake = response;
+	}
+
+	@Nullable MarshaledResponse getWrittenSseHandshake() { return this.writtenSseHandshake; }
+
+	void recordFiniteHandoff(@NonNull HttpMethod wireMethod, long bodySize) {
+		this.encodedFiniteBodySize = wireMethod == HttpMethod.HEAD ? 0L : bodySize;
+	}
+
+	void finishRequestMetrics(@NonNull MetricsCollector collector, @NonNull ServerType serverType,
+			@Nullable ResourceMethod resourceMethod, @NonNull MarshaledResponse response,
+			@NonNull Duration duration, @NonNull List<@NonNull Throwable> throwables) {
+		long encodedSize = this.encodedFiniteBodySize;
+		if (encodedSize >= 0)
+			collector.didFinishFiniteHttpRequestHandling(this.request, resourceMethod, response, duration, throwables, encodedSize);
+		else
+			collector.didFinishRequestHandling(serverType, this.request, resourceMethod, response, duration, throwables);
+	}
 
 	void prepare(@NonNull StreamingResponseHandle handle, long establishedNanos, @Nullable MetricsCollector metricsCollector,
 			@NonNull LifecycleObserver lifecycleObserver, @NonNull Consumer<@NonNull LogEvent> log) {

@@ -54,7 +54,9 @@ import static java.util.Objects.requireNonNull;
  * A {@code null} return or an interceptor-authored exception fails closed
  * without exposing exception-derived data. The continuation exposes a
  * handler's intentional {@link McpJsonRpcException} as the original object.
- * An interceptor may inspect and rethrow that same object to preserve the
+ * Handlers returning {@link McpProtocolErrorResult} can be intercepted in the same way by
+ * forwarding the exact result from this continuation.
+ * An interceptor may inspect and rethrow that same exception to preserve the
  * handler error, or return a method-compatible recovery result. Replacing or
  * wrapping the exception, or throwing one retained from an earlier invocation,
  * is an interception failure and does not expose its error to the client.

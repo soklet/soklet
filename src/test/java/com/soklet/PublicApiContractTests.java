@@ -79,7 +79,6 @@ class PublicApiContractTests {
 			"com.soklet.converter.AbstractValueConverter",
 			"com.soklet.converter.FromStringValueConverter",
 			"com.soklet.converter.TypeReference",
-			"com.soklet.converter.ValueConversionException",
 			"com.soklet.exception.BadRequestException");
 
 	@Test

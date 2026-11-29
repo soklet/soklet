@@ -118,25 +118,24 @@ public final class McpResourceRegistration {
 	 * Begins a staged URI-template resource registration.
 	 *
 	 * <p>This method performs inexpensive local validation. Construction of the
-	 * enclosing {@link McpServer} performs complete RFC 6570 Level 1 parsing and
+	 * enclosing {@link McpServer} performs bounded RFC 6570 parsing and
 	 * route validation, including the template-size, variable-name,
 	 * variable-count, and overlap-work limits documented in the MCP guide. It
 	 * also enforces the limit of 256 URI templates per endpoint at server
 	 * construction. IPv6 zone identifiers are excluded from the RFC 3986 URI
 	 * contract, including identifiers containing template variables.
 	 *
-	 * <p>Level 1 simple variables do not consume a raw slash. For example,
-	 * {@code file:///{path}} matches {@code file:///src%2Fmain.rs} with variable
-	 * value {@code src/main.rs}, but does not match {@code file:///src/main.rs}.
-	 * Captured values are UTF-8 percent-decoded exactly once; {@code %252F}
-	 * becomes the literal string {@code %2F}. Reserved expansion
-	 * ({@code {+path}}), explode and prefix modifiers are unsupported.
+	 * <p>A simple {@code {path}} captures one value with reserved characters
+	 * percent-encoded. A terminal reserved {@code {+path}} can capture an entire
+	 * tree path including raw slashes. A terminal query expression such as
+	 * {@code {?q,limit}} matches optional scalar fields in declaration order.
+	 * Captured values are UTF-8 percent-decoded once. An omitted query field has
+	 * no entry in {@link McpResourceReadContext#getUriTemplateVariables()}.
 	 *
 	 * <p>Neither validation step authorizes expanded URIs or establishes that
 	 * their scheme is safe for the application's delivery intent.
 	 *
-	 * @param uriTemplate nonblank URI template containing simple
-	 * {@code {variable}} expressions
+	 * @param uriTemplate nonblank URI template with at least one supported variable expression
 	 * @param name nonblank resource name
 	 * @param protocolVersions nonempty exact revisions serving this resource
 	 * @return required-handler stage
@@ -172,6 +171,29 @@ public final class McpResourceRegistration {
 		this.handler = state.handler;
 		this.completionHandler = state.completionHandler;
 		this.completionProtocolVersions = state.completionProtocolVersions;
+	}
+
+	McpResourceRegistration(@NonNull Class<?> receiverClass, @NonNull McpResourceRegistration source) {
+		this.addressType = source.addressType;
+		this.uri = source.uri;
+		this.uriTemplate = source.uriTemplate;
+		this.name = source.name;
+		this.protocolVersions = source.protocolVersions;
+		this.title = source.title;
+		this.description = source.description;
+		this.mimeType = source.mimeType;
+		this.icons = source.icons;
+		this.annotations = source.annotations;
+		this.sizeInBytes = source.sizeInBytes;
+		this.cachePolicy = source.cachePolicy;
+		this.inputRequestDeclarations = source.inputRequestDeclarations;
+		this.requestStateMode = source.requestStateMode;
+		this.metadata = source.metadata;
+		this.handler = McpGeneratedHandler.bind(receiverClass, source.handler,
+				McpGeneratedHandler.Resource::new);
+		this.completionHandler = McpGeneratedHandler.bindOptional(receiverClass, source.completionHandler,
+				McpGeneratedHandler.Completion::new);
+		this.completionProtocolVersions = source.completionProtocolVersions;
 	}
 
 	/** @return whether this registration uses an exact URI or URI template */

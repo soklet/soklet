@@ -5,7 +5,6 @@ import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -25,8 +24,6 @@ import static org.junit.jupiter.api.Assertions.*;
 class DecoratedSseQueuedAdmissionTests {
 	@Test
 	void decoratedParsedHandshakeRetainsAdmissionAcrossQuiesceAndCustomCallsRemainSealed() throws Exception {
-		int port;
-		try (ServerSocket reserved = new ServerSocket(0)) { port = reserved.getLocalPort(); }
 		CountDownLatch occupied = new CountDownLatch(1), release = new CountDownLatch(1);
 		CountDownLatch queued = new CountDownLatch(1), quiesced = new CountDownLatch(1);
 		ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
@@ -43,7 +40,7 @@ class DecoratedSseQueuedAdmissionTests {
 		});
 		assertTrue(occupied.await(2, TimeUnit.SECONDS));
 		Resource resource = new Resource();
-		SseServer delegate = SseServer.withPort(port).host("127.0.0.1").requestHandlerConcurrency(1)
+		SseServer delegate = SseServer.withPort(0).host("127.0.0.1").requestHandlerConcurrency(1)
 				.requestHandlerQueueCapacity(2).requestHeaderTimeout(Duration.ofSeconds(5))
 				.requestHandlerTimeout(Duration.ofSeconds(8)).requestHandlerExecutorServiceSupplier(() -> executor).build();
 		AtomicReference<SseServer.RequestHandler> upstream = new AtomicReference<>();
@@ -72,6 +69,7 @@ class DecoratedSseQueuedAdmissionTests {
 		try (SokletTestScope sokletScope = SokletTestScope.of(Soklet.fromConfig(config))) {
 			Soklet soklet = sokletScope.soklet();
 			soklet.start();
+			int port = delegate.getBoundAddress().orElseThrow().getPort();
 			try (Socket socket = new Socket("127.0.0.1", port)) {
 				socket.setSoTimeout(5000);
 				socket.getOutputStream().write("GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));

@@ -188,7 +188,7 @@ public class McpAnnotationProcessorValidationTests {
 			Compilation compilation = Compiler.javac().withProcessors(new SokletProcessor()).compile(source);
 			assertThat(compilation).failed();
 			assertThat(compilation).hadErrorContaining(facility.startsWith("mimeType")
-					? "MCP Apps resources are not implemented by the 2025 adapter"
+					? "MCP Apps requires sessions on 2025-11-25"
 					: "A 2025 @McpResource must not declare input requests or request state").inFile(source);
 		}
 	}
@@ -1288,7 +1288,7 @@ public class McpAnnotationProcessorValidationTests {
 				"@McpResource uri must be an absolute normalized URI")
 				.inFile(source);
 		assertThat(compilation).hadErrorContaining(
-				"valid absolute RFC 6570 Level 1 URI template").inFile(source);
+				"supported absolute RFC 6570 URI template").inFile(source);
 		assertThat(compilation).hadErrorContaining(
 				"Duplicate MCP resource address").inFile(source);
 		assertThat(compilation).hadErrorContaining(
@@ -1344,6 +1344,18 @@ public class McpAnnotationProcessorValidationTests {
 	}
 
 	@Test
+	void acceptsReservedExpansionsInRootlessPaths() {
+		assertThat(compileResourceTemplate("classpath:templates/{+entry}", "entry"))
+				.succeededWithoutWarnings();
+	}
+
+	@Test
+	void acceptsIpv6ResourceTemplateAddressVariables() {
+		assertThat(compileResourceTemplate("http://[2001:DB8::AB{node}]/resource", "node"))
+				.succeededWithoutWarnings();
+	}
+
+	@Test
 	void scopedIpv6ResourceUrisAndTemplatesAreRejectedAtCompileTime() {
 		JavaFileObject source = JavaFileObjects.forSourceString("example.ScopedIpv6Resources", """
 				package example;
@@ -1364,7 +1376,7 @@ public class McpAnnotationProcessorValidationTests {
 		assertThat(compilation).hadErrorContaining("absolute normalized URI in ASCII RFC 3986 wire form").inFile(source);
 		Assertions.assertEquals(2, compilation.errors().stream()
 				.filter(diagnostic -> diagnostic.getMessage(Locale.ROOT)
-						.contains("valid absolute RFC 6570 Level 1 URI template")).count());
+						.contains("supported absolute RFC 6570 URI template")).count());
 	}
 
 	@Test
@@ -1454,7 +1466,7 @@ public class McpAnnotationProcessorValidationTests {
 				"test://items/" + excludedPlaneFourteen + "/{id}", "id");
 		assertThat(excludedCompilation).failed();
 		assertThat(excludedCompilation).hadErrorContaining(
-				"valid absolute RFC 6570 Level 1 URI template");
+				"supported absolute RFC 6570 URI template");
 		String includedPlaneFourteen = new String(Character.toChars(0xE1000));
 		assertThat(compileResourceTemplate(
 				"test://items/" + includedPlaneFourteen + "/{id}", "id"))
@@ -1543,7 +1555,7 @@ public class McpAnnotationProcessorValidationTests {
 		assertThat(compilation).failed();
 		Assertions.assertEquals(10, compilation.errors().stream()
 				.filter(diagnostic -> diagnostic.getMessage(Locale.ROOT).contains(
-						"valid absolute RFC 6570 Level 1 URI template"))
+						"supported absolute RFC 6570 URI template"))
 				.count());
 	}
 
@@ -1608,6 +1620,28 @@ public class McpAnnotationProcessorValidationTests {
 	}
 
 	@Test
+	void annotatedQueryFieldsDistinguishMissingAndEmptyValues() {
+		String endpoint = """
+				package example;
+				import com.soklet.*;
+				import com.soklet.annotation.*;
+				import java.util.Optional;
+				@McpServerEndpoint(path="/mcp", name="search", version="1", protocolVersions=McpProtocolVersion.V2026_07_28)
+				public class Search {
+				  @McpResource(uri="catalog://items/{category}{?q,limit}", name="items", protocolVersions=McpProtocolVersion.V2026_07_28)
+				  public McpResourceOutput search(@McpResourceUriParameter String category,
+				      @McpResourceUriParameter Optional<String> q, @McpResourceUriParameter Optional<String> limit) { return null; }
+				}
+				""";
+		Compilation accepted = Compiler.javac().withProcessors(new SokletProcessor())
+				.compile(JavaFileObjects.forSourceString("example.Search", endpoint));
+		assertThat(accepted).succeededWithoutWarnings();
+		Compilation rejected = Compiler.javac().withProcessors(new SokletProcessor())
+				.compile(JavaFileObjects.forSourceString("example.Search", endpoint.replace("Optional<String> q", "String q")));
+		assertThat(rejected).hadErrorContaining("query variables must be bound as Optional<String>");
+	}
+
+	@Test
 	void resourceTemplatesPermitAtMostThirtyTwoVariableExpressions() {
 		Compilation accepted = compileResourceTemplateWithVariableCount(32);
 		assertThat(accepted).succeededWithoutWarnings();
@@ -1615,7 +1649,7 @@ public class McpAnnotationProcessorValidationTests {
 		Compilation rejected = compileResourceTemplateWithVariableCount(33);
 		assertThat(rejected).failed();
 		assertThat(rejected).hadErrorContaining(
-				"resource URI template may declare at most 32 variable expressions");
+				"resource URI template may contain at most 32 variables");
 	}
 
 	@Test
@@ -1663,7 +1697,7 @@ public class McpAnnotationProcessorValidationTests {
 				"test:///" + "é".repeat(1_400) + "{value}", "value");
 		assertThat(oversizedExpandedWire).failed();
 		assertThat(oversizedExpandedWire).hadErrorContaining(
-				"expanded MCP resource URI template may contain at most 8192 UTF-8 bytes");
+				"Expanded resource URI template may contain at most 8192 UTF-8 bytes");
 		Assertions.assertEquals(1, oversizedExpandedWire.errors().size(),
 				oversizedExpandedWire.errors().toString());
 

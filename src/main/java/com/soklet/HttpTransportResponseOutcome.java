@@ -36,6 +36,13 @@ abstract sealed class HttpTransportResponseOutcome permits HttpTransportResponse
 		return Accepted.DEFAULT_INSTANCE;
 	}
 
+	/** A built-in SSE writer delivered the selected response, including final decorator and framing changes. */
+	static @NonNull Accepted writtenSseHandshake(@NonNull HttpRequestResult offer, @NonNull MarshaledResponse written) {
+		HttpResponseStreamObservation observation = offer.getResponseStreamObservation();
+		if (observation != null) observation.recordWrittenSseHandshake(written);
+		return accepted();
+	}
+
 	@NonNull
 	static Replaced replaced(@NonNull MarshaledResponse marshaledResponse,
 			@Nullable Throwable preparationFailure, @Nullable Throwable writeFailure) {

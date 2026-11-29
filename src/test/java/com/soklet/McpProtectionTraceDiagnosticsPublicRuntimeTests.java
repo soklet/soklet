@@ -132,9 +132,9 @@ public class McpProtectionTraceDiagnosticsPublicRuntimeTests {
 				second.getProtectionKeyringManager().rotateActiveKey(commonKey);
 				Assertions.assertNotEquals(protectionFingerprint(first),
 						protectionFingerprint(second));
-				Assertions.assertTrue(first.getProtectionKeyringManager()
+				Assertions.assertEquals(McpProtectionKeyringManager.RemovalResult.REMOVED, first.getProtectionKeyringManager()
 						.removeVerificationKey("same-id"));
-				Assertions.assertTrue(second.getProtectionKeyringManager()
+				Assertions.assertEquals(McpProtectionKeyringManager.RemovalResult.REMOVED, second.getProtectionKeyringManager()
 						.removeVerificationKey("same-id"));
 				Assertions.assertEquals(first.getProtectionKeyringManager()
 						.getKeyringSnapshot(), second.getProtectionKeyringManager()

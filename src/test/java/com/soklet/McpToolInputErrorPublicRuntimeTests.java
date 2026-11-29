@@ -60,14 +60,18 @@ class McpToolInputErrorPublicRuntimeTests {
 					return new Answer(arguments.getConvertedArguments().count());
 				}).build();
 		McpToolRegistration<McpJsonObject> authored = McpToolRegistration.withName("authored", VERSIONS)
-				.inputSchema(McpJsonObject.builder().put("type", "object")
+				.inputAndOutputSchemas(McpJsonObject.builder().put("type", "object")
 						.put("properties", McpJsonObject.builder().put("count", McpJsonObject.builder()
 								.put("type", "integer").put("minimum", 1).put("maximum", 2).build()).build())
 						.put("required", McpJsonArray.builder().add("count").build())
-						.put("additionalProperties", false).build())
+						.put("additionalProperties", false).build(),
+						McpJsonObject.builder().put("type", "object").put("required", McpJsonArray.builder().add("label").build())
+								.put("properties", McpJsonObject.builder().put("label", McpJsonObject.builder()
+										.put("type", "string").put("maxLength", 1).build()).build()).build())
 				.handler((requestContext, arguments, invocationFeatures) -> {
 					handlerCalls.incrementAndGet();
-					return McpCompleteResult.fromToolText("accepted");
+					boolean valid = McpJsonNumber.fromValue(java.math.BigDecimal.valueOf(2)).equals(arguments.getRawArguments().find("count").orElseThrow());
+					return McpJsonObject.builder().put("label", valid ? "x" : "too long").build();
 				}).build();
 		McpToolRegistration<McpJsonObject> applicationFailure = McpToolRegistration.withName("application", VERSIONS)
 				.jsonObjectArguments().handler((requestContext, arguments, invocationFeatures) -> {
@@ -148,8 +152,16 @@ class McpToolInputErrorPublicRuntimeTests {
 			assertTrue(recovered.body().contains("\"structuredContent\":{\"count\":1}"), recovered.body());
 			Response validAuthored = call(port, version, "authored-ok", "authored", "{\"count\":2}");
 			assertEquals(200, validAuthored.status(), validAuthored.body());
-			assertTrue(validAuthored.body().contains("\"text\":\"accepted\""), validAuthored.body());
-			assertEquals(2, handlerCalls.get());
+			assertTrue(validAuthored.body().contains("\"structuredContent\":{\"label\":\"x\"}"), validAuthored.body());
+			Response invalidOutput = call(port, version, "invalid-output", "authored", "{\"count\":1}");
+			assertEquals(200, invalidOutput.status(), invalidOutput.body());
+			assertTrue(invalidOutput.body().contains("\"code\":-32603"), invalidOutput.body());
+			assertFalse(invalidOutput.body().contains("too long"), invalidOutput.body());
+			Response catalog = request(port, version, "catalog", "tools/list", null, List.of());
+			assertEquals(200, catalog.status(), catalog.body());
+			assertTrue(catalog.body().contains("\"outputSchema\":{\"type\":\"object\",\"required\":[\"label\"],"
+					+ "\"properties\":{\"label\":{\"type\":\"string\",\"maxLength\":1}}}"), catalog.body());
+			assertEquals(3, handlerCalls.get());
 		});
 	}
 
@@ -160,15 +172,21 @@ class McpToolInputErrorPublicRuntimeTests {
 			fields.add("\"name\":\"" + name + "\"");
 		if (arguments != null)
 			fields.add("\"arguments\":" + arguments);
+		return request(port, version, id, "tools/call", name, fields);
+	}
+
+	private static Response request(int port, McpProtocolVersion version, String id, String method,
+			String name, List<String> params) throws Exception {
+		List<String> fields = new ArrayList<>(params);
 		if (version == McpProtocolVersion.V2026_07_28)
 			fields.add("\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\","
 					+ "\"io.modelcontextprotocol/clientCapabilities\":{}}");
 		String body = "{\"jsonrpc\":\"2.0\",\"id\":\"" + id
-				+ "\",\"method\":\"tools/call\",\"params\":{" + String.join(",", fields) + "}}";
+				+ "\",\"method\":\"" + method + "\",\"params\":{" + String.join(",", fields) + "}}";
 		List<HeaderValue> headers = new ArrayList<>();
 		headers.add(new HeaderValue("MCP-Protocol-Version", version.getWireValue()));
 		if (version == McpProtocolVersion.V2026_07_28) {
-			headers.add(new HeaderValue("Mcp-Method", "tools/call"));
+			headers.add(new HeaderValue("Mcp-Method", method));
 			if (name != null)
 				headers.add(new HeaderValue("Mcp-Name", name));
 		}

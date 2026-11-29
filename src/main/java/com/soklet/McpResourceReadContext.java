@@ -53,7 +53,8 @@ public interface McpResourceReadContext {
 	 * Capturing a variable does not authorize filesystem access or establish
 	 * that a decoded path is safe.
 	 *
-	 * @return immutable variable map, empty for an exact-URI registration
+	 * @return immutable variable map, empty for an exact-URI registration. Omitted
+	 * query fields have no entry and present empty query values have an empty string
 	 */
 	@NonNull
 	Map<@NonNull String, @NonNull String> getUriTemplateVariables();

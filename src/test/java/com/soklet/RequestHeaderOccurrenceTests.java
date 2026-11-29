@@ -19,8 +19,12 @@ package com.soklet;
 import com.soklet.exception.IllegalRequestException;
 import com.soklet.exception.IllegalRequestHeaderException;
 import com.soklet.internal.microhttp.Header;
+import com.soklet.internal.spring.LinkedCaseInsensitiveMap;
 import org.junit.jupiter.api.Test;
 
+import java.io.ObjectInputStream;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -32,6 +36,153 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class RequestHeaderOccurrenceTests {
 	@Test
+	void responseHeaderCopierCanSupplyAFallbackAfterAnUnsuccessfulComputation() {
+		Response response = Response.fromStatusCode(200).copy().headers(headers -> {
+			assertNull(headers.computeIfAbsent("X-Tag", name -> null));
+			assertFalse(headers.containsKey("x-tag"));
+			assertThrows(IllegalStateException.class, () -> headers.computeIfAbsent("X-Tag", name -> {
+				throw new IllegalStateException("No tag available");
+			}));
+			assertTrue(headers.isEmpty());
+			if (!headers.containsKey("x-tag"))
+				headers.computeIfAbsent("X-TAG", name -> List.of("fallback"));
+		}).finish();
+
+		assertEquals(List.of("X-TAG"), List.copyOf(response.getHeaders().keySet()));
+		assertEquals(List.of("fallback"), response.getHeaders().get("x-tag"));
+	}
+
+	@Test
+	void computeIfAbsentPreservesAnExistingNullMappingAndItsSpelling() {
+		LinkedCaseInsensitiveMap<String> headers = new LinkedCaseInsensitiveMap<>();
+		headers.put("X-Tag", null);
+		assertNull(headers.computeIfAbsent("x-tag", name -> null));
+		assertThrows(IllegalStateException.class, () -> headers.computeIfAbsent("x-tag", name -> {
+			throw new IllegalStateException("No tag available");
+		}));
+		assertTrue(headers.containsKey("X-TAG"));
+		assertNull(headers.get("X-TAG"));
+		assertEquals("value", headers.computeIfAbsent("x-tag", name -> "value"));
+		assertEquals("value", headers.computeIfAbsent("X-TAG", name -> fail("Already present")));
+		assertThrows(NullPointerException.class, () -> headers.computeIfAbsent("x-tag", null));
+		assertEquals(List.of("X-Tag"), List.copyOf(headers.keySet()));
+	}
+
+	@Test
+	void responseHeaderMapSerializedBySoklet400RetainsItsPublicBehavior() throws Exception {
+		// Written by Response.withStatusCode(200).headers(...).build().getHeaders() on released 4.0.0.
+		try (ObjectInputStream input = new ObjectInputStream(
+				RequestHeaderOccurrenceTests.class.getResourceAsStream("response-headers-4.0.0.ser"))) {
+			Map<?, ?> headers = (Map<?, ?>) input.readObject();
+			Map<String, List<String>> expected = Map.of("Content-Type", List.of("text/plain"));
+			assertEquals(expected, headers);
+			assertEquals(expected.hashCode(), headers.hashCode());
+			assertEquals(List.of("text/plain"), headers.get("content-type"));
+			assertThrows(UnsupportedOperationException.class, headers::clear);
+		}
+	}
+
+	@Test
+	void headerMapHashMatchesTheExposedEntriesAndOrdinaryMaps() {
+		Map<String, List<String>> standard = Map.of("Content-Type", List.of("text/plain"));
+		for (Map<String, List<String>> actual : List.of(
+				Request.withRawUrl(HttpMethod.GET, "/").microhttpHeaders(List.of(new Header("Content-Type", "text/plain"))).build().getHeaders(),
+				Request.withPath(HttpMethod.GET, "/").headers(standard).build().getHeaders(),
+				Response.withStatusCode(200).headers(standard).build().getHeaders(),
+				MarshaledResponse.withStatusCode(200).headers(standard).build().getHeaders(),
+				SseHandshakeResult.Accepted.builder().headers(standard).build().getHeaders())) {
+			assertEquals(List.of("text/plain"), actual.get("CONTENT-type"));
+			assertTrue(actual.containsKey("CONTENT-type"));
+			assertEquals(standard.keySet(), actual.keySet());
+			assertTrue(new HashSet<>(List.of(actual.keySet())).contains(standard.keySet()));
+			assertEquals(standard, actual);
+			assertEquals(actual, standard);
+			assertEquals(actual.entrySet().hashCode(), actual.hashCode());
+			assertTrue(new HashSet<>(List.of(standard)).contains(actual));
+			assertTrue(new HashSet<>(List.of(actual)).contains(standard));
+
+			Map<String, List<String>> lowercase = Response.withStatusCode(200)
+					.headers(Map.of("content-type", List.of("text/plain"))).build().getHeaders();
+			assertNotEquals(actual, lowercase);
+			assertNotEquals(lowercase, actual);
+			assertNotEquals(lowercase.keySet(), actual.keySet());
+			assertNotEquals(actual.keySet(), lowercase.keySet());
+			assertEquals(Utilities.normalizeHeaderNames(standard), Utilities.normalizeHeaderNames(lowercase));
+		}
+	}
+
+	@Test
+	void headerFieldsHaveSymmetricCaseInsensitiveEqualityAndKeepOccurrences() {
+		List<String> occurrences = List.of("a,b", "a,b", "");
+		Map<String, List<String>> input = Map.of("X-Test", occurrences);
+		Request request = Request.withPath(HttpMethod.GET, "/").headers(input).build();
+		Map<String, List<String>> ordinary = new LinkedHashMap<>(Map.of("x-test", occurrences));
+		// AbstractMap.equals looks up each key in the other map; Soklet compares exposed entries.
+		assertTrue(ordinary.equals(request.getHeaders()));
+		assertFalse(request.getHeaders().equals(ordinary));
+		assertEquals(List.of("X-Test"), List.copyOf(request.getHeaders().keySet()));
+
+		Headers expected = Headers.fromMap(ordinary);
+		ordinary.clear();
+		List<Header> lines = List.of(new Header("X-Test", "a,b"), new Header("x-test", "a,b"), new Header("X-TEST", ""));
+		for (Headers fields : List.of(request.getHeaderFields(),
+				Request.withRawUrl(HttpMethod.GET, "/").microhttpHeaders(lines).build().getHeaderFields(),
+				Response.withStatusCode(200).headers(input).build().getHeaderFields(),
+				MarshaledResponse.withStatusCode(200).headers(input).build().getHeaderFields(),
+				SseHandshakeResult.Accepted.builder().headers(input).build().getHeaderFields(),
+				McpAdmissionRejection.withStatusCodeAndError(400, McpJsonRpcError.fromInvalidParameters("Invalid"))
+						.headers(input).build().getHeaderFields())) {
+			assertTrue(fields.contains("X-TEST"));
+			assertFalse(fields.contains("absent"));
+			assertEquals(List.of(), fields.get("absent"));
+			assertEquals(occurrences, fields.get("X-tEsT"));
+			assertEquals(List.of("x-test"), List.copyOf(fields.asMap().keySet()));
+			assertEquals(expected, fields);
+			assertEquals(fields, expected);
+			assertTrue(Set.of(fields).contains(expected));
+			assertEquals(Map.of("x-test", occurrences), fields.asMap());
+			assertFalse(fields.asMap().containsKey("X-Test"));
+			assertThrows(UnsupportedOperationException.class, fields.asMap()::clear);
+			assertThrows(UnsupportedOperationException.class, () -> fields.get("x-test").clear());
+		}
+	}
+
+	@Test
+	void headerFieldsSnapshotCaseVariantsAndDistinguishAnEmptyFieldList() {
+		var values = new ArrayList<>(List.of("first"));
+		Map<String, List<String>> source = new LinkedHashMap<>();
+		source.put("X-Example", values);
+		source.put("X-Empty", List.of());
+		source.put("x-example", List.of("second"));
+		Headers fields = Headers.fromMap(source);
+		values.clear();
+		source.clear();
+		assertEquals(List.of("x-example", "x-empty"), List.copyOf(fields.asMap().keySet()));
+		assertEquals(List.of("first", "second"), fields.get("X-Example"));
+		assertTrue(fields.contains("x-EMPTY"));
+		assertEquals(List.of(), fields.get("X-Empty"));
+		assertNotEquals(fields, Headers.fromMap(Map.of("x-example", List.of("second", "first"), "x-empty", List.of())));
+	}
+
+	@Test
+	void normalizedHeaderKeysCombineCaseVariantsAndSnapshotOrderedValues() {
+		Map<String, List<String>> source = new LinkedHashMap<>();
+		List<String> first = new ArrayList<>(List.of("one", "one"));
+		source.put("X-Test", first);
+		source.put("x-test", List.of("TWO"));
+		source.put("X-Empty", List.of());
+		Map<String, List<String>> key = Utilities.normalizeHeaderNames(source);
+		first.clear();
+		source.clear();
+		Map<String, List<String>> expected = Map.of("x-test", List.of("one", "one", "TWO"), "x-empty", List.of());
+		assertEquals(expected, key);
+		assertEquals(List.of("x-test", "x-empty"), List.copyOf(key.keySet()));
+		assertTrue(new HashSet<>(List.of(key)).contains(expected));
+		assertThrows(UnsupportedOperationException.class, key::clear);
+		assertThrows(UnsupportedOperationException.class, () -> key.get("x-test").clear());
+	}
+
+	@Test
 	void everyHeaderKeepsOneValuePerPhysicalFieldIncludingCommasAndEmptyValues() {
 		for (String name : List.of("Accept", "Accept-Encoding", "Accept-Language", "Cache-Control", "Pragma", "Vary",
 				"Connection", "Transfer-Encoding", "Upgrade", "Allow", "Via", "Warning", "Authorization", "Cookie", "Set-Cookie", "X-Custom")) {
@@ -41,6 +192,21 @@ class RequestHeaderOccurrenceTests {
 			assertEquals(List.of(value, value, ""), headers.get(name), name);
 			assertThrows(UnsupportedOperationException.class, () -> headers.get(name).add("extra"));
 			assertThrows(UnsupportedOperationException.class, headers::clear);
+		}
+	}
+
+	@Test
+	void repeatedFieldsKeepTheirFirstSpellingAndPosition() {
+		List<Header> fields = List.of(new Header("X-First", "one"), new Header("X-Second", ""),
+				new Header("x-first", "two"), new Header("X-Third", "three"), new Header("X-FIRST", ""));
+		for (Map<String, List<String>> headers : List.of(
+				Request.withRawUrl(HttpMethod.GET, "/").microhttpHeaders(fields).build().getHeaders(),
+				Utilities.extractHeadersFromRawHeaderLines(List.of("X-First: one", "X-Second:", "x-first: two",
+						"X-Third: three", "X-FIRST:")))) {
+			assertEquals(List.of("X-First", "X-Second", "X-Third"), List.copyOf(headers.keySet()));
+			assertEquals(List.of("one", "two", ""), headers.get("x-first"));
+			assertEquals(List.of(""), headers.get("x-second"));
+			assertThrows(UnsupportedOperationException.class, () -> headers.get("X-First").clear());
 		}
 	}
 

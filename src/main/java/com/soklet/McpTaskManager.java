@@ -54,10 +54,9 @@ import java.util.Optional;
  * publishing a state change, or notifying an application worker. Current
  * access policy, sanitization, and transport limits can also prevent delivery
  * without proving that the underlying work failed.
- * Applications must validate their output and input requests before storing
- * them; preserve the framework origin as opaque data rather than interpreting
- * its persisted members. This interface supplies no worker-side validation
- * callback.
+ * Workers can call {@link McpTaskOrigin#checkCompletedResult(McpCompleteResult)}
+ * before storing completed output. Applications must ensure their input
+ * requests match the tool's declarations.
  *
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  */

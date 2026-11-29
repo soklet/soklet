@@ -14,7 +14,6 @@ import org.junit.jupiter.api.Timeout;
 
 import java.io.ByteArrayOutputStream;
 import java.net.InetSocketAddress;
-import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
@@ -29,6 +28,17 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @Timeout(60)
 class OptionsMissingRouteTests {
+	@Test
+	void disallowedMethodsOnAnExplicitOptionsOnlyRouteReportItsAllowHeader() {
+		SokletSimulator.run(simulatorConfig(ResponseMarshaler.defaultInstance(), CorsAuthorizer.rejectAllInstance()), simulator -> {
+			for (HttpMethod method : List.of(HttpMethod.GET, HttpMethod.HEAD, HttpMethod.POST)) {
+				MarshaledResponse response = simulator.performHttpRequest(Request.fromPath(method, "/explicit")).getMarshaledResponse();
+				assertEquals(405, response.getStatusCode());
+				assertEquals(List.of("OPTIONS"), response.getHeaders().get("Allow"));
+			}
+		});
+	}
+
 	@Test
 	void unknownPathsAndRoutesOnAnotherListenerUseNotFound() {
 		SokletSimulator.run(simulatorConfig(ResponseMarshaler.defaultInstance(), CorsAuthorizer.rejectAllInstance()), simulator -> {
@@ -98,14 +108,9 @@ class OptionsMissingRouteTests {
 
 	@Test
 	void realHttpRequestsDistinguishMissingRoutesFromOptionsCapabilities() throws Exception {
-		int port;
-		int ssePort;
-		try (ServerSocket httpSocket = new ServerSocket(0); ServerSocket sseSocket = new ServerSocket(0)) {
-			port = httpSocket.getLocalPort();
-			ssePort = sseSocket.getLocalPort();
-		}
-		SokletConfig config = SokletConfig.withHttpServer(HttpServer.withPort(port).host("127.0.0.1").build())
-				.sseServer(SseServer.withPort(ssePort).host("127.0.0.1").build())
+		HttpServer http = HttpServer.withPort(0).host("127.0.0.1").build();
+		SseServer sse = SseServer.withPort(0).host("127.0.0.1").build();
+		SokletConfig config = SokletConfig.withHttpServer(http).sseServer(sse)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(Routes.class)))
 				.lifecycleObservers(List.of()).jvmShutdownHookEnabled(false)
 				.lifecyclePolicy(LifecyclePolicy.builder().startupTimeout(Duration.ofSeconds(5))
@@ -113,6 +118,8 @@ class OptionsMissingRouteTests {
 						.gracefulShutdownTimeout(Duration.ofSeconds(1)).forcedShutdownTimeout(Duration.ofSeconds(1))
 						.build()).build();
 		ShutdownResult shutdown = Soklet.run(config, () -> {
+			int port = http.getBoundAddress().orElseThrow().getPort();
+			int ssePort = sse.getBoundAddress().orElseThrow().getPort();
 			for (String path : List.of("/missing", "/events"))
 				assertTrue(wire(port, path).startsWith("HTTP/1.1 404 "));
 			String known = wire(port, "/known");

@@ -22,7 +22,6 @@ import javax.annotation.concurrent.ThreadSafe;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import static com.soklet.internal.ObjectIdentity.sameInstance;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -52,21 +51,7 @@ final class DefaultMcpTaskEventPublisher implements McpTaskEventPublisher {
 	@Override
 	public void publishTaskChanged(@NonNull String taskId) {
 		String requiredTaskId = McpTask.requireTaskId(taskId);
-		RuntimeException firstFailure = null;
-
-		for (Registration registration : this.registrations) {
-			try {
-				registration.deliver(requiredTaskId);
-			} catch (RuntimeException exception) {
-				if (firstFailure == null)
-					firstFailure = exception;
-				else if (!sameInstance(firstFailure, exception))
-					firstFailure.addSuppressed(exception);
-			}
-		}
-
-		if (firstFailure != null)
-			throw firstFailure;
+		McpEventDelivery.broadcast(this.registrations, registration -> registration.deliver(requiredTaskId));
 	}
 
 	private void unregister(@NonNull Registration registration) {

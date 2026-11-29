@@ -16,10 +16,12 @@
 
 package com.soklet;
 
+import com.soklet.internal.util.GenericTypes;
 import org.jspecify.annotations.NonNull;
 
 import javax.annotation.concurrent.ThreadSafe;
 import java.lang.reflect.Parameter;
+import java.lang.reflect.Type;
 
 import static java.util.Objects.requireNonNull;
 
@@ -104,6 +106,30 @@ public interface InstanceProvider {
 	default <T> T provide(@NonNull Parameter parameter) {
 		requireNonNull(parameter);
 		return provide((Class<T>) parameter.getType());
+	}
+
+	/**
+	 * Supplies an unannotated resource method argument using its resolved injection type.
+	 * The default HTTP/SSE binder resolves inherited type arguments and unwraps an
+	 * outer {@link java.util.Optional} before calling this method. Providers can
+	 * inspect both the parameter's annotations and the concrete type.
+	 * <p>
+	 * An existing {@link #provide(Parameter)} override retains precedence. For
+	 * class-based providers, the default uses the raw class of the resolved type.
+	 *
+	 * @param parameter the original binding declaration
+	 * @param targetType the resolved type to supply
+	 * @param <T> the type of the supplied value
+	 * @return the application argument value
+	 */
+	@NonNull
+	@SuppressWarnings("unchecked")
+	default <T> T provide(@NonNull Parameter parameter, @NonNull Type targetType) {
+		requireNonNull(parameter);
+		Class<?> rawType = GenericTypes.erasure(requireNonNull(targetType));
+		if (rawType == parameter.getType() || DefaultInstanceProvider.overridesParameterProvider(getClass()))
+			return provide(parameter);
+		return provide((Class<T>) rawType);
 	}
 
 	/**

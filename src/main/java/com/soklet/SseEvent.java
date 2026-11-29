@@ -177,7 +177,9 @@ public final class SseEvent {
 		/**
 		 * Sets this event's {@code id} value. Passing {@code null} clears any
 		 * previously configured value. A non-null value must not contain NUL, CR, or
-		 * LF characters.
+		 * LF characters. For replay, use an ID that survives HTTP header parsing,
+		 * such as a UUID or a base64url-encoded key. Leading and trailing spaces
+		 * and tabs can disappear from the reconnecting client's {@code Last-Event-ID}.
 		 *
 		 * @param id the event ID, or {@code null} to clear it
 		 * @return this builder

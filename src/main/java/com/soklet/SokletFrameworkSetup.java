@@ -89,6 +89,9 @@ final class SokletFrameworkSetup {
 			validateNoRemovedHttpServerInjection(snapshot);
 			for (ResourceMethod resourceMethod : snapshot)
 				validateConfiguredResourceMethod(this.config, resourceMethod);
+			if (this.config.getInstanceProvider() instanceof DefaultInstanceProvider)
+				this.config.getMcpServer().ifPresent(server -> server.getEndpointRegistry()
+						.getEndpoints().forEach(McpEndpoint::validateDefaultInstanceProvider));
 			warnAboutUnannotatedValueParameters(snapshot);
 			initializeMetrics();
 			this.resourceMethods.set(snapshot);
@@ -186,10 +189,9 @@ final class SokletFrameworkSetup {
 
 	static void validateNoRemovedHttpServerInjection(
 			@NonNull ResourceMethod resourceMethod) {
-		Parameter[] parameters = requireNonNull(resourceMethod).getMethod()
-				.getParameters();
+		Parameter[] parameters = requireNonNull(resourceMethod).getBindingMethod().getParameters();
 		for (Parameter parameter : parameters) {
-			Type normalizedType = normalizedParameterType(parameter);
+			Type normalizedType = normalizedParameterType(resourceMethod.getBindingParameterType(parameter));
 			if (isRemovedHttpServerInjectionType(normalizedType))
 				throw unsupportedHttpServerParameter(resourceMethod, parameter,
 						normalizedType);
@@ -201,7 +203,7 @@ final class SokletFrameworkSetup {
 		if (config.getResourceMethodParameterProvider() instanceof DefaultResourceMethodParameterProvider)
 			ResourceMethodBindingValidation.validate(resourceMethod);
 		if (config.getInstanceProvider() instanceof DefaultInstanceProvider)
-			DefaultInstanceProvider.validateInstanceClass(resourceMethod.getMethod().getDeclaringClass());
+			DefaultInstanceProvider.validateInstanceClass(resourceMethod.getResourceClass());
 	}
 
 	@NonNull
@@ -215,11 +217,9 @@ final class SokletFrameworkSetup {
 	}
 
 	@NonNull
-	static Type normalizedParameterType(@NonNull Parameter parameter) {
-		Parameter required = requireNonNull(parameter);
-		Type type = required.getParameterizedType();
-		if (required.getType() == java.util.Optional.class
-				&& type instanceof ParameterizedType parameterizedType
+	private static Type normalizedParameterType(@NonNull Type type) {
+		if (type instanceof ParameterizedType parameterizedType
+				&& parameterizedType.getRawType() == java.util.Optional.class
 				&& parameterizedType.getActualTypeArguments().length == 1)
 			return parameterizedType.getActualTypeArguments()[0];
 		return type;

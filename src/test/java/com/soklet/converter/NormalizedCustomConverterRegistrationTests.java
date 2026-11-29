@@ -21,7 +21,6 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Type;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -50,27 +49,27 @@ class NormalizedCustomConverterRegistrationTests {
 
     @Test
     void oneCustomConverterStillOverridesBuiltinsAndSharesAliasLookups() throws Exception {
-        ValueConverter<String, Integer> custom = converter(String.class, int.class, ignored -> Optional.of(17));
+        ValueConverter<String, Integer> custom = converter(String.class, int.class, ignored -> ValueConversionResult.converted(17));
         for (var factory : factories()) {
             ValueConverterRegistry registry = factory.apply(Set.of(custom));
             for (Type target : List.of(int.class, Integer.class)) {
                 assertSame(custom, registry.get(String.class, target).orElseThrow());
-                assertEquals(Optional.of(17), registry.get(String.class, target).orElseThrow().convert("5"));
+                assertEquals(ValueConversionResult.converted(17), registry.get(String.class, target).orElseThrow().convert("5"));
             }
         }
         ValueConverter<String, String> sameType = converter(String.class, String.class,
-                value -> Optional.of("custom<" + value + ">"));
+                value -> ValueConversionResult.converted("custom<" + value + ">"));
         for (var factory : factories()) {
             ValueConverterRegistry registry = factory.apply(Set.of(sameType));
             assertSame(sameType, registry.get(String.class, String.class).orElseThrow());
-            assertEquals(Optional.of("custom< raw >"),
+            assertEquals(ValueConversionResult.converted("custom< raw >"),
                     registry.get(String.class, String.class).orElseThrow().convert(" raw "));
         }
     }
 
     @Test
     void repeatedReferencesToTheSameConverterRemainOneSetRegistration() {
-        ValueConverter<String, Integer> custom = converter(String.class, Integer.class, ignored -> Optional.of(7));
+        ValueConverter<String, Integer> custom = converter(String.class, Integer.class, ignored -> ValueConversionResult.converted(7));
         Set<ValueConverter<?, ?>> converters = new LinkedHashSet<>();
         converters.add(custom);
         converters.add(custom);
@@ -96,8 +95,8 @@ class NormalizedCustomConverterRegistrationTests {
     }
 
     private static void assertRejected(Type firstFrom, Type firstTo, Type secondFrom, Type secondTo) {
-        ValueConverter<Object, Object> first = converter(firstFrom, firstTo, ignored -> Optional.of("first"));
-        ValueConverter<Object, Object> second = converter(secondFrom, secondTo, ignored -> Optional.of("second"));
+        ValueConverter<Object, Object> first = converter(firstFrom, firstTo, ignored -> ValueConversionResult.converted("first"));
+        ValueConverter<Object, Object> second = converter(secondFrom, secondTo, ignored -> ValueConversionResult.converted("second"));
         String message = null;
         for (var factory : factories()) {
             for (List<ValueConverter<?, ?>> ordered : List.of(
@@ -118,11 +117,11 @@ class NormalizedCustomConverterRegistrationTests {
                 ValueConverterRegistry::fromBlankSlateSupplementedBy);
     }
 
-    private static <F, T> ValueConverter<F, T> converter(Type from, Type to, Function<F, Optional<T>> conversion) {
+    private static <F, T> ValueConverter<F, T> converter(Type from, Type to, Function<F, ValueConversionResult<T>> conversion) {
         return new ValueConverter<>() {
             @Override public Type getFromType() { return from; }
             @Override public Type getToType() { return to; }
-            @Override public Optional<T> convert(F value) { return conversion.apply(value); }
+            @Override public ValueConversionResult<T> convert(F value) { return conversion.apply(value); }
         };
     }
 
@@ -130,7 +129,7 @@ class NormalizedCustomConverterRegistrationTests {
         return new ValueConverter<>() {
             @Override public Type getFromType() { return type; }
             @Override public Type getToType() { return type; }
-            @Override public Optional<Object> convert(Object value) { return Optional.empty(); }
+            @Override public ValueConversionResult<Object> convert(Object value) { return ValueConversionResult.empty(); }
             @Override public String toString() { throw new AssertionError("Application converter renderer ran"); }
         };
     }

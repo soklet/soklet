@@ -19,7 +19,7 @@ import com.soklet.annotation.GET;
 import com.soklet.annotation.PathParameter;
 import com.soklet.annotation.QueryParameter;
 import com.soklet.annotation.SseEventSource;
-import com.soklet.converter.ValueConversionException;
+import com.soklet.converter.ValueConversionResult;
 import com.soklet.converter.ValueConverter;
 import com.soklet.converter.ValueConverterRegistry;
 import org.junit.jupiter.api.Test;
@@ -111,8 +111,8 @@ public class EmptyVarargsBindingTests {
 
 	@Test
 	void explicitConverterMayRejectEmptySuffix() {
-		for (boolean throwing : List.of(false, true)) {
-			var registry = ValueConverterRegistry.fromBlankSlateSupplementedBy(Set.of(new StringConverter(true, throwing)));
+		for (boolean reject : List.of(false, true)) {
+			var registry = ValueConverterRegistry.fromBlankSlateSupplementedBy(Set.of(new StringConverter(true, reject)));
 			SokletSimulator.run(config(Routes.class, registry), simulator -> {
 				assertEquals(400, simulator.performHttpRequest(Request.withPath(HttpMethod.GET, "/assets").build())
 						.getMarshaledResponse().getStatusCode());
@@ -211,13 +211,13 @@ public class EmptyVarargsBindingTests {
 		@GET("/assets/{tail*}") public String suffix(@PathParameter String tail) { return "<" + tail + ">"; }
 	}
 
-	private record StringConverter(boolean rejectEmpty, boolean throwing) implements ValueConverter<String, String> {
-		@Override public Optional<String> convert(String from) throws ValueConversionException {
+	private record StringConverter(boolean rejectEmpty, boolean reject) implements ValueConverter<String, String> {
+		@Override public ValueConversionResult<String> convert(String from) {
 			if (rejectEmpty && from.isEmpty()) {
-				if (throwing) throw new ValueConversionException("Rejected suffix", String.class, from, String.class);
-				return Optional.empty();
+				if (reject) return ValueConversionResult.invalid("Expected a suffix.");
+				return ValueConversionResult.empty();
 			}
-			return Optional.of("converted:" + from);
+			return ValueConversionResult.converted("converted:" + from);
 		}
 		@Override public Type getFromType() { return String.class; }
 		@Override public Type getToType() { return String.class; }

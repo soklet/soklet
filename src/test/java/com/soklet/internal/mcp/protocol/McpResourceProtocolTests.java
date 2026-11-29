@@ -537,7 +537,7 @@ public class McpResourceProtocolTests {
 		Assertions.assertThrows(IllegalArgumentException.class,
 				() -> parsed.match("catalog://items/café/details"));
 		Assertions.assertThrows(IllegalArgumentException.class,
-				() -> McpLevelOneUriTemplate.parse("catalog://items/{+itemId}"));
+				() -> McpLevelOneUriTemplate.parse("catalog://items/{+itemId}/details"));
 		Assertions.assertThrows(IllegalArgumentException.class,
 				() -> McpLevelOneUriTemplate.parse("catalog://items/static"));
 		Assertions.assertThrows(IllegalArgumentException.class,
@@ -606,6 +606,63 @@ public class McpResourceProtocolTests {
 		Assertions.assertEquals(Optional.of(Map.of("suffix", "80", "id", "x")),
 				McpLevelOneUriTemplate.parse("http://Example.COM:80{suffix}/{id}")
 						.match("http://example.com:8080/x"));
+	}
+
+	@Test
+	public void ipv6AddressVariablesPreserveTheirWireSpelling() {
+		Assertions.assertEquals(Map.of("network", "Ab12", "node", "Cd", "port", "443"),
+				McpLevelOneUriTemplate.parse("http://[{network}::AB{node}]:{port}/resource")
+						.match("http://[Ab12::abCd]:443/resource").orElseThrow());
+		Assertions.assertEquals(Map.of("octet", "42"),
+				McpLevelOneUriTemplate.parse("http://[::FFFF:192.0.2.{octet}]/resource")
+						.match("http://[::ffff:192.0.2.42]/resource").orElseThrow());
+		Assertions.assertThrows(IllegalArgumentException.class,
+				() -> McpLevelOneUriTemplate.parse("http://[ZZ::{node}]/resource"));
+	}
+
+	@Test
+	public void schemeAndHostVariablesPreserveTheirWireSpelling() {
+		McpLevelOneUriTemplate template = McpLevelOneUriTemplate.parse("http{suffix}://{tenant}.Example.COM/{id}");
+		Assertions.assertEquals(Map.of("suffix", "S", "tenant", "AcMe", "id", "Case/One"),
+				template.match("HTTPS://AcMe.example.com/Case%2fOne").orElseThrow());
+	}
+
+	@Test
+	public void reservedAndQueryExpansionsMatchDecodedScalarValues() {
+		McpLevelOneUriTemplate tree = McpLevelOneUriTemplate.parse("repo://tree/{+path}");
+		Assertions.assertEquals(Map.of("path", "src/café/README.md?ref=main#top"),
+				tree.match("repo://tree/src/caf%C3%A9/%52EADME.md?ref=main#top").orElseThrow());
+		Assertions.assertEquals(Map.of("path", "%2F"), tree.match("repo://tree/%252F").orElseThrow());
+		Assertions.assertTrue(tree.match("repo://tree/%FF").isEmpty());
+
+		McpLevelOneUriTemplate query = McpLevelOneUriTemplate.parse("catalog://items/{id}{?q,limit}");
+		Assertions.assertEquals(Set.of("id", "q", "limit"), query.variableNames());
+		Assertions.assertEquals(Map.of("id", "1"), query.match("catalog://items/1").orElseThrow());
+		Assertions.assertEquals(Map.of("id", "1", "limit", ""), query.match("catalog://items/1?limit=").orElseThrow());
+		Assertions.assertEquals(Map.of("id", "1", "q", "+ &= /", "limit", "10"),
+				query.match("catalog://items/1?q=%2B%20%26%3D%20%2F&limit=10").orElseThrow());
+		for (String suffix : List.of("?", "?q", "?q=first&q=last", "?q=a&", "?limit=1&q=z",
+				"?q=unescaped+", "?x=1", "?q=%FF", "?q=a#fragment"))
+			Assertions.assertTrue(query.match("catalog://items/1" + suffix).isEmpty(), suffix);
+		for (String invalid : List.of("catalog://{+host}", "repo://tree/{+path}/tail",
+				"classpath:templates?q={+q}", "classpath:templates#{+fragment}",
+				"repo://tree/path?q={+q}", "repo://tree/path#{+fragment}",
+				"catalog://items?x=1{?q}", "catalog://items#f{?q}", "catalog://items{?q}/tail",
+				"catalog://items{?q,q}", "catalog://items/{q}{?q}", "catalog://items{?q,}"))
+			Assertions.assertThrows(IllegalArgumentException.class, () -> McpLevelOneUriTemplate.parse(invalid), invalid);
+
+		String fields = java.util.stream.IntStream.range(0, 33)
+				.mapToObj(index -> "q" + index).collect(java.util.stream.Collectors.joining(","));
+		Assertions.assertThrows(IllegalArgumentException.class, () -> McpLevelOneUriTemplate.parse("test://h{?" + fields + "}"));
+		Assertions.assertThrows(IllegalArgumentException.class, () -> McpLevelOneUriTemplate.parse(
+				"test://h/" + "é".repeat(1_350) + "{?" + "q".repeat(128) + "}"));
+
+		Assertions.assertTrue(tree.potentiallyOverlaps(McpLevelOneUriTemplate.parse("repo://tree/src/{name}")));
+		Assertions.assertTrue(tree.potentiallyOverlaps(McpLevelOneUriTemplate.parse("repo://tree/%41/{name}")));
+		Assertions.assertTrue(query.potentiallyOverlaps(McpLevelOneUriTemplate.parse("catalog://items/{id}")));
+		Assertions.assertTrue(query.potentiallyOverlaps(McpLevelOneUriTemplate.parse("catalog://items/{id}?limit=2")));
+		Assertions.assertTrue(query.potentiallyOverlaps(McpLevelOneUriTemplate.parse("catalog://items/{id}?q=ok&limit=2")));
+		Assertions.assertFalse(query.potentiallyOverlaps(McpLevelOneUriTemplate.parse("catalog://items/{id}?unknown=2")));
 	}
 
 	@Test

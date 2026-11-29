@@ -28,6 +28,7 @@ import java.lang.annotation.Target;
  * <p>
  * Path parameters cannot use {@code Optional<T>}; varargs path parameters must use {@code String}.
  * Apply only one Soklet binding annotation to each parameter.
+ * A converter for the declared generic type takes precedence over a converter for its raw class.
  * <p>
  * Varargs placeholders match zero or more path components. With the default parameter provider and String converter,
  * a suffix with no components is injected as {@code ""}. Explicit String converters still run and may reject it.

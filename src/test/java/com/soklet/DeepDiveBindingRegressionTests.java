@@ -1,6 +1,7 @@
 package com.soklet;
 
 import com.soklet.annotation.*;
+import com.soklet.converter.ValueConversionResult;
 import com.soklet.converter.ValueConverter;
 import com.soklet.converter.ValueConverterRegistry;
 import com.soklet.exception.IllegalRequestException;
@@ -138,8 +139,8 @@ class DeepDiveBindingRegressionTests {
 		var registry = ValueConverterRegistry.fromDefaults();
 		for (Class<?> type : List.of(BigInteger.class, BigDecimal.class, Number.class)) {
 			var converter = registry.get(String.class, type).orElseThrow();
-			assertTrue(converter.convert("9".repeat(4_096)).isPresent());
-			assertThrows(com.soklet.converter.ValueConversionException.class, () -> converter.convert("9".repeat(4_097)), type.getName());
+			assertInstanceOf(ValueConversionResult.Converted.class, converter.convert("9".repeat(4_096)));
+			assertInstanceOf(ValueConversionResult.Invalid.class, converter.convert("9".repeat(4_097)), type.getName());
 		}
 	}
 
@@ -158,7 +159,7 @@ class DeepDiveBindingRegressionTests {
 		ValueConverter<String, Integer> converter = new ValueConverter<>() {
 			public Type getFromType() { return String.class; }
 			public Type getToType() { return Integer.class; }
-			public Optional<Integer> convert(String from) { return "skip".equals(from) ? Optional.empty() : Optional.of(Integer.valueOf(from)); }
+			public ValueConversionResult<Integer> convert(String from) { return "skip".equals(from) ? ValueConversionResult.empty() : ValueConversionResult.converted(Integer.valueOf(from)); }
 		};
 		SokletSimulator.run(SimulatorConfig.builder().httpServer()
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(ListResource.class)))

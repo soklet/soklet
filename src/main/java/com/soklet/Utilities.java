@@ -40,6 +40,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -67,13 +68,6 @@ import static java.util.Objects.requireNonNull;
 @ThreadSafe
 public final class Utilities {
 	private static final byte @NonNull [] EMPTY_BYTE_ARRAY;
-	// Header maps compare names without case; their value-object hashes must do so too.
-	static int headerHashCode(@NonNull Map<@NonNull String, @NonNull List<@NonNull String>> headers) {
-		int hash = 0;
-		for (Map.Entry<String, List<String>> header : headers.entrySet())
-			hash += header.getKey().toLowerCase(Locale.ROOT).hashCode() ^ header.getValue().hashCode();
-		return hash;
-	}
 
 	@NonNull
 	private static final Pattern HEADER_PERCENT_ENCODING_PATTERN;
@@ -865,7 +859,8 @@ public final class Utilities {
 	/**
 	 * Extracts the raw (un-decoded) query component from a URL.
 	 * <p>
-	 * For example, {@code "/path?a=b&c=d%20e"} would return {@code "a=b&c=d%20e"}.
+	 * For example, {@code "/path?a=b&c=d%20e"} yields {@code "a=b&c=d%20e"},
+	 * and {@code "/path?"} yields a present empty string.
 	 *
 	 * @param url a raw URL or path
 	 * @return the raw query component, or {@link Optional#empty()} if none
@@ -883,8 +878,7 @@ public final class Utilities {
 		int fragment = url.indexOf('#');
 		if (q < 0 || (fragment >= 0 && fragment < q))
 			return Optional.empty();
-		return Optional.ofNullable(trimAggressivelyToNull(url.substring(q + 1,
-				fragment < 0 ? url.length() : fragment)));
+		return Optional.of(url.substring(q + 1, fragment < 0 ? url.length() : fragment));
 	}
 
 	@NonNull
@@ -2122,6 +2116,45 @@ public final class Utilities {
 		return trimmed == null ? "" : trimmed;
 	}
 
+	static @NonNull Set<@NonNull String> closingResponseTransportHeaders(@NonNull MarshaledResponse response) {
+		Set<String> names = new HashSet<>(Set.of("connection", "keep-alive", "content-length",
+				"transfer-encoding", "te", "trailer", "upgrade", "proxy-connection"));
+		for (String value : response.getHeaders().getOrDefault("Connection", List.of()))
+			for (String name : value.split(",", -1))
+				names.add(name.trim().toLowerCase(Locale.ROOT));
+		if (response.getStatusCode() == 426) {
+			requireUpgradeProtocols(response);
+			names.remove("upgrade");
+		}
+		return names;
+	}
+
+	static @NonNull String closingResponseConnection(int statusCode) {
+		return statusCode == 426 ? "Upgrade, close" : "close";
+	}
+
+	static void requireUpgradeProtocols(@NonNull MarshaledResponse response) {
+		List<String> values = response.getHeaders().getOrDefault("Upgrade", List.of());
+		if (values.isEmpty() || !values.stream().allMatch(Utilities::validUpgradeValue))
+			throw new IllegalArgumentException("HTTP 426 requires a valid Upgrade protocol list.");
+	}
+
+	private static boolean validUpgradeValue(@NonNull String value) {
+		for (String entry : value.split(",", -1)) {
+			String protocol = entry.trim();
+			if (protocol.isEmpty()) return false;
+			int separator = protocol.indexOf('/');
+			if (separator == 0 || separator == protocol.length() - 1) return false;
+			for (int index = 0; index < protocol.length(); index++) {
+				char character = protocol.charAt(index);
+				if (character == '/' && index == separator) continue;
+				if (!((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z')
+						|| (character >= '0' && character <= '9') || "!#$%&'*+-.^_`|~".indexOf(character) >= 0)) return false;
+			}
+		}
+		return true;
+	}
+
 	static void validateHeaderNameAndValue(@Nullable String name,
 																 @Nullable String value) {
 		// First, validate name:
@@ -2198,6 +2231,43 @@ public final class Utilities {
 			return String.format("\\u%04X", (int) c);
 
 		return String.valueOf(c);
+	}
+
+	/**
+	 * Returns an immutable header map with lowercase field names for use in comparisons
+	 * and as a hash key. Fields with the same name ignoring case are combined in encounter
+	 * order. Value spelling, order and duplicates are preserved.
+	 *
+	 * @param headers the source header fields
+	 * @return an immutable snapshot with lowercase keys and immutable value lists
+	 */
+	@NonNull
+	public static Map<@NonNull String, @NonNull List<@NonNull String>> normalizeHeaderNames(
+			@NonNull Map<@NonNull String, @NonNull List<@NonNull String>> headers) {
+		requireNonNull(headers);
+		Map<String, List<String>> normalized = new LinkedHashMap<>();
+		headers.forEach((name, values) -> normalized.computeIfAbsent(name.toLowerCase(Locale.ROOT),
+				ignored -> new ArrayList<>()).addAll(values));
+		normalized.replaceAll((name, values) -> List.copyOf(values));
+		return Collections.unmodifiableMap(normalized);
+	}
+
+	// Both inputs are Soklet header maps with case-insensitive lookup and non-null value lists.
+	static boolean headersEqual(@NonNull Map<@NonNull String, @NonNull List<@NonNull String>> first,
+			@NonNull Map<@NonNull String, @NonNull List<@NonNull String>> second) {
+		if (first.size() != second.size())
+			return false;
+		for (Entry<String, List<String>> entry : first.entrySet())
+			if (!entry.getValue().equals(second.get(entry.getKey())))
+				return false;
+		return true;
+	}
+
+	static int headerHashCode(@NonNull Map<@NonNull String, @NonNull List<@NonNull String>> headers) {
+		int hash = 0;
+		for (Entry<String, List<String>> entry : headers.entrySet())
+			hash += entry.getKey().toLowerCase(Locale.ROOT).hashCode() ^ entry.getValue().hashCode();
+		return hash;
 	}
 
 	/**
@@ -2319,7 +2389,7 @@ public final class Utilities {
 
 		List<String> promotedValues = new ArrayList<>(values);
 		promotedValues.add(value);
-		valuesByName.put(name, promotedValues);
+		valuesByName.replace(name, promotedValues);
 	}
 
 	@NonNull

@@ -62,6 +62,8 @@ public final class McpAdmissionRejection {
 	private final McpJsonRpcError jsonRpcError;
 	@NonNull
 	private final Map<@NonNull String, @NonNull List<@NonNull String>> headers;
+	@Nullable
+	private volatile Headers headerFields;
 
 	/**
 	 * Vends a rejection builder primed with an HTTP status and JSON-RPC error.
@@ -130,6 +132,22 @@ public final class McpAdmissionRejection {
 	@NonNull
 	public Map<@NonNull String, @NonNull List<@NonNull String>> getHeaders() {
 		return this.headers;
+	}
+
+	/**
+	 * Returns immutable header fields for case-insensitive lookup and comparison.
+	 * {@link Headers#asMap()} exposes the same occurrences under lowercase names.
+	 *
+	 * @return the header fields
+	 */
+	@NonNull
+	public Headers getHeaderFields() {
+		Headers result = this.headerFields;
+		if (result == null) {
+			result = Headers.fromMap(getHeaders());
+			this.headerFields = result;
+		}
+		return result;
 	}
 
 	/** @return whether every admission-rejection property is structurally equal */

@@ -75,8 +75,9 @@ public class McpRequestStatePublicRuntimeTests {
 		AtomicInteger handlerInvocations = new AtomicInteger();
 		McpToolRegistration<McpJsonObject> tool = McpToolRegistration
 				.withName(APPLICATION_TOOL, java.util.Set.of(com.soklet.McpProtocolVersion.V2026_07_28))
-				.jsonObjectArguments()
-				.handler((request, arguments, features) -> {
+				.inputAndOutputSchemas(McpJsonObject.builder().put("type", "object").build(),
+						McpJsonObject.builder().put("type", "string").put("const", "application state accepted").build())
+				.inlineOperationHandler((request, arguments, features) -> {
 					handlerContexts.add(request);
 					int invocation = handlerInvocations.incrementAndGet();
 					if (invocation == 1) {
@@ -93,8 +94,7 @@ public class McpRequestStatePublicRuntimeTests {
 					Assertions.assertEquals(APPLICATION_STATE, requestState);
 					Assertions.assertTrue(
 							request.getFrameworkRequestState().isEmpty());
-					return McpCompleteResult.fromToolText(
-							"application state accepted");
+					return McpCompleteResult.fromToolStructuredContent(McpJsonString.fromValue("application state accepted"));
 				})
 				.requestStateMode(McpRequestStateMode.APPLICATION_PROTECTED)
 				.build();
@@ -134,7 +134,7 @@ public class McpRequestStatePublicRuntimeTests {
 							+ APPLICATION_STATE + "\"", "");
 			assertSuccess(retry, "application-retry");
 			assertContains(retry.body(), "\"resultType\":\"complete\"");
-			assertContains(retry.body(), "application state accepted");
+			assertContains(retry.body(), "\"structuredContent\":\"application state accepted\"");
 			observer.awaitFinished();
 
 			Assertions.assertEquals(2, handlerInvocations.get());

@@ -495,16 +495,13 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void sse_startStop_doesNotHang() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
-		SseServer sse = SseServer.withPort(ssePort)
+		SseServer sse = SseServer.withPort(0)
 				.host("127.0.0.1")
 				.requestHeaderTimeout(Duration.ofSeconds(3))
 				.build();
 
 		SokletConfig cfg = SokletConfig.withHttpServer(
-				HttpServer.withPort(httpPort).build())
+				HttpServer.withPort(0).build())
 				.sseServer(sse)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(SseNetworkResource.class)))
 				.lifecycleObserver(new QuietLifecycle()) // no noise in test logs
@@ -519,13 +516,11 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void sseRequestReadTimeoutWithoutRequestProgressClosesQuietly() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
 		DefaultMetricsCollector metricsCollector = DefaultMetricsCollector.defaultInstance();
 		CopyOnWriteArrayList<LogEvent> logEvents = new CopyOnWriteArrayList<>();
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.requestHeaderTimeout(Duration.ofMillis(50))
 						.build())
@@ -540,6 +535,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = boundSsePort(cfg);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(2000);
 				Assertions.assertTrue(waitForEof(socket, 3000), "Expected zero-progress SSE request timeout to close the socket");
@@ -555,13 +551,11 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void ssePartialRequestReadTimeoutRecordsTransportFailure() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
 		DefaultMetricsCollector metricsCollector = DefaultMetricsCollector.defaultInstance();
 		CopyOnWriteArrayList<LogEvent> logEvents = new CopyOnWriteArrayList<>();
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.requestHeaderTimeout(Duration.ofMillis(50))
 						.build())
@@ -576,6 +570,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = boundSsePort(cfg);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(2000);
 				socket.getOutputStream().write("GET /sse/abc HTTP/1.1\r\nHo".getBytes(StandardCharsets.UTF_8));
@@ -594,17 +589,14 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void sse_startPortInUseFailsSynchronouslyAndRollsBackSoklet() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
 		try (ServerSocket occupiedSocket = new ServerSocket()) {
-			occupiedSocket.setReuseAddress(true);
-			occupiedSocket.bind(new InetSocketAddress("127.0.0.1", ssePort));
+			occupiedSocket.setReuseAddress(false);
+			occupiedSocket.bind(new InetSocketAddress("127.0.0.1", 0));
 
-			HttpServer httpServer = HttpServer.withPort(httpPort)
+			HttpServer httpServer = HttpServer.withPort(0)
 					.host("127.0.0.1")
 					.build();
-			SseServer sseServer = SseServer.withPort(ssePort)
+			SseServer sseServer = SseServer.withPort(occupiedSocket.getLocalPort())
 					.host("127.0.0.1")
 					.build();
 			DefaultHttpServer internalHttpServer = (DefaultHttpServer) httpServer;
@@ -654,14 +646,11 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void sse_stop_allowsIsStartedDuringShutdownWait() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
-		SseServer sse = SseServer.withPort(ssePort)
+		SseServer sse = SseServer.withPort(0)
 				.host("127.0.0.1")
 				.build();
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
 				.sseServer(sse)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(SseNetworkResource.class)))
 				.lifecycleObserver(new QuietLifecycle()) // no noise in test logs
@@ -732,9 +721,8 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void sse_stopGracefullyShutsDownRequestHandlerExecutorBeforeInterrupting() throws Exception {
-		int ssePort = findFreePort();
 		RecordingExecutorService handlerExecutor = new RecordingExecutorService();
-		SseServer sse = SseServer.withPort(ssePort)
+		SseServer sse = SseServer.withPort(0)
 				.host("127.0.0.1")
 				.requestHandlerExecutorServiceSupplier(() -> handlerExecutor)
 				.build();
@@ -748,6 +736,7 @@ public class SseTests {
 
 		try {
 			server.start();
+			int ssePort = server.getBoundAddress().orElseThrow().getPort();
 			try (Socket ignored = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				// Wait until the accept loop is actually listening before stopping.
 			}
@@ -763,22 +752,20 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void sse_handshakeHeaders_and_basicDelivery() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
-		SseServer sse = SseServer.withPort(ssePort)
+		SseServer sse = SseServer.withPort(0)
 				.host("127.0.0.1")
 				.requestHeaderTimeout(Duration.ofSeconds(5))
 				.verifyConnectionOnceEstablished(false)
 				.build();
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
 				.sseServer(sse)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(SseNetworkResource.class)))
 				.lifecycleObserver(new QuietLifecycle())
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = sse.getBoundAddress().orElseThrow().getPort();
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(4000);
 
@@ -795,7 +782,7 @@ public class SseTests {
 				Assertions.assertTrue(singleHeaderValue("content-type", headers).get().toLowerCase().contains("text/event-stream"),
 						"Missing text/event-stream");
 				Assertions.assertEquals("no", singleHeaderValue("x-accel-buffering", headers).get().toLowerCase());
-				Assertions.assertEquals("keep-alive", singleHeaderValue("connection", headers).get().toLowerCase());
+				Assertions.assertEquals("close", singleHeaderValue("connection", headers).get().toLowerCase());
 				Assertions.assertTrue(headerValues("cache-control", headers).stream().map(String::toLowerCase).collect(Collectors.toSet()).contains("no-cache"), "Missing no-cache");
 				Assertions.assertTrue(headerValues("cache-control", headers).stream().map(String::toLowerCase).collect(Collectors.toSet()).contains("no-transform"), "Missing no-transform");
 
@@ -869,15 +856,13 @@ public class SseTests {
 	@Timeout(value = 60, unit = SECONDS)
 	public void fullClientInitializerAndVerificationHeartbeatReachRealSocket()
 			throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-		SseServer sseServer = SseServer.withPort(ssePort)
+		SseServer sseServer = SseServer.withPort(0)
 				.host("127.0.0.1")
 				.connectionQueueCapacity(6)
 				.heartbeatInterval(Duration.ofSeconds(30))
 				.build();
 		SokletConfig config = SokletConfig.withHttpServer(
-				HttpServer.withPort(httpPort).build())
+				HttpServer.withPort(0).build())
 				.sseServer(sseServer)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(
 						Set.of(LargeCatchupSseResource.class)))
@@ -885,6 +870,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(config, () -> {
+			int ssePort = sseServer.getBoundAddress().orElseThrow().getPort();
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2_000)) {
 				socket.setSoTimeout(4_000);
 				writeHttpGet(socket, "/catchup", ssePort);
@@ -912,21 +898,19 @@ public class SseTests {
 	@Timeout(value = 60, unit = SECONDS)
 	public void clientInitializerOverflowOnRealSocketIsLoggedAndMetered()
 			throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
 		DefaultMetricsCollector metricsCollector =
 				DefaultMetricsCollector.defaultInstance();
 		CopyOnWriteArrayList<LogEvent> logEvents = new CopyOnWriteArrayList<>();
 		CopyOnWriteArrayList<String> streamEvents = new CopyOnWriteArrayList<>();
 		AtomicReference<StreamTermination> termination = new AtomicReference<>();
 		CountDownLatch terminated = new CountDownLatch(1);
-		SseServer sseServer = SseServer.withPort(ssePort)
+		SseServer sseServer = SseServer.withPort(0)
 				.host("127.0.0.1")
 				.connectionQueueCapacity(5)
 				.heartbeatInterval(Duration.ofSeconds(30))
 				.build();
 		SokletConfig config = SokletConfig.withHttpServer(
-				HttpServer.withPort(httpPort).build())
+				HttpServer.withPort(0).build())
 				.sseServer(sseServer)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(
 						Set.of(LargeCatchupSseResource.class)))
@@ -959,6 +943,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(config, () -> {
+			int ssePort = sseServer.getBoundAddress().orElseThrow().getPort();
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2_000)) {
 				socket.setSoTimeout(4_000);
 				writeHttpGet(socket, "/catchup", ssePort);
@@ -998,19 +983,18 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void sseDataPreservesNonCrLfUnicodeSeparators() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-		SseServer sse = SseServer.withPort(ssePort)
+		SseServer sse = SseServer.withPort(0)
 				.host("127.0.0.1")
 				.verifyConnectionOnceEstablished(false).build();
 		SokletConfig config = SokletConfig.withHttpServer(
-				HttpServer.withPort(httpPort).build())
+				HttpServer.withPort(0).build())
 				.sseServer(sse)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(
 						Set.of(UnicodeDataSseResource.class)))
 				.lifecycleObserver(new QuietLifecycle()).build();
 
 		Soklet.run(config, () -> {
+			int ssePort = sse.getBoundAddress().orElseThrow().getPort();
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2_000)) {
 				socket.setSoTimeout(4_000);
 				writeHttpGet(socket, "/unicode-data", ssePort);
@@ -1024,22 +1008,20 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void sse_largeEvent_isFullyWritten() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
-		SseServer sse = SseServer.withPort(ssePort)
+		SseServer sse = SseServer.withPort(0)
 				.host("127.0.0.1")
 				.requestHeaderTimeout(Duration.ofSeconds(5))
 				.verifyConnectionOnceEstablished(false)
 				.build();
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
 				.sseServer(sse)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(SseNetworkResource.class)))
 				.lifecycleObserver(new QuietLifecycle())
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = sse.getBoundAddress().orElseThrow().getPort();
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(12000);
 
@@ -1103,11 +1085,9 @@ public class SseTests {
 	@Test
 	@Timeout(value = 120, unit = SECONDS)
 	public void sse_broadcastMany_underBackpressure_eitherDeliversOrCloses() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
 		BackpressureLifecycle lifecycle = new BackpressureLifecycle();
 
-		SseServer sse = SseServer.withPort(ssePort)
+		SseServer sse = SseServer.withPort(0)
 				.host("127.0.0.1")
 				.requestHeaderTimeout(Duration.ofSeconds(5))
 				.connectionQueueCapacity(1)
@@ -1115,13 +1095,14 @@ public class SseTests {
 				.verifyConnectionOnceEstablished(false)
 				.build();
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
 				.sseServer(sse)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(SseNetworkResource.class)))
 				.lifecycleObserver(lifecycle)
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = sse.getBoundAddress().orElseThrow().getPort();
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(12000);
 
@@ -1154,12 +1135,9 @@ public class SseTests {
 	@Test
 	@Timeout(value = 120, unit = SECONDS)
 	public void sse_backpressure_setsTerminationReason() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
 		BackpressureLifecycle lifecycle = new BackpressureLifecycle();
 
-		SseServer sse = SseServer.withPort(ssePort)
+		SseServer sse = SseServer.withPort(0)
 				.host("127.0.0.1")
 				.requestHeaderTimeout(Duration.ofSeconds(5))
 				.connectionQueueCapacity(1)
@@ -1167,13 +1145,14 @@ public class SseTests {
 				.verifyConnectionOnceEstablished(false)
 				.build();
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
 				.sseServer(sse)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(SseNetworkResource.class)))
 				.lifecycleObserver(lifecycle)
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = sse.getBoundAddress().orElseThrow().getPort();
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(12000);
 
@@ -1203,15 +1182,12 @@ public class SseTests {
 	@Test
 	@Timeout(value = 120, unit = SECONDS)
 	public void sse_stopClosesConnection() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
-		SseServer sse = SseServer.withPort(ssePort)
+		SseServer sse = SseServer.withPort(0)
 				.host("127.0.0.1")
 				.requestHeaderTimeout(Duration.ofSeconds(5))
 				.build();
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
 				.sseServer(sse)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(SseNetworkResource.class)))
 				.lifecycleObserver(new QuietLifecycle())
@@ -1221,6 +1197,7 @@ public class SseTests {
 		try (SokletTestScope appScope = SokletTestScope.of(Soklet.fromConfig(cfg))) {
 			Soklet app = appScope.soklet();
 			app.start();
+			int ssePort = sse.getBoundAddress().orElseThrow().getPort();
 
 			Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000);
 			socket.setSoTimeout(6000);
@@ -1248,17 +1225,15 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void sseStopTerminatesConnectionWithoutRequiringQueuedEventDelivery() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
 		BackpressureLifecycle lifecycle = new BackpressureLifecycle();
 		AtomicReference<Throwable> stopFailure = new AtomicReference<>();
 
-		SseServer sse = SseServer.withPort(ssePort)
+		SseServer sse = SseServer.withPort(0)
 				.host("127.0.0.1")
 				.requestHeaderTimeout(Duration.ofSeconds(5))
 				.build();
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
 				.sseServer(sse)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(SseNetworkResource.class)))
 				.lifecycleObserver(lifecycle)
@@ -1269,6 +1244,7 @@ public class SseTests {
 		try (SokletTestScope appScope = SokletTestScope.of(Soklet.fromConfig(cfg))) {
 			Soklet app = appScope.soklet();
 			app.start();
+			int ssePort = sse.getBoundAddress().orElseThrow().getPort();
 
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(6000);
@@ -1330,10 +1306,10 @@ public class SseTests {
 			for (boolean failsafe : List.of(false, true)) {
 				try (BlockingWriteSocketChannel channel = new BlockingWriteSocketChannel()) {
 					Method writer = DefaultSseServer.class.getDeclaredMethod(failsafe ? "writeFailsafeHandshakeAndClose"
-							: "writeMarshaledResponseToChannel", SocketChannel.class, failsafe ? byte[].class : MarshaledResponse.class);
+							: "writeHandshakeFully", SocketChannel.class, byte[].class);
 					writer.setAccessible(true);
 					long started = System.nanoTime();
-					Object response = failsafe ? new byte[]{1} : MarshaledResponse.withStatusCode(401).body(new byte[]{1}).build();
+					byte[] response = new byte[]{1};
 					if (failsafe) writer.invoke(server, channel, response);
 					else {
 						InvocationTargetException failure = Assertions.assertThrows(InvocationTargetException.class,
@@ -1346,10 +1322,10 @@ public class SseTests {
 				}
 			}
 			DefaultSseServer disabled = (DefaultSseServer) SseServer.withPort(0).writeTimeout(Duration.ZERO).build();
-			Method writer = DefaultSseServer.class.getDeclaredMethod("writeMarshaledResponseToChannel", SocketChannel.class, MarshaledResponse.class);
+			Method writer = DefaultSseServer.class.getDeclaredMethod("writeHandshakeFully", SocketChannel.class, byte[].class);
 			writer.setAccessible(true);
 			try (PartialWriteSocketChannel channel = new PartialWriteSocketChannel(4)) {
-				writer.invoke(disabled, channel, MarshaledResponse.fromStatusCode(401));
+				writer.invoke(disabled, channel, new byte[]{1});
 				Assertions.assertTrue(channel.getWrittenBytes().length > 0);
 			}
 		} finally {
@@ -1671,17 +1647,14 @@ public class SseTests {
 	@Test
 	@Timeout(value = 75, unit = SECONDS)
 	public void sse_stop_setsTerminationReason_serverStop() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
 		TerminationReasonLifecycle lifecycle = new TerminationReasonLifecycle();
 
-		SseServer sse = SseServer.withPort(ssePort)
+		SseServer sse = SseServer.withPort(0)
 				.host("127.0.0.1")
 				.requestHeaderTimeout(Duration.ofSeconds(5))
 				.build();
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
 				.sseServer(sse)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(SseNetworkResource.class)))
 				.lifecycleObserver(lifecycle)
@@ -1691,6 +1664,7 @@ public class SseTests {
 		try (SokletTestScope appScope = SokletTestScope.of(Soklet.fromConfig(cfg))) {
 			Soklet app = appScope.soklet();
 			app.start();
+			int ssePort = sse.getBoundAddress().orElseThrow().getPort();
 
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(4000);
@@ -1715,20 +1689,17 @@ public class SseTests {
 	@Test
 	@Timeout(value = 80, unit = SECONDS)
 	public void sse_clientClose_setsTerminationReason_remoteClose() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
 		TerminationReasonLifecycle lifecycle = new TerminationReasonLifecycle();
 		DefaultMetricsCollector metricsCollector = DefaultMetricsCollector.defaultInstance();
 
-		SseServer sse = SseServer.withPort(ssePort)
+		SseServer sse = SseServer.withPort(0)
 				.host("127.0.0.1")
 				.requestHeaderTimeout(Duration.ofSeconds(5))
 				.heartbeatInterval(Duration.ofSeconds(1))
 				.verifyConnectionOnceEstablished(false)
 				.build();
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
 				.sseServer(sse)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(SseNetworkResource.class)))
 				.lifecycleObserver(lifecycle)
@@ -1736,6 +1707,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = sse.getBoundAddress().orElseThrow().getPort();
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(4000);
 
@@ -1758,9 +1730,6 @@ public class SseTests {
 	@Test
 	@Timeout(value = 70, unit = SECONDS)
 	public void sseHandshakeClientCloseDoesNotRecordTransportFailure() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
 		BlockingHandshakeResource.prepare(1);
 		DefaultMetricsCollector metricsCollector = DefaultMetricsCollector.defaultInstance();
 		CountDownLatch handshakeSettled = new CountDownLatch(1);
@@ -1796,8 +1765,8 @@ public class SseTests {
 			}
 		};
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.heartbeatInterval(Duration.ofMillis(200))
 						.requestHeaderTimeout(Duration.ofSeconds(5))
@@ -1813,6 +1782,7 @@ public class SseTests {
 
 		try {
 			Soklet.run(cfg, () -> {
+				int ssePort = boundSsePort(cfg);
 				try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 					socket.setSoTimeout(4000);
 					socket.setSoLinger(true, 0);
@@ -1853,25 +1823,23 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void sse_concurrentConnectionLimit_rejectsExtraHandshakes() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
 		BlockingHandshakeResource.prepare(2);
 
-		SseServer sse = SseServer.withPort(ssePort)
+		SseServer sse = SseServer.withPort(0)
 				.host("127.0.0.1")
 				.requestHeaderTimeout(Duration.ofSeconds(5))
 				.verifyConnectionOnceEstablished(false)
 				.concurrentConnectionLimit(1)
 				.build();
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
 				.sseServer(sse)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(BlockingHandshakeResource.class)))
 				.lifecycleObserver(new QuietLifecycle())
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = sse.getBoundAddress().orElseThrow().getPort();
 			try (Socket socket1 = connectWithRetry("127.0.0.1", ssePort, 2000);
 					 Socket socket2 = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket1.setSoTimeout(4000);
@@ -1905,25 +1873,23 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void sse_concurrentConnectionLimitZeroDisablesCap() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
 		BlockingHandshakeResource.prepare(2);
 
-		SseServer sse = SseServer.withPort(ssePort)
+		SseServer sse = SseServer.withPort(0)
 				.host("127.0.0.1")
 				.requestHeaderTimeout(Duration.ofSeconds(5))
 				.verifyConnectionOnceEstablished(false)
 				.concurrentConnectionLimit(0)
 				.build();
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
 				.sseServer(sse)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(BlockingHandshakeResource.class)))
 				.lifecycleObserver(new QuietLifecycle())
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = sse.getBoundAddress().orElseThrow().getPort();
 			try (Socket socket1 = connectWithRetry("127.0.0.1", ssePort, 2000);
 					 Socket socket2 = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket1.setSoTimeout(4000);
@@ -1949,14 +1915,39 @@ public class SseTests {
 	}
 
 	@Test
+	@Timeout(value = 30, unit = SECONDS)
+	public void parsedHeadHasNoBodyWhenTheRequestExecutorRejectsIt() throws Exception {
+		BlockingRejectHandshakeResource.prepare(1);
+		SseServer server = SseServer.withPort(0).host("127.0.0.1")
+				.requestHandlerExecutorServiceSupplier(() -> new ThreadPoolExecutor(1, 1, 0, SECONDS, new java.util.concurrent.SynchronousQueue<>()))
+				.build();
+		SokletConfig config = SokletConfig.withSseServer(server)
+				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(BlockingRejectHandshakeResource.class)))
+				.lifecycleObserver(new QuietLifecycle()).build();
+		Soklet.run(config, () -> {
+			int port = server.getBoundAddress().orElseThrow().getPort();
+			try (Socket held = connectWithRetry("127.0.0.1", port, 2000)) {
+				writeHttpGet(held, "/sse/queue-limit", port);
+				BlockingRejectHandshakeResource.awaitReady(5, SECONDS);
+				try (Socket head = connectWithRetry("127.0.0.1", port, 2000)) {
+					head.setSoTimeout(3000);
+					head.getOutputStream().write("HEAD /sse/queue-limit HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+					String raw = new String(head.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+					Assertions.assertTrue(raw.startsWith("HTTP/1.1 503"), raw);
+					Assertions.assertTrue(raw.endsWith("\r\n\r\n"), raw);
+				}
+			} finally {
+				BlockingRejectHandshakeResource.release();
+			}
+		});
+	}
+
+	@Test
 	@Timeout(value = 120, unit = SECONDS)
 	public void sse_requestHandlerQueueCapacity_rejectsWhenFull() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
 		BlockingRejectHandshakeResource.prepare(1);
 
-		SseServer sse = SseServer.withPort(ssePort)
+		SseServer sse = SseServer.withPort(0)
 				.host("127.0.0.1")
 				.requestHeaderTimeout(Duration.ofSeconds(5))
 				.requestHandlerTimeout(Duration.ofSeconds(5))
@@ -1966,13 +1957,14 @@ public class SseTests {
 				.verifyConnectionOnceEstablished(false)
 				.build();
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
 				.sseServer(sse)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(BlockingRejectHandshakeResource.class)))
 				.lifecycleObserver(new QuietLifecycle())
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = sse.getBoundAddress().orElseThrow().getPort();
 			ExecutorService requestExecutor = ((DefaultSseServer) sse).getRequestHandlerExecutorService().orElse(null);
 			ThreadPoolExecutor requestPool = requestExecutor instanceof ThreadPoolExecutor
 					? (ThreadPoolExecutor) requestExecutor
@@ -2053,12 +2045,9 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void handshake_rejected_writes_status_body_and_cookies() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
 		// Resource returns a REJECTED handshake with 403, a body, a header, and a Set-Cookie
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.requestHeaderTimeout(Duration.ofSeconds(5))
 						.build())
@@ -2067,6 +2056,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = boundSsePort(cfg);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(4000);
 				writeHttpGet(socket, "/sse/reject", ssePort);
@@ -2102,11 +2092,8 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void handshake_unknown_path_returns_404_and_closes() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.requestHeaderTimeout(Duration.ofSeconds(5))
 						.build())
@@ -2115,6 +2102,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = boundSsePort(cfg);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(4000);
 
@@ -2135,11 +2123,8 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void handshake_rejects_transfer_encoding() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.requestHeaderTimeout(Duration.ofSeconds(5))
 						.build())
@@ -2148,6 +2133,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = boundSsePort(cfg);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(4000);
 				String req = "GET /sse/abc HTTP/1.1\r\n"
@@ -2170,11 +2156,8 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void handshake_rejects_nonzero_content_length() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.requestHeaderTimeout(Duration.ofSeconds(5))
 						.build())
@@ -2183,6 +2166,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = boundSsePort(cfg);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(4000);
 				String req = "GET /sse/abc HTTP/1.1\r\n"
@@ -2205,11 +2189,8 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void handshake_rejects_missing_host() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.requestHeaderTimeout(Duration.ofSeconds(5))
 						.build())
@@ -2218,6 +2199,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = boundSsePort(cfg);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(4000);
 				String req = "GET /sse/abc HTTP/1.1\r\n"
@@ -2239,11 +2221,8 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void handshake_rejects_invalid_host() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.requestHeaderTimeout(Duration.ofSeconds(5))
 						.build())
@@ -2252,6 +2231,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = boundSsePort(cfg);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(4000);
 				String req = "GET /sse/abc HTTP/1.1\r\n"
@@ -2273,11 +2253,8 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void handshake_rejects_expect_header() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.requestHeaderTimeout(Duration.ofSeconds(5))
 						.build())
@@ -2286,6 +2263,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = boundSsePort(cfg);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(4000);
 				String req = "GET /sse/abc HTTP/1.1\r\n"
@@ -2308,11 +2286,8 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void handshake_rejects_control_char_header_value() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.requestHeaderTimeout(Duration.ofSeconds(5))
 						.build())
@@ -2321,6 +2296,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = boundSsePort(cfg);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(4000);
 				ByteArrayOutputStream req = new ByteArrayOutputStream();
@@ -2345,11 +2321,8 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void handshake_allows_obsText_in_header_value() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.requestHeaderTimeout(Duration.ofSeconds(5))
 						.build())
@@ -2358,6 +2331,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = boundSsePort(cfg);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(4000);
 				ByteArrayOutputStream req = new ByteArrayOutputStream();
@@ -2382,13 +2356,10 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void handshake_times_out_returns_503_and_closes() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
 		BlockingHandshakeResource.prepare(1);
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.requestHeaderTimeout(Duration.ofSeconds(5))
 						.requestHandlerTimeout(Duration.ofMillis(200))
@@ -2399,6 +2370,7 @@ public class SseTests {
 
 		try {
 			Soklet.run(cfg, () -> {
+				int ssePort = boundSsePort(cfg);
 				try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 					socket.setSoTimeout(4000);
 					writeHttpGet(socket, "/sse/limit", ssePort);
@@ -2419,16 +2391,14 @@ public class SseTests {
 	@Timeout(value = 75, unit = SECONDS)
 	public void handshakeTimeoutApplicationCallbackDoesNotBlockSharedScheduler()
 			throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
 		BlockingHandshakeResource.prepare(1);
 		BlockingTimeoutLifecycle lifecycle = new BlockingTimeoutLifecycle();
-		DefaultSseServer sse = (DefaultSseServer) SseServer.withPort(ssePort)
+		DefaultSseServer sse = (DefaultSseServer) SseServer.withPort(0)
 				.host("127.0.0.1")
 				.requestHeaderTimeout(Duration.ofSeconds(5))
 				.requestHandlerTimeout(Duration.ofSeconds(1)).build();
 		SokletConfig config = SokletConfig.withHttpServer(
-				HttpServer.withPort(httpPort).build())
+				HttpServer.withPort(0).build())
 				.sseServer(sse)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(
 						Set.of(BlockingHandshakeResource.class)))
@@ -2436,6 +2406,7 @@ public class SseTests {
 
 		try {
 			Soklet.run(config, () -> {
+				int ssePort = sse.getBoundAddress().orElseThrow().getPort();
 				try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2_000)) {
 					socket.setSoTimeout(4_000);
 					writeHttpGet(socket, "/sse/limit", ssePort);
@@ -2467,14 +2438,13 @@ public class SseTests {
 	@Timeout(value = 60, unit = SECONDS)
 	public void timeoutInterruptOwnsFailureClassificationAndDoesNotMeterTaskError()
 			throws Exception {
-		int ssePort = findFreePort();
 		CountDownLatch handlerEntered = new CountDownLatch(1);
 		CountDownLatch handlerInterrupted = new CountDownLatch(1);
 		DefaultMetricsCollector metricsCollector =
 				DefaultMetricsCollector.defaultInstance();
 		CopyOnWriteArrayList<SseConnection.HandshakeFailureReason> failures =
 				new CopyOnWriteArrayList<>();
-		DefaultSseServer server = (DefaultSseServer) SseServer.withPort(ssePort)
+		DefaultSseServer server = (DefaultSseServer) SseServer.withPort(0)
 				.host("127.0.0.1")
 				.requestHeaderTimeout(Duration.ofSeconds(5))
 				.requestHandlerTimeout(Duration.ofSeconds(1))
@@ -2509,6 +2479,7 @@ public class SseTests {
 
 		try {
 			server.start();
+			int ssePort = server.getBoundAddress().orElseThrow().getPort();
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2_000)) {
 				socket.setSoTimeout(4_000);
 				writeHttpGet(socket, "/tests/interrupt-timeout", ssePort);
@@ -2538,11 +2509,8 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void handshake_read_times_out_returns_408_and_closes() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.requestHeaderTimeout(Duration.ofMillis(200))
 						.build())
@@ -2551,6 +2519,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = boundSsePort(cfg);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(4000);
 
@@ -2574,11 +2543,8 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void handshake_rejected_respects_explicit_content_length() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.requestHeaderTimeout(Duration.ofSeconds(5))
 						.build())
@@ -2587,6 +2553,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = boundSsePort(cfg);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(4000);
 				writeHttpGet(socket, "/sse/reject-explicit-cl", ssePort);
@@ -2609,17 +2576,16 @@ public class SseTests {
 	@Timeout(value = 60, unit = SECONDS)
 	public void acceptedHandshakeRejectsApplicationTransferEncoding()
 			throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
 		SokletConfig config = SokletConfig.withHttpServer(
-				HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+				HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1").build())
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(
 						Set.of(AcceptedWithTransferEncoding.class)))
 				.lifecycleObserver(new QuietLifecycle()).build();
 
 		Soklet.run(config, () -> {
+			int ssePort = boundSsePort(config);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2_000)) {
 				socket.setSoTimeout(4_000);
 				writeHttpGet(socket, "/sse/accepted-transfer-encoding", ssePort);
@@ -2637,17 +2603,16 @@ public class SseTests {
 	@Timeout(value = 60, unit = SECONDS)
 	public void acceptedHandshakeCanonicalizesApplicationKeepAliveHeaders()
 			throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
 		SokletConfig config = SokletConfig.withHttpServer(
-				HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+				HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1").build())
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(
 						Set.of(AcceptedWithKeepAliveHeaders.class)))
 				.lifecycleObserver(new QuietLifecycle()).build();
 
 		Soklet.run(config, () -> {
+			int ssePort = boundSsePort(config);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2_000)) {
 				socket.setSoTimeout(4_000);
 				writeHttpGet(socket, "/sse/accepted-keep-alive", ssePort);
@@ -2661,7 +2626,7 @@ public class SseTests {
 								"Connection:", 0, "Connection:".length()))
 						.count(), rawHeaders);
 				Assertions.assertTrue(headerLines.stream().anyMatch(line ->
-						line.equalsIgnoreCase("Connection: keep-alive")), rawHeaders);
+						line.equalsIgnoreCase("Connection: close")), rawHeaders);
 				Assertions.assertFalse(headerLines.stream().anyMatch(line ->
 						line.regionMatches(true, 0, "Keep-Alive:", 0,
 								"Keep-Alive:".length())), rawHeaders);
@@ -2672,15 +2637,13 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void sseAccepted_includesCorsHeaders_whenAllOriginsAuthorizer() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
 		String origin = "https://app.example";
 
 		// Accepts any Origin; credentials=true implies ACAO "*" -> normalized to request Origin + "Vary: Origin"
 		CorsAuthorizer cors = CorsAuthorizer.acceptAllInstance();
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.requestHeaderTimeout(Duration.ofSeconds(5))
 						.build())
@@ -2689,6 +2652,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = boundSsePort(cfg);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2500)) {
 				socket.setSoTimeout(4000);
 				writeHttpGet(socket, "/sse/cors-ok", ssePort, origin);
@@ -2718,14 +2682,12 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void sseRejected_includesCorsHeaders_whenAllOriginsAuthorizer() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
 		String origin = "https://app.example";
 
 		CorsAuthorizer cors = CorsAuthorizer.acceptAllInstance();
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.requestHeaderTimeout(Duration.ofSeconds(5))
 						.build())
@@ -2734,6 +2696,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = boundSsePort(cfg);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2500)) {
 				socket.setSoTimeout(4000);
 				writeHttpGet(socket, "/sse/cors-reject", ssePort, origin);
@@ -2761,15 +2724,13 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void sseAccepted_omitsCorsHeaders_whenOriginNotWhitelisted() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
 		String origin = "https://not-allowed.example";
 
 		// Only allow https://ok.example
 		CorsAuthorizer cors = CorsAuthorizer.fromWhitelistAuthorizer(o -> "https://ok.example".equalsIgnoreCase(o));
 
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.requestHeaderTimeout(Duration.ofSeconds(5))
 						.build())
@@ -2778,6 +2739,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = boundSsePort(cfg);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2500)) {
 				socket.setSoTimeout(4000);
 				writeHttpGet(socket, "/sse/cors-ok", ssePort, origin);
@@ -2855,7 +2817,7 @@ public class SseTests {
 		public SseHandshakeResult accept() {
 			return SseHandshakeResult.Accepted.builder()
 					.headers(Map.of(
-							"Connection", List.of("close"),
+							"Connection", List.of("keep-alive"),
 							"Keep-Alive", List.of("timeout=5, max=1000")))
 					.build();
 		}
@@ -2954,18 +2916,16 @@ public class SseTests {
 
 	@Test
 	public void ssePreservesBlankLines() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
 		SokletConfig config = SokletConfig
-				.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort)
+				.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0)
 						.verifyConnectionOnceEstablished(false)
 						.build())
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(SseBasicHandshakeResource.class)))
 				.build();
 
 		Soklet.run(config, () -> {
+			int ssePort = boundSsePort(config);
 			// handshake
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(3000);
@@ -3104,8 +3064,7 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void startedDefaultSseServerRejectsTooManyHeadersWith431() throws Exception {
-		int ssePort = findFreePort();
-		SokletConfig config = SokletConfig.withSseServer(SseServer.withPort(ssePort)
+		SokletConfig config = SokletConfig.withSseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.maximumHeaderCount(1)
 						.build())
@@ -3114,6 +3073,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(config, () -> {
+			int ssePort = boundSsePort(config);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(3000);
 				socket.getOutputStream().write(("GET /sse HTTP/1.1\r\n"
@@ -3131,8 +3091,7 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void startedDefaultSseServerRejectsTooLargeHeadersWith431() throws Exception {
-		int ssePort = findFreePort();
-		SokletConfig config = SokletConfig.withSseServer(SseServer.withPort(ssePort)
+		SokletConfig config = SokletConfig.withSseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.maximumRequestSizeInBytes(64)
 						.maximumHeadersSizeInBytes(19)
@@ -3142,6 +3101,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(config, () -> {
+			int ssePort = boundSsePort(config);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(3000);
 				socket.getOutputStream().write(("GET /sse HTTP/1.1\r\n"
@@ -3159,8 +3119,7 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void startedDefaultSseServerRejectsTooLongRequestTargetWith414() throws Exception {
-		int ssePort = findFreePort();
-		SokletConfig config = SokletConfig.withSseServer(SseServer.withPort(ssePort)
+		SokletConfig config = SokletConfig.withSseServer(SseServer.withPort(0)
 						.host("127.0.0.1")
 						.maximumRequestTargetLengthInBytes(4)
 						.build())
@@ -3169,6 +3128,7 @@ public class SseTests {
 				.build();
 
 		Soklet.run(config, () -> {
+			int ssePort = boundSsePort(config);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(3000);
 				socket.getOutputStream().write(("GET /too-long HTTP/1.1\r\n"
@@ -3212,16 +3172,14 @@ public class SseTests {
 
 	@Test
 	public void sseHandlesNonGetsCorrectly() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
 		SokletConfig config = SokletConfig
-				.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort).build())
+				.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0).build())
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(SseBasicHandshakeResource.class)))
 				.build();
 
 		Soklet.run(config, () -> {
+			int ssePort = boundSsePort(config);
 			// handshake
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2000)) {
 				socket.setSoTimeout(3000);
@@ -3243,15 +3201,13 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void sseHandshake_allowsExtraSpacesInRequestLine() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort).host("127.0.0.1").build())
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0).host("127.0.0.1").build())
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(SseBasicHandshakeResource.class)))
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = boundSsePort(cfg);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2500)) {
 				socket.setSoTimeout(4000);
 				// Note the extra spaces after GET and before HTTP/1.1
@@ -3269,15 +3225,13 @@ public class SseTests {
 	@Test
 	@Timeout(value = 60, unit = SECONDS)
 	public void sseHandshake_acceptsAbsoluteRequestTarget() throws Exception {
-		int httpPort = findFreePort();
-		int ssePort = findFreePort();
-
-		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).build())
-				.sseServer(SseServer.withPort(ssePort).host("127.0.0.1").build())
+		SokletConfig cfg = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
+				.sseServer(SseServer.withPort(0).host("127.0.0.1").build())
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(SseBasicHandshakeResource.class)))
 				.build();
 
 		Soklet.run(cfg, () -> {
+			int ssePort = boundSsePort(cfg);
 			try (Socket socket = connectWithRetry("127.0.0.1", ssePort, 2500)) {
 				socket.setSoTimeout(4000);
 				String req = "GET http://127.0.0.1:" + ssePort + "/sse HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n";
@@ -3936,7 +3890,7 @@ public class SseTests {
 	}
 
 	@Test
-	public void writeMarshaledResponseToChannel_handlesPartialWrites() throws Exception {
+	public void finiteHandshakeHandlesPartialWrites() throws Exception {
 		DefaultSseServer server = (DefaultSseServer) SseServer.withPort(0)
 				.writeTimeout(Duration.ZERO).build();
 		ResponseCookie cookie = ResponseCookie.with("session", "abc").path("/").build();
@@ -3952,9 +3906,12 @@ public class SseTests {
 
 		PartialWriteSocketChannel channel = new PartialWriteSocketChannel(3);
 
-		Method method = DefaultSseServer.class.getDeclaredMethod("writeMarshaledResponseToChannel", SocketChannel.class, MarshaledResponse.class);
-		method.setAccessible(true);
-		method.invoke(server, channel, response);
+		Method serializer = DefaultSseServer.class.getDeclaredMethod("createHandshakeHttpResponse", HttpRequestResult.class);
+		serializer.setAccessible(true);
+		byte[] bytes = (byte[]) serializer.invoke(server, HttpRequestResult.withMarshaledResponse(response).build());
+		Method writer = DefaultSseServer.class.getDeclaredMethod("writeHandshakeFully", SocketChannel.class, byte[].class);
+		writer.setAccessible(true);
+		writer.invoke(server, channel, bytes);
 
 		String output = new String(channel.getWrittenBytes(), StandardCharsets.UTF_8);
 		String[] parts = output.split("\\r?\\n\\r?\\n", 2);
@@ -4821,6 +4778,10 @@ public class SseTests {
 	private static String firstOrEmpty(Map<String, List<String>> headers, String key) {
 		List<String> v = headers.getOrDefault(key.toLowerCase(Locale.ROOT), List.of());
 		return v.isEmpty() ? "" : v.stream().findFirst().get();
+	}
+
+	private static int boundSsePort(SokletConfig config) {
+		return config.getSseServer().orElseThrow().getBoundAddress().orElseThrow().getPort();
 	}
 
 	private static void writeHttpGet(Socket socket, String path, int port) throws IOException {

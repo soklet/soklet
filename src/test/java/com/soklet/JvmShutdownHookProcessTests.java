@@ -23,8 +23,6 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
-import java.net.InetAddress;
-import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -61,17 +59,9 @@ final class JvmShutdownHookProcessTests {
     private void verifySignalShutdown(String mode) throws Exception {
         Assumptions.assumeFalse(System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("windows"),
                 "Process.destroy delivers SIGTERM on the supported Unix test hosts");
-        int httpPort;
-        int ssePort;
-        int mcpPort;
-        InetAddress loopback = InetAddress.getByName("127.0.0.1");
-        try (ServerSocket http = new ServerSocket(0, 0, loopback);
-             ServerSocket sse = new ServerSocket(0, 0, loopback);
-             ServerSocket mcp = new ServerSocket(0, 0, loopback)) {
-            httpPort = http.getLocalPort();
-            ssePort = sse.getLocalPort();
-            mcpPort = mcp.getLocalPort();
-        }
+        int httpPort = TestSupport.findFreePort();
+        int ssePort = TestSupport.findFreePort();
+        int mcpPort = TestSupport.findFreePort();
         Path ready = this.directory.resolve(mode + "-ready");
         Path entered = this.directory.resolve(mode + "-host-entered");
         Path release = this.directory.resolve(mode + "-host-release");

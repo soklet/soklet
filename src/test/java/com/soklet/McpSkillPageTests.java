@@ -175,7 +175,7 @@ class McpSkillPageTests {
 	void resultFamilyIsSealedAndConstructionSurfacesArePrivate() {
 		assertTrue(McpOperationResult.class.isSealed());
 		assertEquals(Set.of(McpCompleteResult.class, McpInputRequiredResult.class, McpTaskCreatedResult.class,
-				McpResourcePage.class, McpArgumentCompletionResult.class, McpSkillPage.class),
+				McpResourcePage.class, McpArgumentCompletionResult.class, McpSkillPage.class, McpProtocolErrorResult.class),
 				Set.of(McpOperationResult.class.getPermittedSubclasses()));
 		for (Class<?> type : List.of(McpSkillPage.class, McpSkillPage.Builder.class, McpSkillListContext.class)) {
 			assertTrue(Modifier.isFinal(type.getModifiers()));

@@ -38,6 +38,7 @@ import static java.util.Objects.requireNonNull;
  * This helper supports cache validation and optimistic concurrency for application responses without forcing resource
  * methods into {@link MarshaledResponse}. Applications still own representation validators: choose the current
  * {@link EntityTag}, {@code Last-Modified} instant, cache headers, and normal success response.
+ * A future last-modified time is capped at the time of evaluation or header construction.
  * <p>
  * When a request precondition requires an immediate response, {@link #responseFor(Request, EntityTag, Instant)}
  * returns a bodyless {@link Response} with status {@code 304 Not Modified} or {@code 412 Precondition Failed}.
@@ -120,7 +121,7 @@ public final class ConditionalRequests {
 			@Nullable EntityTag entityTag, @Nullable Instant lastModified) {
 		requireNonNull(request);
 		return ConditionalRequestEvaluator.evaluate(ConditionalRequestEvaluator.RequestContext.fromRequest(request),
-				entityTag, lastModified, true);
+				entityTag, ConditionalRequestEvaluator.effectiveLastModified(lastModified, Instant.now()), true);
 	}
 
 	/**
@@ -190,8 +191,9 @@ public final class ConditionalRequests {
 																						 @Nullable Map<@NonNull String, @NonNull List<@NonNull String>> extraHeaders) {
 		requireNonNull(request);
 		Map<String, List<String>> copiedExtraHeaders = copyExtraHeaders(extraHeaders);
-		Instant truncatedLastModified = lastModified == null ? null : ConditionalRequestEvaluator.truncateToSeconds(lastModified);
-		ConditionalRequestResult result = evaluate(request, entityTag, truncatedLastModified);
+		Instant truncatedLastModified = ConditionalRequestEvaluator.effectiveLastModified(lastModified, Instant.now());
+		ConditionalRequestResult result = ConditionalRequestEvaluator.evaluate(
+				ConditionalRequestEvaluator.RequestContext.fromRequest(request), entityTag, truncatedLastModified, true);
 
 		return switch (result) {
 			case ConditionalRequestResult.Proceed ignored -> Optional.empty();
@@ -210,7 +212,7 @@ public final class ConditionalRequests {
 	@NonNull
 	public static Map<@NonNull String, @NonNull List<@NonNull String>> validatorHeaders(@Nullable EntityTag entityTag,
 																																										 @Nullable Instant lastModified) {
-		return validatorHeadersFor(entityTag, lastModified == null ? null : ConditionalRequestEvaluator.truncateToSeconds(lastModified));
+		return validatorHeadersFor(entityTag, ConditionalRequestEvaluator.effectiveLastModified(lastModified, Instant.now()));
 	}
 
 	/**
@@ -230,7 +232,7 @@ public final class ConditionalRequests {
 																																										 @Nullable Map<@NonNull String, @NonNull List<@NonNull String>> extraHeaders) {
 		return responseHeaders(
 				entityTag,
-				lastModified == null ? null : ConditionalRequestEvaluator.truncateToSeconds(lastModified),
+				ConditionalRequestEvaluator.effectiveLastModified(lastModified, Instant.now()),
 				copyExtraHeaders(extraHeaders)
 		);
 	}

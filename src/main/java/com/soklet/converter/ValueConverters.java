@@ -23,6 +23,7 @@ import javax.annotation.concurrent.ThreadSafe;
 import java.lang.reflect.Type;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -34,13 +35,16 @@ import java.util.Currency;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.Locale;
-import java.util.Optional;
+import java.util.IllformedLocaleException;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.UUID;
+import java.util.function.Function;
 
 import static com.soklet.Utilities.trimAggressivelyToNull;
-import static java.lang.String.format;
+import static com.soklet.converter.ValueConversionResult.converted;
+import static com.soklet.converter.ValueConversionResult.empty;
+import static com.soklet.converter.ValueConversionResult.invalid;
 
 /**
  * Non-instantiable utility class that exists to vend a set of default {@link ValueConverter} instances via {@link #defaultValueConverters()}.
@@ -116,11 +120,8 @@ public final class ValueConverters {
 	private static final class StringToIntegerValueConverter extends FromStringValueConverter<Integer> {
 		@Override
 		@NonNull
-		public Optional<@NonNull Integer> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			return Optional.of(Integer.parseInt(from));
+		public ValueConversionResult<@NonNull Integer> performConversion(@Nullable String from) {
+			return parse(from, Integer::parseInt, "Expected a 32-bit integer.");
 		}
 	}
 
@@ -128,11 +129,8 @@ public final class ValueConverters {
 	private static final class StringToLongValueConverter extends FromStringValueConverter<Long> {
 		@Override
 		@NonNull
-		public Optional<@NonNull Long> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			return Optional.of(Long.parseLong(from));
+		public ValueConversionResult<@NonNull Long> performConversion(@Nullable String from) {
+			return parse(from, Long::parseLong, "Expected a 64-bit integer.");
 		}
 	}
 
@@ -140,11 +138,8 @@ public final class ValueConverters {
 	private static final class StringToDoubleValueConverter extends FromStringValueConverter<Double> {
 		@Override
 		@NonNull
-		public Optional<@NonNull Double> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			return Optional.of(Double.parseDouble(from));
+		public ValueConversionResult<@NonNull Double> performConversion(@Nullable String from) {
+			return parse(from, Double::parseDouble, "Expected a double-precision number.");
 		}
 	}
 
@@ -152,11 +147,8 @@ public final class ValueConverters {
 	private static final class StringToFloatValueConverter extends FromStringValueConverter<Float> {
 		@Override
 		@NonNull
-		public Optional<@NonNull Float> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			return Optional.of(Float.parseFloat(from));
+		public ValueConversionResult<@NonNull Float> performConversion(@Nullable String from) {
+			return parse(from, Float::parseFloat, "Expected a floating-point number.");
 		}
 	}
 
@@ -164,11 +156,8 @@ public final class ValueConverters {
 	private static final class StringToByteValueConverter extends FromStringValueConverter<Byte> {
 		@Override
 		@NonNull
-		public Optional<@NonNull Byte> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			return Optional.of(Byte.parseByte(from));
+		public ValueConversionResult<@NonNull Byte> performConversion(@Nullable String from) {
+			return parse(from, Byte::parseByte, "Expected an 8-bit integer.");
 		}
 	}
 
@@ -176,11 +165,8 @@ public final class ValueConverters {
 	private static final class StringToShortValueConverter extends FromStringValueConverter<Short> {
 		@Override
 		@NonNull
-		public Optional<@NonNull Short> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			return Optional.of(Short.parseShort(from));
+		public ValueConversionResult<@NonNull Short> performConversion(@Nullable String from) {
+			return parse(from, Short::parseShort, "Expected a 16-bit integer.");
 		}
 	}
 
@@ -188,23 +174,16 @@ public final class ValueConverters {
 	private static final class StringToCharacterValueConverter extends FromStringValueConverter<Character> {
 		@NonNull
 		@Override
-		public Optional<@NonNull Character> performConversion(@Nullable String from) throws Exception {
+		public ValueConversionResult<@NonNull Character> performConversion(@Nullable String from) {
 			if (from == null)
-				return Optional.empty();
+				return empty();
 
-			String trimmedFrom = trimAggressivelyToNull(from);
-
-				// Special handling for all-whitespace.
-				// If there is at least one space, return ' '
-				if (from.length() > 0 && trimmedFrom == null)
-					return Optional.of(' ');
-
-				if (trimmedFrom == null || trimmedFrom.length() != 1)
-					throw new ValueConversionException(format(
-							"Unable to convert %s value '%s' to %s. Reason: '%s' is not a single-character String.", getFromType(), trimmedFrom,
-							getToType(), from), getFromType(), from, getToType());
-
-			return Optional.of(trimmedFrom.charAt(0));
+			String trimmed = trimAggressivelyToNull(from);
+			if (trimmed == null && !from.isEmpty())
+				return converted(' ');
+			if (trimmed == null || trimmed.length() != 1)
+				return invalid("Expected a single character.");
+			return converted(trimmed.charAt(0));
 		}
 
 		@NonNull
@@ -231,50 +210,68 @@ public final class ValueConverters {
 	private static final class StringToBooleanValueConverter extends FromStringValueConverter<Boolean> {
 		@Override
 		@NonNull
-		public Optional<@NonNull Boolean> performConversion(@Nullable String from) throws Exception {
+		public ValueConversionResult<@NonNull Boolean> performConversion(@Nullable String from) {
 			if (from == null)
-				return Optional.empty();
-
-			boolean isTrue = "true".equalsIgnoreCase(from);
-
-			if (isTrue)
-				return Optional.of(true);
-
-			boolean isFalse = "false".equalsIgnoreCase(from);
-
-			if (isFalse)
-				return Optional.of(false);
-
-			throw new IllegalArgumentException(format("'%s' is not a valid boolean value", from));
+				return empty();
+			if ("true".equalsIgnoreCase(from))
+				return converted(true);
+			if ("false".equalsIgnoreCase(from))
+				return converted(false);
+			return invalid("Expected true or false.");
 		}
 	}
 
 	// Nonprimitives
 
-	private static void validateNumericInputLength(@NonNull String value) {
-		if (value.length() > 4_096)
-			throw new IllegalArgumentException("Numeric input must not exceed 4096 characters.");
+	// The parser functions used here are owned by the built-in converters.
+	// Application converters classify their own expected rejections.
+	@NonNull
+	private static <T> ValueConversionResult<T> parse(@Nullable String input,
+			@NonNull Function<@NonNull String, T> parser, @NonNull String reason) {
+		if (input == null)
+			return empty();
+		try {
+			return converted(parser.apply(input));
+		} catch (IllegalArgumentException | DateTimeException | IllformedLocaleException ignored) {
+			return invalid(reason);
+		}
 	}
 
-	private static @NonNull BigDecimal boundedDecimal(@NonNull String value) {
-		validateNumericInputLength(value);
-		BigDecimal decimal = new BigDecimal(value);
+	@NonNull
+	private static Instant parseInstant(@NonNull String input) {
+		try {
+			return Instant.parse(input);
+		} catch (DateTimeParseException ignored) {
+			return Instant.ofEpochMilli(Long.parseLong(input));
+		}
+	}
+
+	@NonNull
+	private static <T extends @NonNull Number> ValueConversionResult<T> boundedDecimal(@Nullable String value, @NonNull Class<T> target) {
+		if (value == null)
+			return empty();
+		if (value.length() > 4_096)
+			return invalid("Expected a number of at most 4,096 characters.");
+		BigDecimal decimal;
+		try {
+			decimal = new BigDecimal(value);
+		} catch (NumberFormatException ignored) {
+			return invalid("Expected a decimal number.");
+		}
 		long adjustedExponent = decimal.precision() - (long) decimal.scale() - 1L;
 		if (Math.abs((long) decimal.scale()) > 4_096L || Math.abs(adjustedExponent) > 4_096L)
-			throw new IllegalArgumentException("Decimal scale and adjusted exponent magnitudes must not exceed 4096.");
-		return decimal;
+			return invalid("Expected a decimal with scale and adjusted exponent magnitudes of at most 4,096.");
+		return converted(target.cast(decimal));
 	}
 
 	@ThreadSafe
 	private static final class StringToBigIntegerValueConverter extends FromStringValueConverter<BigInteger> {
 		@Override
 		@NonNull
-		public Optional<@NonNull BigInteger> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			validateNumericInputLength(from);
-			return Optional.of(new BigInteger(from));
+		public ValueConversionResult<@NonNull BigInteger> performConversion(@Nullable String from) {
+			if (from != null && from.length() > 4_096)
+				return invalid("Expected an integer of at most 4,096 characters.");
+			return parse(from, BigInteger::new, "Expected an integer of at most 4,096 characters.");
 		}
 	}
 
@@ -282,11 +279,8 @@ public final class ValueConverters {
 	private static final class StringToBigDecimalValueConverter extends FromStringValueConverter<BigDecimal> {
 		@Override
 		@NonNull
-		public Optional<@NonNull BigDecimal> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			return Optional.of(boundedDecimal(from));
+		public ValueConversionResult<@NonNull BigDecimal> performConversion(@Nullable String from) {
+			return boundedDecimal(from, BigDecimal.class);
 		}
 	}
 
@@ -294,11 +288,8 @@ public final class ValueConverters {
 	private static final class StringToNumberValueConverter extends FromStringValueConverter<Number> {
 		@Override
 		@NonNull
-		public Optional<@NonNull Number> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			return Optional.of(boundedDecimal(from));
+		public ValueConversionResult<@NonNull Number> performConversion(@Nullable String from) {
+			return boundedDecimal(from, Number.class);
 		}
 	}
 
@@ -306,11 +297,8 @@ public final class ValueConverters {
 	private static final class StringToUuidValueConverter extends FromStringValueConverter<UUID> {
 		@Override
 		@NonNull
-		public Optional<@NonNull UUID> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			return Optional.of(UUID.fromString(from));
+		public ValueConversionResult<@NonNull UUID> performConversion(@Nullable String from) {
+			return parse(from, UUID::fromString, "Expected a UUID.");
 		}
 	}
 
@@ -321,15 +309,8 @@ public final class ValueConverters {
 		 */
 		@Override
 		@NonNull
-		public Optional<@NonNull Date> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			try {
-				return Optional.of(Date.from(Instant.parse(from)));
-			} catch (DateTimeParseException ignored) {
-				return Optional.of(new Date(Long.parseLong(from)));
-			}
+		public ValueConversionResult<@NonNull Date> performConversion(@Nullable String from) {
+			return parse(from, value -> Date.from(parseInstant(value)), "Expected an ISO-8601 instant or epoch milliseconds in the date range.");
 		}
 	}
 
@@ -340,15 +321,8 @@ public final class ValueConverters {
 		 */
 		@Override
 		@NonNull
-		public Optional<@NonNull Instant> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			try {
-				return Optional.of(Instant.parse(from));
-			} catch (Exception ignored) {
-				return Optional.of(Instant.ofEpochMilli(Long.parseLong(from)));
-			}
+		public ValueConversionResult<@NonNull Instant> performConversion(@Nullable String from) {
+			return parse(from, ValueConverters::parseInstant, "Expected an ISO-8601 instant or epoch milliseconds.");
 		}
 	}
 
@@ -356,11 +330,8 @@ public final class ValueConverters {
 	private static final class StringToLocalDateValueConverter extends FromStringValueConverter<LocalDate> {
 		@Override
 		@NonNull
-		public Optional<@NonNull LocalDate> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			return Optional.of(LocalDate.parse(from));
+		public ValueConversionResult<@NonNull LocalDate> performConversion(@Nullable String from) {
+			return parse(from, LocalDate::parse, "Expected an ISO local date.");
 		}
 	}
 
@@ -368,11 +339,8 @@ public final class ValueConverters {
 	private static final class StringToLocalTimeValueConverter extends FromStringValueConverter<LocalTime> {
 		@Override
 		@NonNull
-		public Optional<@NonNull LocalTime> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			return Optional.of(LocalTime.parse(from));
+		public ValueConversionResult<@NonNull LocalTime> performConversion(@Nullable String from) {
+			return parse(from, LocalTime::parse, "Expected an ISO local time.");
 		}
 	}
 
@@ -380,11 +348,8 @@ public final class ValueConverters {
 	private static final class StringToLocalDateTimeValueConverter extends FromStringValueConverter<LocalDateTime> {
 		@Override
 		@NonNull
-		public Optional<@NonNull LocalDateTime> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			return Optional.of(LocalDateTime.parse(from));
+		public ValueConversionResult<@NonNull LocalDateTime> performConversion(@Nullable String from) {
+			return parse(from, LocalDateTime::parse, "Expected an ISO local date-time.");
 		}
 	}
 
@@ -392,11 +357,8 @@ public final class ValueConverters {
 	private static final class StringToZoneIdValueConverter extends FromStringValueConverter<ZoneId> {
 		@Override
 		@NonNull
-		public Optional<@NonNull ZoneId> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			return Optional.of(ZoneId.of(from));
+		public ValueConversionResult<@NonNull ZoneId> performConversion(@Nullable String from) {
+			return parse(from, ZoneId::of, "Expected a time-zone ID.");
 		}
 	}
 
@@ -404,13 +366,8 @@ public final class ValueConverters {
 	private static final class StringToTimeZoneValueConverter extends FromStringValueConverter<TimeZone> {
 		@Override
 		@NonNull
-		public Optional<@NonNull TimeZone> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			// Use ZoneId.of since it will throw an exception if the format is invalid.
-			// TimeZone.getTimeZone() returns GMT for invalid formats, which is not the behavior we want
-			return Optional.of(TimeZone.getTimeZone(ZoneId.of(from)));
+		public ValueConversionResult<@NonNull TimeZone> performConversion(@Nullable String from) {
+			return parse(from, value -> TimeZone.getTimeZone(ZoneId.of(value)), "Expected a time-zone ID.");
 		}
 	}
 
@@ -418,11 +375,8 @@ public final class ValueConverters {
 	private static final class StringToLocaleValueConverter extends FromStringValueConverter<Locale> {
 		@Override
 		@NonNull
-		public Optional<@NonNull Locale> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			return Optional.of(new Locale.Builder().setLanguageTag(from).build());
+		public ValueConversionResult<@NonNull Locale> performConversion(@Nullable String from) {
+			return parse(from, value -> new Locale.Builder().setLanguageTag(value).build(), "Expected a language tag.");
 		}
 	}
 
@@ -430,11 +384,8 @@ public final class ValueConverters {
 	private static final class StringToCurrencyValueConverter extends FromStringValueConverter<Currency> {
 		@Override
 		@NonNull
-		public Optional<@NonNull Currency> performConversion(@Nullable String from) throws Exception {
-			if (from == null)
-				return Optional.empty();
-
-			return Optional.of(Currency.getInstance(from));
+		public ValueConversionResult<@NonNull Currency> performConversion(@Nullable String from) {
+			return parse(from, Currency::getInstance, "Expected a currency code.");
 		}
 	}
 }

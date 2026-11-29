@@ -44,6 +44,7 @@ record McpSchemaDiagnostic(@NonNull Code code,
 		REQUIRED_PROPERTY_MISSING,
 		MINIMUM_MISMATCH,
 		MAXIMUM_MISMATCH,
+		SIZE_MISMATCH,
 		ANY_OF_MISMATCH
 	}
 

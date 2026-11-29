@@ -308,6 +308,25 @@ public interface MetricsCollector {
 	}
 
 	/**
+	 * Called at handoff of a finite HTTP response when the transport knows the encoded payload length.
+	 * The count excludes headers and transfer framing. HEAD contributes zero even when the response
+	 * advertises the length of a GET representation. Handoff can precede socket delivery.
+	 * The default implementation forwards once to {@link #didFinishRequestHandling}.
+	 *
+	 * @param request the original dispatched request
+	 * @param resourceMethod the resolved resource method, when available
+	 * @param marshaledResponse the finalized application response or its transport replacement
+	 * @param duration elapsed request handling time
+	 * @param throwables failures observed during processing
+	 * @param encodedResponseBodySizeInBytes encoded payload length offered to the transport
+	 */
+	default void didFinishFiniteHttpRequestHandling(@NonNull Request request, @Nullable ResourceMethod resourceMethod,
+			@NonNull MarshaledResponse marshaledResponse, @NonNull Duration duration,
+			@NonNull List<@NonNull Throwable> throwables, @NonNull Long encodedResponseBodySizeInBytes) {
+		didFinishRequestHandling(ServerType.HTTP, request, resourceMethod, marshaledResponse, duration, throwables);
+	}
+
+	/**
 	 * Called once before an admitted HTTP response stream is offered for writing, before
 	 * its producer starts and before {@link #didFinishRequestHandling}. This enrolls the original
 	 * dispatched {@link Request} object by identity for a paired

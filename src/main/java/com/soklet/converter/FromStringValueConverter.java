@@ -28,14 +28,14 @@ package com.soklet.converter;
  *
  * ValueConverter<String, Jwt> jwtVc = new FromStringValueConverter<>() {
  *   @NonNull
- *   public Optional<Jwt> performConversion(@Nullable String from) throws Exception {
- *     if(from == null)
- *       return Optional.empty();
+ *   public ValueConversionResult<Jwt> performConversion(@Nullable String from) {
+ *     if (from == null)
+ *       return ValueConversionResult.empty();
  *
- *     // JWT is of the form "a.b.c", break it into pieces
- *     String[] components = from.split("\\.");
- *     Jwt jwt = new Jwt(components[0], components[1], components[2]);
- *     return Optional.of(jwt);
+ *     String[] segments = from.split("\\.", 4);
+ *     if (segments.length != 3 || segments[0].isEmpty() || segments[1].isEmpty() || segments[2].isEmpty())
+ *       return ValueConversionResult.invalid("Expected three nonempty token segments.");
+ *     return ValueConversionResult.converted(new Jwt(segments[0], segments[1], segments[2]));
  *   }
  * };}</pre>
  * See detailed documentation at <a href="https://www.soklet.com/docs/value-conversions#custom-conversions">https://www.soklet.com/docs/value-conversions#custom-conversions</a>.

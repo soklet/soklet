@@ -15,6 +15,7 @@
  */
 package com.soklet;
 
+import com.soklet.internal.util.GenericTypes;
 import com.soklet.annotation.FormParameter;
 import com.soklet.annotation.Multipart;
 import com.soklet.annotation.PathParameter;
@@ -22,6 +23,7 @@ import com.soklet.annotation.QueryParameter;
 import com.soklet.annotation.RequestBody;
 import com.soklet.annotation.RequestCookie;
 import com.soklet.annotation.RequestHeader;
+import com.soklet.converter.ValueConverterRegistry;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
@@ -37,7 +39,21 @@ final class ResourceMethodBindingValidation {
 			PathParameter.class, QueryParameter.class, FormParameter.class, RequestHeader.class,
 			RequestCookie.class, Multipart.class, RequestBody.class);
 
+	// The default provider supplies these by type before consulting binding annotations.
+	static final @NonNull List<@NonNull Class<?>> INJECTED_TYPES = List.of(
+			Request.class, ResourceMethod.class, InstanceProvider.class, RequestBodyMarshaler.class,
+			ResponseMarshaler.class, ValueConverterRegistry.class, ResourceMethodResolver.class,
+			ResourceMethodParameterProvider.class, LifecycleObserver.class, MetricsCollector.class,
+			RequestInterceptor.class, CorsAuthorizer.class, SseServer.class);
+
 	private ResourceMethodBindingValidation() {}
+
+	static boolean hasBasicTypeInjection(@NonNull Class<?> type) {
+		for (Class<?> injectedType : INJECTED_TYPES)
+			if (injectedType.isAssignableFrom(type))
+				return true;
+		return false;
+	}
 
 	@Nullable
 	static String failure(int bindingCount, boolean optionalPrimitive, boolean optionalPath, boolean nonStringVarargs) {
@@ -55,7 +71,8 @@ final class ResourceMethodBindingValidation {
 	static void validate(@NonNull ResourceMethod resourceMethod) {
 		if (resourceMethod.hasValidatedBindings())
 			return;
-		for (Parameter parameter : resourceMethod.getMethod().getParameters()) {
+		for (Parameter parameter : resourceMethod.getBindingMethod().getParameters()) {
+			Class<?> bindingClass = GenericTypes.erasure(resourceMethod.getBindingParameterType(parameter));
 			int bindingCount = 0;
 			boolean optionalPrimitive = false;
 			for (Annotation annotation : parameter.getAnnotations()) {
@@ -67,17 +84,22 @@ final class ResourceMethodBindingValidation {
 						|| (annotation instanceof RequestHeader header && header.optional())
 						|| (annotation instanceof RequestCookie cookie && cookie.optional())
 						|| (annotation instanceof Multipart multipart && multipart.optional());
-				optionalPrimitive |= optional && parameter.getType().isPrimitive();
+				optionalPrimitive |= optional && bindingClass.isPrimitive();
 			}
 			PathParameter pathParameter = parameter.getAnnotation(PathParameter.class);
-			String name = pathParameter == null ? "" : (pathParameter.name().isBlank() ? parameter.getName() : pathParameter.name());
+			if (pathParameter != null && hasBasicTypeInjection(bindingClass))
+				pathParameter = null;
+			String explicitName = pathParameter == null ? null : Utilities.trimAggressivelyToNull(pathParameter.name());
+			String name = explicitName == null ? parameter.getName() : explicitName;
 			boolean varargs = pathParameter != null && resourceMethod.getResourcePathDeclaration().getVarargsComponent()
 					.map(component -> component.getValue().equals(name)).orElse(false);
-			String failure = failure(bindingCount, optionalPrimitive, pathParameter != null && parameter.getType().equals(Optional.class),
-					varargs && !parameter.getType().equals(String.class));
+			String failure = failure(bindingCount, optionalPrimitive, pathParameter != null && bindingClass.equals(Optional.class),
+					varargs && !bindingClass.equals(String.class));
 			if (failure != null)
 				throw new IllegalArgumentException(String.format("Resource Method %s has an invalid parameter binding: %s",
 						resourceMethod.getMethod().toGenericString(), failure));
+			if (pathParameter != null || !parameter.isNamePresent())
+				DefaultResourceMethodParameterProvider.validateParameterName(resourceMethod, parameter);
 		}
 		resourceMethod.markBindingsValidated();
 	}

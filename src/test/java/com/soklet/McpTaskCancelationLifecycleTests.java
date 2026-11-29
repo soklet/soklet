@@ -42,6 +42,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static com.soklet.McpInMemoryTaskManagerTests.assertApplied;
 /**
  * Real-listener coverage for the boundary between durable MCP task state and
  * request or server lifecycle.
@@ -108,8 +109,8 @@ public class McpTaskCancelationLifecycleTests {
 				Assertions.assertFalse(originatingRequest.isDone(),
 						"Task cancelation must not terminate the originating request.");
 
-				taskManager.completeTask(task.getTaskId(),
-						McpCompleteResult.fromToolText("completion won"), null);
+				assertApplied(taskManager.completeTask(task.getTaskId(),
+						McpCompleteResult.fromToolText("completion won"), null));
 				releaseHandler.countDown();
 				HttpResponse<String> creation = originatingRequest.get(5,
 						TimeUnit.SECONDS);
@@ -251,12 +252,8 @@ public class McpTaskCancelationLifecycleTests {
 						}, raceExecutor);
 				CompletableFuture<Void> completion = CompletableFuture.runAsync(() -> {
 					awaitRaceStart(raceStart);
-					try {
-						taskManager.completeTask(racedTask.getTaskId(),
-								McpCompleteResult.fromToolText("race completion"), null);
-					} catch (McpTaskNotFoundException exception) {
-						throw new CompletionException(exception);
-					}
+					assertApplied(taskManager.completeTask(racedTask.getTaskId(),
+							McpCompleteResult.fromToolText("race completion"), null));
 				}, raceExecutor);
 
 				assertCompleteAcknowledgement(cancelation.get(5, TimeUnit.SECONDS),
@@ -280,8 +277,8 @@ public class McpTaskCancelationLifecycleTests {
 						secondCreation.body());
 				McpTask completionFirstTask = createdTask.get();
 				Assertions.assertNotNull(completionFirstTask);
-				taskManager.completeTask(completionFirstTask.getTaskId(),
-						McpCompleteResult.fromToolText("completion first"), null);
+				assertApplied(taskManager.completeTask(completionFirstTask.getTaskId(),
+						McpCompleteResult.fromToolText("completion first"), null));
 				assertCompleteAcknowledgement(callTask(port, "tasks/cancel",
 						"completion-first-cancel", completionFirstTask.getTaskId()),
 						"completion-first-cancel");
@@ -355,8 +352,8 @@ public class McpTaskCancelationLifecycleTests {
 			Assertions.assertEquals(McpTaskStatus.WORKING,
 					taskManager.findTask(task.getTaskId()).orElseThrow()
 							.getTaskStatus());
-			taskManager.completeTask(task.getTaskId(),
-					McpCompleteResult.fromToolText("survived request timeout"), null);
+			assertApplied(taskManager.completeTask(task.getTaskId(),
+					McpCompleteResult.fromToolText("survived request timeout"), null));
 			HttpResponse<String> completed = callTask(boundPort(server),
 					"tasks/get", "get-after-timeout", task.getTaskId());
 			Assertions.assertEquals(200, completed.statusCode(), completed.body());
@@ -399,8 +396,8 @@ public class McpTaskCancelationLifecycleTests {
 							.getTaskStatus());
 			Assertions.assertFalse(taskManager.isTaskCancelationRequested(
 					task.getTaskId()));
-			taskManager.completeTask(task.getTaskId(),
-					McpCompleteResult.fromToolText("completed after shutdown"), null);
+			assertApplied(taskManager.completeTask(task.getTaskId(),
+					McpCompleteResult.fromToolText("completed after shutdown"), null));
 
 			secondServer = server(taskManager, handler, Duration.ofSeconds(5));
 			secondSoklet = Soklet.fromConfig(config(secondServer));
@@ -564,12 +561,12 @@ public class McpTaskCancelationLifecycleTests {
 	private static void assertTerminalCompletionIsImmutable(
 			@NonNull McpInMemoryTaskManager taskManager,
 			@NonNull McpTask terminal) {
-		Assertions.assertThrows(IllegalStateException.class, () ->
+		Assertions.assertInstanceOf(McpTaskTransitionResult.AlreadyTerminal.class,
 				taskManager.completeTask(terminal.getTaskId(),
 						McpCompleteResult.fromToolText("replacement"), null));
-		Assertions.assertThrows(IllegalStateException.class, () ->
+		Assertions.assertInstanceOf(McpTaskTransitionResult.AlreadyTerminal.class,
 				taskManager.cancelTask(terminal.getTaskId(), "replacement"));
-		Assertions.assertThrows(IllegalStateException.class, () ->
+		Assertions.assertInstanceOf(McpTaskTransitionResult.AlreadyTerminal.class,
 				taskManager.failTask(terminal.getTaskId(),
 						McpJsonRpcError.fromApplication(1_001, "replacement"),
 						null));

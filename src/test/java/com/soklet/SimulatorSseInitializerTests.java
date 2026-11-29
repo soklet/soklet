@@ -213,10 +213,10 @@ public class SimulatorSseInitializerTests {
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(Fixture.class)))
 				.instanceProvider(provider(fixture)).build();
 		SokletSimulator.run(SimulatorConfig.fromSokletConfig(sourceConfig), simulator -> {
-			IllegalStateException failure = Assertions.assertThrows(IllegalStateException.class,
-					() -> simulator.performSseRequest(request()));
-			Assertions.assertEquals("The simulated SSE connection terminated during establishment", failure.getMessage());
-			Assertions.assertNotNull(overflow.get());
+			var ended = Assertions.assertInstanceOf(SseRequestResult.TerminatedDuringEstablishment.class,
+					simulator.performSseRequest(request()));
+			Assertions.assertEquals(StreamTerminationReason.BACKPRESSURE, ended.getStreamTermination().getReason());
+			Assertions.assertSame(overflow.get(), ended.getStreamTermination().getCause().orElseThrow());
 			Assertions.assertEquals(0L, simulator.getSseServer().orElseThrow().acquireBroadcaster(PATH).orElseThrow().getClientCount());
 		});
 	}

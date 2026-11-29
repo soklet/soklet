@@ -40,6 +40,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.LinkOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -60,6 +61,18 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 @ThreadSafe
 public class StaticFilesTests {
+	@Test
+	void attributeResolverPreservesSubsecondPrecisionForValidatorStrength(@TempDir Path root) throws IOException {
+		Path file = Files.writeString(root.resolve("fractional.txt"), "data");
+		Instant stamp = Instant.parse("2026-05-04T01:02:03.987654321Z");
+		Files.setLastModifiedTime(file, FileTime.from(stamp));
+		BasicFileAttributes attributes = Files.readAttributes(file, BasicFileAttributes.class);
+		Instant stored = attributes.lastModifiedTime().toInstant();
+		Assumptions.assumeTrue(stored.getNano() != 0, "Filesystem stores only whole-second timestamps");
+		Assertions.assertEquals(Optional.of(stored),
+				StaticFiles.LastModifiedResolver.fromAttributes().lastModifiedFor(file, attributes));
+	}
+
 	@Test
 	void futureLastModifiedIsClampedForHeadersAndPreconditions(@TempDir Path root) throws Exception {
 		Path file = Files.writeString(root.resolve("future.txt"), "future");
@@ -373,7 +386,14 @@ public class StaticFilesTests {
 						"If-Range", List.of("Mon, 04 May 2026 01:02:03 GMT")
 				))
 				.build();
-		Assertions.assertEquals(206, fileBuilder(file, matchingDateRequest).build().getStatusCode());
+		Assertions.assertEquals(200, fileBuilder(file, matchingDateRequest).build().getStatusCode());
+		Assertions.assertEquals(206, fileBuilder(file, matchingDateRequest).strongLastModified(true).build().getStatusCode());
+		StaticFiles.Builder published = StaticFiles.withRoot(tempDir).trustedImmutableRoot(true)
+				.lastModifiedResolver((path, attributes) -> Optional.of(Instant.parse("2026-05-04T01:02:03Z")))
+				.strongLastModified(true);
+		Assertions.assertEquals(206, published.build().marshaledResponseFor("example.txt", matchingDateRequest).orElseThrow().getStatusCode());
+		Assertions.assertEquals(200, published.strongLastModified(null).build()
+				.marshaledResponseFor("example.txt", matchingDateRequest).orElseThrow().getStatusCode());
 
 		Request nonmatchingDateRequest = Request.withPath(HttpMethod.GET, "/example.txt")
 				.headers(Map.of(
@@ -381,7 +401,7 @@ public class StaticFilesTests {
 						"If-Range", List.of("Mon, 04 May 2026 01:02:02 GMT")
 				))
 				.build();
-		MarshaledResponse nonmatchingDateResponse = fileBuilder(file, nonmatchingDateRequest).build();
+		MarshaledResponse nonmatchingDateResponse = fileBuilder(file, nonmatchingDateRequest).strongLastModified(true).build();
 		Assertions.assertEquals(200, nonmatchingDateResponse.getStatusCode());
 		Assertions.assertFalse(nonmatchingDateResponse.getHeaders().containsKey("Content-Range"));
 
@@ -392,6 +412,71 @@ public class StaticFilesTests {
 				))
 				.build();
 		Assertions.assertEquals(200, MarshaledResponse.withFile(file, ifRangeWithoutResponseValidatorRequest).build().getStatusCode());
+	}
+
+	@Test
+	void blankIfRangeReturnsTheFullFile(@TempDir Path root) throws IOException {
+		Path file = Files.writeString(root.resolve("report.txt"), "abcdef");
+		StaticFiles staticFiles = StaticFiles.withRoot(root).trustedImmutableRoot(true).build();
+		for (String blank : List.of("", "  ", "\t")) {
+			Request request = Request.withPath(HttpMethod.GET, "/report.txt")
+					.headers(Map.of("Range", List.of("bytes=3-"), "If-Range", List.of(blank))).build();
+			for (MarshaledResponse response : List.of(MarshaledResponse.withFile(file, request).build(),
+					staticFiles.marshaledResponseFor("report.txt", request).orElseThrow())) {
+				Assertions.assertEquals(200, response.getStatusCode());
+				Assertions.assertFalse(response.getHeaders().containsKey("Content-Range"));
+				Assertions.assertEquals("abcdef", new String(response.bodyBytesOrEmpty(), StandardCharsets.UTF_8));
+			}
+		}
+	}
+
+	@Test
+	void replacementWithinTheSameSecondForcesAFullDownload(@TempDir Path root) throws IOException {
+		Path file = Files.writeString(root.resolve("report.txt"), "ABCDEF");
+		Instant first = Instant.parse("2025-06-01T12:00:00.100Z");
+		Request initial = Request.fromPath(HttpMethod.GET, "/report.txt");
+		List<String> lastModified = MarshaledResponse.withFile(file, initial).lastModified(first).build()
+				.getHeaders().get("Last-Modified");
+		Files.writeString(file, "UVWXYZ");
+		Instant second = first.plusMillis(800);
+		Files.setLastModifiedTime(file, java.nio.file.attribute.FileTime.from(second));
+		Request resume = Request.withPath(HttpMethod.GET, "/report.txt")
+				.headers(Map.of("Range", List.of("bytes=3-"), "If-Range", lastModified)).build();
+		MarshaledResponse replacement = MarshaledResponse.withFile(file, resume).lastModified(second).build();
+		Assertions.assertEquals(200, replacement.getStatusCode());
+		Assertions.assertEquals(6L, replacement.getBodyLength());
+		Assertions.assertFalse(replacement.getHeaders().containsKey("Content-Range"));
+		StaticFiles.Builder builder = StaticFiles.withRoot(root).trustedImmutableRoot(true);
+		Assertions.assertEquals(200, builder.build().marshaledResponseFor("report.txt", resume).orElseThrow().getStatusCode());
+	}
+
+	@Test
+	void conditionalGetDistinguishesSameSizeReleasesWithinOneSecond(@TempDir Path root) throws IOException {
+		Path firstRoot = Files.createDirectory(root.resolve("v1"));
+		Path secondRoot = Files.createDirectory(root.resolve("v2"));
+		Path firstFile = Files.writeString(firstRoot.resolve("price.txt"), "10");
+		Path secondFile = Files.writeString(secondRoot.resolve("price.txt"), "20");
+		Instant firstTime = Instant.parse("2025-06-01T12:00:00.100Z");
+		Files.setLastModifiedTime(firstFile, FileTime.from(firstTime));
+		Files.setLastModifiedTime(secondFile, FileTime.from(firstTime.plusMillis(800)));
+		Instant firstStored = Files.getLastModifiedTime(firstFile).toInstant();
+		Instant secondStored = Files.getLastModifiedTime(secondFile).toInstant();
+		Assumptions.assumeTrue(firstStored.getEpochSecond() == secondStored.getEpochSecond() && !firstStored.equals(secondStored),
+				"Test requires a filesystem with subsecond modification times");
+
+		StaticFiles first = StaticFiles.withRoot(firstRoot).trustedImmutableRoot(true).build();
+		StaticFiles second = StaticFiles.withRoot(secondRoot).trustedImmutableRoot(true).build();
+		Request get = Request.fromPath(HttpMethod.GET, "/price.txt");
+		MarshaledResponse initial = first.marshaledResponseFor("price.txt", get).orElseThrow();
+		List<String> firstTag = initial.getHeaders().get("ETag");
+		Request revalidate = Request.withPath(HttpMethod.GET, "/price.txt")
+				.headers(Map.of("If-None-Match", firstTag)).build();
+		Assertions.assertEquals(304, first.marshaledResponseFor("price.txt", revalidate).orElseThrow().getStatusCode());
+		MarshaledResponse updated = second.marshaledResponseFor("price.txt", revalidate).orElseThrow();
+		Assertions.assertEquals(200, updated.getStatusCode());
+		Assertions.assertEquals("20", new String(updated.bodyBytesOrEmpty(), StandardCharsets.UTF_8));
+		Assertions.assertNotEquals(firstTag, updated.getHeaders().get("ETag"));
+		Assertions.assertEquals(initial.getHeaders().get("Last-Modified"), updated.getHeaders().get("Last-Modified"));
 	}
 
 	@Test

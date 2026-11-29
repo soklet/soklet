@@ -22,7 +22,7 @@ import com.soklet.annotation.POST;
 import com.soklet.annotation.PathParameter;
 import com.soklet.annotation.RequestBody;
 import com.soklet.annotation.SseEventSource;
-import com.soklet.converter.ValueConversionException;
+import com.soklet.converter.ValueConversionResult;
 import com.soklet.converter.ValueConverter;
 import com.soklet.converter.ValueConverterRegistry;
 import com.soklet.exception.IllegalRequestBodyException;
@@ -1069,13 +1069,7 @@ public class AdvancedTests {
 	public void testCustomValueConverterEdgeCases() {
 		ValueConverterRegistry registry = ValueConverterRegistry.fromDefaults();
 
-		// Test null handling
-		try {
-			Optional<Object> result = registry.get(String.class, String.class).get().convert(null);
-			Assertions.assertFalse(result.isPresent(), "Null should not convert");
-		} catch (Exception e) {
-			// Some converters might throw on null
-		}
+		Assertions.assertInstanceOf(ValueConversionResult.Empty.class, registry.get(String.class, String.class).orElseThrow().convert(null));
 
 		// Test empty string conversions
 		testConversion(registry, "", Integer.class, false);
@@ -1100,12 +1094,12 @@ public class AdvancedTests {
 	}
 
 	@Test
-	public void emptyStringToCharacterThrowsConversionExceptionNotNullPointerException() {
+	public void emptyStringToCharacterIsInvalid() {
 		ValueConverterRegistry registry = ValueConverterRegistry.fromDefaults();
 		@SuppressWarnings("unchecked")
 		ValueConverter<String, Character> converter = (ValueConverter<String, Character>) (ValueConverter<?, ?>) registry.get(String.class, Character.class).orElseThrow();
 
-		Assertions.assertThrows(ValueConversionException.class, () -> converter.convert(""));
+		Assertions.assertInstanceOf(ValueConversionResult.Invalid.class, converter.convert(""));
 	}
 
 	@Test
@@ -1122,8 +1116,8 @@ public class AdvancedTests {
 		ValueConverter<String, Integer> customConverter = new ValueConverter<>() {
 			@NonNull
 			@Override
-			public Optional<Integer> convert(@Nullable String from) throws ValueConversionException {
-				return from == null ? Optional.empty() : Optional.of(Integer.valueOf(from));
+			public ValueConversionResult<Integer> convert(@Nullable String from) {
+				return from == null ? ValueConversionResult.empty() : ValueConversionResult.converted(Integer.valueOf(from));
 			}
 
 			@NonNull
@@ -1150,18 +1144,8 @@ public class AdvancedTests {
 
 	private void testConversion(ValueConverterRegistry registry, String input,
 															Class<?> targetType, boolean shouldSucceed) {
-		try {
-			Optional<Object> result = registry.get(String.class, targetType).get().convert(input);
-			if (shouldSucceed) {
-				Assertions.assertTrue(result.isPresent(), "Conversion should succeed for: " + input);
-			} else {
-				Assertions.assertFalse(result.isPresent(), "Conversion should fail for: " + input);
-			}
-		} catch (ValueConversionException e) {
-			if (shouldSucceed) {
-				Assertions.fail("Unexpected conversion exception for: " + input);
-			}
-		}
+		ValueConversionResult<Object> result = registry.get(String.class, targetType).orElseThrow().convert(input);
+		Assertions.assertEquals(shouldSucceed, result instanceof ValueConversionResult.Converted<?>, input);
 	}
 
 	private enum ValueConverterTestEnum {

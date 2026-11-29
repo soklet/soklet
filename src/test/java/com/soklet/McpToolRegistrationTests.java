@@ -25,6 +25,7 @@ import java.lang.reflect.Modifier;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -406,6 +407,34 @@ class McpToolRegistrationTests {
 		assertThrows(IllegalArgumentException.class,
 				() -> McpToolRegistration.withName("unsupported_schema", java.util.Set.of(com.soklet.McpProtocolVersion.V2026_07_28))
 						.inputSchema(unsupportedSchema));
+	}
+
+	@Test
+	void authoredOutputSchemasPreserveShapeAndValidateAtRegistration() {
+		var stages = McpToolRegistration.withName("bounded", Set.of(McpProtocolVersion.V2026_07_28));
+		McpJsonObject input = McpJsonObject.builder().put("type", "object").build();
+		McpJsonObject output = McpJsonObject.builder().put("type", "array").put("minItems", 1)
+				.put("maxItems", 2).put("items", McpJsonObject.builder().put("type", "string")
+						.put("minLength", 1).put("maxLength", 1).build()).build();
+		var stage = stages.inputAndOutputSchemas(input, output);
+		var registration = stage.handler((request, arguments, features) -> McpJsonArray.builder().add("x").build()).build();
+		assertSame(output, registration.getOutputSchema().orElseThrow().getDocument());
+		assertTrue(registration.getOutputType().isEmpty());
+		assertTrue(registration.isStructuredOutputValid(McpJsonArray.builder().add("🌲").build()));
+		assertFalse(registration.isStructuredOutputValid(McpJsonArray.builder().add("ab").build()));
+		assertFalse(registration.isStructuredOutputValid(McpJsonArray.builder().build()));
+		assertTrue(stage.operationHandler((request, arguments, features) ->
+				McpTaskCreatedResult.fromTaskId("pending")).build().isTaskRequired());
+		assertFalse(stage.inlineOperationHandler((request, arguments, features) ->
+				McpCompleteResult.fromToolErrorText("declined")).build().isTaskRequired());
+		for (String keyword : List.of("minItems", "maxItems", "minLength", "maxLength")) {
+			assertThrows(IllegalArgumentException.class, () -> stages.inputAndOutputSchemas(input,
+					McpJsonObject.builder().put(keyword, -1).build()));
+			assertThrows(IllegalArgumentException.class, () -> stages.inputAndOutputSchemas(input,
+					McpJsonObject.builder().put(keyword, McpJsonNumber.fromValue(new java.math.BigDecimal("1.5"))).build()));
+		}
+		assertThrows(IllegalArgumentException.class, () -> stages.inputAndOutputSchemas(input,
+				McpJsonObject.builder().put("type", "string").put("x-mcp-header", "Name").build()));
 	}
 
 	@Test

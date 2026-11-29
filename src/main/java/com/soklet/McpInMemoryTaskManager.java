@@ -16,6 +16,7 @@
 
 package com.soklet;
 
+import com.google.errorprone.annotations.CheckReturnValue;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
@@ -29,7 +30,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -224,8 +224,7 @@ public final class McpInMemoryTaskManager implements McpTaskManager {
 		String requiredTaskId = McpTask.requireTaskId(taskId);
 		this.lock.lock();
 		try {
-			removeExpiredEntries(this.nanoTime.getAsLong());
-			Entry entry = this.entries.get(requiredTaskId);
+			Entry entry = findEntry(requiredTaskId, this.nanoTime.getAsLong());
 			return entry == null ? Optional.empty() : Optional.of(entry.task);
 		} finally {
 			this.lock.unlock();
@@ -238,13 +237,12 @@ public final class McpInMemoryTaskManager implements McpTaskManager {
 	 *
 	 * @param taskId task identifier
 	 * @param taskStatusMessage optional client-visible status message
-	 * @return immutable updated task
-	 * @throws McpTaskNotFoundException if the task is absent or expired
-	 * @throws IllegalStateException if the task is terminal
+	 * @return the applied transition, winning terminal snapshot, or missing-task outcome
 	 */
+	@CheckReturnValue
 	@NonNull
-	public McpTask markTaskWorking(@NonNull String taskId,
-			@Nullable String taskStatusMessage) throws McpTaskNotFoundException {
+	public McpTaskTransitionResult markTaskWorking(@NonNull String taskId,
+			@Nullable String taskStatusMessage) {
 		return transitionTask(taskId, McpTaskStatus.WORKING,
 				taskStatusMessage, Map.of(), null, null);
 	}
@@ -253,12 +251,12 @@ public final class McpInMemoryTaskManager implements McpTaskManager {
 	 * Places a retained nonterminal task into the input-required state.
 	 * <p>
 	 * New request keys must not have been used previously during the task's
-	 * lifetime. Repeating an identical, still-outstanding key and request is an
-	 * idempotent no-op; every other reuse is rejected. Accepted client responses
-	 * must be taken before another input round begins.
+	 * lifetime. Repeating outstanding requests with the same status message
+	 * returns the current task, even if another request has been answered.
+	 * Workers must take accepted client responses before changing the round.
 	 * <p>
-	 * This mutation does not validate requests against the originating tool's
-	 * input declarations or a later caller's capabilities. An undeclared stored
+	 * Workers can call {@link McpTaskOrigin#checkInputRequests(Map)} before
+	 * this mutation to check the originating tool's declarations. An undeclared stored
 	 * request fails the subsequent protocol read with a fixed internal error;
 	 * a polling client lacking an outstanding request's capability receives the
 	 * missing-capability protocol error. Both leave state unchanged. Trusted
@@ -268,74 +266,62 @@ public final class McpInMemoryTaskManager implements McpTaskManager {
 	 * @param taskId task identifier
 	 * @param inputRequests nonempty input requests to add
 	 * @param taskStatusMessage optional client-visible status message
-	 * @return immutable updated task
-	 * @throws McpTaskNotFoundException if the task is absent or expired
-	 * @throws IllegalStateException if the task is terminal or accepted input
-	 *                               remains untaken
-	 * @throws IllegalArgumentException if the map is empty or reuses a key
+	 * @return the accepted snapshot or the reason the input round could not begin
+	 * @throws IllegalArgumentException if the input map is empty or malformed
 	 */
+	@CheckReturnValue
 	@NonNull
-	public McpTask requestTaskInput(@NonNull String taskId,
+	public McpTaskInputRequestResult requestTaskInput(@NonNull String taskId,
 			@NonNull Map<@NonNull String,
 					? extends @NonNull McpInputRequest> inputRequests,
-			@Nullable String taskStatusMessage) throws McpTaskNotFoundException {
+			@Nullable String taskStatusMessage) {
 		requireNonNull(inputRequests);
 		if (inputRequests.isEmpty())
 			throw new IllegalArgumentException("inputRequests must not be empty");
 		String requiredTaskId = McpTask.requireTaskId(taskId);
 		McpTask result;
-		boolean changed;
 
 		this.lock.lock();
 		try {
-			Entry entry = requireEntry(requiredTaskId,
-					this.nanoTime.getAsLong());
-			requireNonterminal(entry.task);
+			Entry entry = findEntry(requiredTaskId, this.nanoTime.getAsLong());
+			if (entry == null)
+				return McpTaskInputRequestResult.NotFound.INSTANCE;
+			if (isTerminal(entry.task.getTaskStatus()))
+				return new McpTaskInputRequestResult.AlreadyTerminal(entry.task);
+			if (entry.task.getTaskStatus() == McpTaskStatus.INPUT_REQUIRED
+					&& entry.task.getTaskStatusMessage().equals(Optional.ofNullable(taskStatusMessage))
+					&& entry.task.getInputRequests().entrySet().containsAll(inputRequests.entrySet()))
+				return new McpTaskInputRequestResult.Accepted(entry.task);
 			if (!entry.pendingInputResponses.isEmpty())
-				throw new IllegalStateException(
-						"Accepted MCP task input responses must be taken before requesting more input.");
+				return McpTaskInputRequestResult.PendingInputResponses.INSTANCE;
 
 			Map<String, McpInputRequest> combinedInputRequests =
 					new LinkedHashMap<>(entry.task.getInputRequests());
-			Set<String> newlyIssuedKeys = new LinkedHashSet<>();
 			for (Map.Entry<@NonNull String,
 					? extends @NonNull McpInputRequest> inputRequestEntry
 					: inputRequests.entrySet()) {
-				String key = requireInputRequestKey(inputRequestEntry.getKey());
+				String key = requireNonNull(inputRequestEntry.getKey());
 				McpInputRequest inputRequest = requireNonNull(
 						inputRequestEntry.getValue());
 				McpInputRequest outstanding = combinedInputRequests.get(key);
 				if (outstanding != null) {
 					if (!outstanding.equals(inputRequest))
-						throw reusedInputRequestKey(key);
+						return new McpTaskInputRequestResult.KeyConflict(key);
 					continue;
 				}
 				if (entry.issuedInputRequestKeys.contains(key))
-					throw reusedInputRequestKey(key);
+					return new McpTaskInputRequestResult.KeyConflict(key);
 				combinedInputRequests.put(key, inputRequest);
-				newlyIssuedKeys.add(key);
 			}
-			if (newlyIssuedKeys.isEmpty()
-					&& entry.task.getTaskStatus() == McpTaskStatus.INPUT_REQUIRED
-					&& entry.task.getTaskStatusMessage().equals(
-							Optional.ofNullable(taskStatusMessage))) {
-				result = entry.task;
-				changed = false;
-			} else {
-				McpTask updatedTask = buildTask(entry,
-						McpTaskStatus.INPUT_REQUIRED, taskStatusMessage,
-						combinedInputRequests, null, null);
-				entry.issuedInputRequestKeys.addAll(newlyIssuedKeys);
-				entry.task = updatedTask;
-				result = updatedTask;
-				changed = true;
-			}
+			result = buildTask(entry, McpTaskStatus.INPUT_REQUIRED, taskStatusMessage,
+					combinedInputRequests, null, null);
+			entry.issuedInputRequestKeys.addAll(combinedInputRequests.keySet());
+			entry.task = result;
 		} finally {
 			this.lock.unlock();
 		}
-		if (changed)
-			publishTaskChanged(requiredTaskId);
-		return result;
+		publishTaskChanged(requiredTaskId);
+		return new McpTaskInputRequestResult.Accepted(result);
 	}
 
 	/**
@@ -346,19 +332,19 @@ public final class McpInMemoryTaskManager implements McpTaskManager {
 	 * transport limits or a serving node's current sanitizer. Those checks occur
 	 * during delivery. A failed read does not revert completion or synthesize a
 	 * failed task, and terminal state cannot be overwritten through this manager.
-	 * Applications must produce valid output before completing their work.
+	 * Workers can call {@link McpTaskOrigin#checkCompletedResult(McpCompleteResult)}
+	 * on the task's origin before completing their work.
 	 *
 	 * @param taskId task identifier
 	 * @param completeResult complete MCP result
 	 * @param taskStatusMessage optional client-visible status message
-	 * @return immutable completed task
-	 * @throws McpTaskNotFoundException if the task is absent or expired
-	 * @throws IllegalStateException if the task is terminal
+	 * @return the applied transition, winning terminal snapshot, or missing-task outcome
 	 */
+	@CheckReturnValue
 	@NonNull
-	public McpTask completeTask(@NonNull String taskId,
+	public McpTaskTransitionResult completeTask(@NonNull String taskId,
 			@NonNull McpCompleteResult completeResult,
-			@Nullable String taskStatusMessage) throws McpTaskNotFoundException {
+			@Nullable String taskStatusMessage) {
 		return transitionTask(taskId, McpTaskStatus.COMPLETED,
 				taskStatusMessage, Map.of(), requireNonNull(completeResult), null);
 	}
@@ -369,14 +355,13 @@ public final class McpInMemoryTaskManager implements McpTaskManager {
 	 * @param taskId task identifier
 	 * @param failure task failure
 	 * @param taskStatusMessage optional client-visible status message
-	 * @return immutable failed task
-	 * @throws McpTaskNotFoundException if the task is absent or expired
-	 * @throws IllegalStateException if the task is terminal
+	 * @return the applied transition, winning terminal snapshot, or missing-task outcome
 	 */
+	@CheckReturnValue
 	@NonNull
-	public McpTask failTask(@NonNull String taskId,
+	public McpTaskTransitionResult failTask(@NonNull String taskId,
 			@NonNull McpJsonRpcError failure,
-			@Nullable String taskStatusMessage) throws McpTaskNotFoundException {
+			@Nullable String taskStatusMessage) {
 		return transitionTask(taskId, McpTaskStatus.FAILED,
 				taskStatusMessage, Map.of(), null, requireNonNull(failure));
 	}
@@ -387,13 +372,12 @@ public final class McpInMemoryTaskManager implements McpTaskManager {
 	 *
 	 * @param taskId task identifier
 	 * @param taskStatusMessage optional client-visible status message
-	 * @return immutable canceled task
-	 * @throws McpTaskNotFoundException if the task is absent or expired
-	 * @throws IllegalStateException if the task is terminal
+	 * @return the applied transition, winning terminal snapshot, or missing-task outcome
 	 */
+	@CheckReturnValue
 	@NonNull
-	public McpTask cancelTask(@NonNull String taskId,
-			@Nullable String taskStatusMessage) throws McpTaskNotFoundException {
+	public McpTaskTransitionResult cancelTask(@NonNull String taskId,
+			@Nullable String taskStatusMessage) {
 		return transitionTask(taskId, McpTaskStatus.CANCELED,
 				taskStatusMessage, Map.of(), null, null);
 	}
@@ -459,8 +443,7 @@ public final class McpInMemoryTaskManager implements McpTaskManager {
 		requireNonNull(taskRequestContext);
 		this.lock.lock();
 		try {
-			removeExpiredEntries(this.nanoTime.getAsLong());
-			Entry entry = this.entries.get(taskRequestContext.getTaskId());
+			Entry entry = findEntry(taskRequestContext.getTaskId(), this.nanoTime.getAsLong());
 			if (entry == null || !isAuthorized(entry,
 					taskRequestContext.getRequestContext()))
 				return Optional.empty();
@@ -553,21 +536,22 @@ public final class McpInMemoryTaskManager implements McpTaskManager {
 	}
 
 	@NonNull
-	private McpTask transitionTask(@NonNull String taskId,
+	private McpTaskTransitionResult transitionTask(@NonNull String taskId,
 			@NonNull McpTaskStatus taskStatus,
 			@Nullable String taskStatusMessage,
 			@NonNull Map<@NonNull String,
 					? extends @NonNull McpInputRequest> inputRequests,
 			@Nullable McpCompleteResult completeResult,
-			@Nullable McpJsonRpcError failure)
-			throws McpTaskNotFoundException {
+			@Nullable McpJsonRpcError failure) {
 		String requiredTaskId = McpTask.requireTaskId(taskId);
 		McpTask updatedTask;
 		this.lock.lock();
 		try {
-			Entry entry = requireEntry(requiredTaskId,
-					this.nanoTime.getAsLong());
-			requireNonterminal(entry.task);
+			Entry entry = findEntry(requiredTaskId, this.nanoTime.getAsLong());
+			if (entry == null)
+				return McpTaskTransitionResult.NotFound.INSTANCE;
+			if (isTerminal(entry.task.getTaskStatus()))
+				return new McpTaskTransitionResult.AlreadyTerminal(entry.task);
 			updatedTask = buildTask(entry, taskStatus,
 					taskStatusMessage, inputRequests, completeResult, failure);
 			entry.task = updatedTask;
@@ -578,7 +562,7 @@ public final class McpInMemoryTaskManager implements McpTaskManager {
 			this.lock.unlock();
 		}
 		publishTaskChanged(requiredTaskId);
-		return updatedTask;
+		return new McpTaskTransitionResult.Applied(updatedTask);
 	}
 
 	private void publishTaskChanged(@NonNull String taskId) {
@@ -632,11 +616,17 @@ public final class McpInMemoryTaskManager implements McpTaskManager {
 	@GuardedBy("lock")
 	private Entry requireEntry(@NonNull String taskId, long nowNanos)
 			throws McpTaskNotFoundException {
-		removeExpiredEntries(nowNanos);
-		Entry entry = this.entries.get(taskId);
+		Entry entry = findEntry(taskId, nowNanos);
 		if (entry == null)
 			throw new McpTaskNotFoundException();
 		return entry;
+	}
+
+	@Nullable
+	@GuardedBy("lock")
+	private Entry findEntry(@NonNull String taskId, long nowNanos) {
+		removeExpiredEntries(nowNanos);
+		return this.entries.get(taskId);
 	}
 
 	private boolean isAuthorized(@NonNull Entry entry,
@@ -656,28 +646,10 @@ public final class McpInMemoryTaskManager implements McpTaskManager {
 		}
 	}
 
-	private static void requireNonterminal(@NonNull McpTask task) {
-		if (isTerminal(task.getTaskStatus()))
-			throw new IllegalStateException("An MCP task's terminal state is immutable.");
-	}
-
 	private static boolean isTerminal(@NonNull McpTaskStatus taskStatus) {
 		return taskStatus == McpTaskStatus.COMPLETED
 				|| taskStatus == McpTaskStatus.FAILED
 				|| taskStatus == McpTaskStatus.CANCELED;
-	}
-
-	@NonNull
-	private static String requireInputRequestKey(@NonNull String key) {
-		return requireNonNull(key);
-	}
-
-	@NonNull
-	private static IllegalArgumentException reusedInputRequestKey(
-			@NonNull String key) {
-		requireNonNull(key);
-		return new IllegalArgumentException(
-				"An MCP task input-request key must be unique for the task lifetime.");
 	}
 
 	@NonNull

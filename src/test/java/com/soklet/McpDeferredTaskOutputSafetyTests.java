@@ -132,6 +132,40 @@ public class McpDeferredTaskOutputSafetyTests {
 	}
 
 	@Test
+	public void persistedAuthoredOutputSchemaValidatesDeferredResults() throws Exception {
+		TaskManager manager = new TaskManager();
+		McpJsonObject output = McpJsonObject.builder().put("type", "string").put("maxLength", 1).build();
+		McpToolRegistration<McpJsonObject> tool = McpToolRegistration.withName(TOOL_NAME,
+						Set.of(McpProtocolVersion.V2026_07_28))
+				.inputAndOutputSchemas(McpJsonObject.builder().put("type", "object").build(), output)
+				.operationHandler((request, arguments, features) -> {
+					McpTaskOrigin origin = features.getTaskCreationContext().orElseThrow().getTaskOrigin();
+					manager.taskOrigin = Optional.of(McpTaskOrigin.fromPersistedString(origin.toPersistedString()));
+					return McpTaskCreatedResult.fromTaskId(TASK_ID);
+				}).build();
+		McpServer server = server(tool, manager, McpHandlerInterceptor.passThroughInstance(),
+				McpToolResultSanitizer.nonSanitizingInstance());
+		Soklet.run(config(server), () -> {
+			int port = boundPort(server);
+			assertSuccess(createTask(port));
+			McpTaskOrigin origin = manager.taskOrigin.orElseThrow();
+			Assertions.assertEquals(output, origin.getPersistedState().find("outputSchema").orElseThrow());
+			for (String value : List.of("xy", "x")) {
+				manager.task = Optional.of(McpTask.withTaskId(TASK_ID, origin, McpTaskStatus.COMPLETED, NOW, NOW)
+						.completedResult(McpCompleteResult.fromToolStructuredContent(McpJsonString.fromValue(value)))
+						.build());
+				HttpResponse<String> response = getTask(port, value);
+				if (value.equals("xy"))
+					assertFixedInternalError(response, value);
+				else {
+					assertSuccess(response);
+					assertContains(response.body(), "\"structuredContent\":\"x\"");
+				}
+			}
+		});
+	}
+
+	@Test
 	public void everyDeferredSanitizerAndOutputFailureIsFailClosed()
 			throws Exception {
 		AtomicReference<SanitizerMode> sanitizerMode =

@@ -17,6 +17,7 @@
 package com.soklet.internal.spring;
 
 import org.jspecify.annotations.Nullable;
+import java.io.Serial;
 import java.io.Serializable;
 import java.util.AbstractCollection;
 import java.util.AbstractSet;
@@ -46,8 +47,10 @@ import java.util.function.Function;
  * @author Phillip Webb
  * @since 3.0
  */
-@SuppressWarnings("serial")
 public class LinkedCaseInsensitiveMap<V> implements Map<String, V>, Serializable, Cloneable {
+
+	@Serial
+	private static final long serialVersionUID = 5229682115420352362L;
 
 	private final LinkedHashMap<String, V> targetMap;
 
@@ -114,10 +117,8 @@ public class LinkedCaseInsensitiveMap<V> implements Map<String, V>, Serializable
 	public LinkedCaseInsensitiveMap(int expectedSize, @Nullable Locale locale) {
 		this.targetMap = new LinkedHashMap<>(
 				(int) (expectedSize / CollectionUtils.DEFAULT_LOAD_FACTOR), CollectionUtils.DEFAULT_LOAD_FACTOR) {
-			@Override
-			public boolean containsKey(Object key) {
-				return LinkedCaseInsensitiveMap.this.containsKey(key);
-			}
+			@Serial
+			private static final long serialVersionUID = -238406628274501885L;
 
 			@Override
 			protected boolean removeEldestEntry(Map.Entry<String, V> eldest) {
@@ -224,6 +225,19 @@ public class LinkedCaseInsensitiveMap<V> implements Map<String, V>, Serializable
 
 	@Override
 	@Nullable
+	public V replace(String key, @Nullable V value) {
+		String storedKey = key == null ? null : this.caseInsensitiveKeys.get(convertKey(key));
+		return storedKey == null ? null : this.targetMap.replace(storedKey, value);
+	}
+
+	@Override
+	public boolean replace(String key, @Nullable V oldValue, @Nullable V newValue) {
+		String storedKey = key == null ? null : this.caseInsensitiveKeys.get(convertKey(key));
+		return storedKey != null && this.targetMap.replace(storedKey, oldValue, newValue);
+	}
+
+	@Override
+	@Nullable
 	public V putIfAbsent(String key, @Nullable V value) {
 		String oldKey = this.caseInsensitiveKeys.putIfAbsent(convertKey(key), key);
 		if (oldKey != null) {
@@ -240,16 +254,18 @@ public class LinkedCaseInsensitiveMap<V> implements Map<String, V>, Serializable
 	@Override
 	@Nullable
 	public V computeIfAbsent(String key, Function<? super String, ? extends V> mappingFunction) {
-		String oldKey = this.caseInsensitiveKeys.putIfAbsent(convertKey(key), key);
-		if (oldKey != null) {
-			V oldKeyValue = this.targetMap.get(oldKey);
-			if (oldKeyValue != null) {
-				return oldKeyValue;
-			} else {
-				key = oldKey;
-			}
+		String normalizedKey = convertKey(key);
+		String storedKey = this.caseInsensitiveKeys.get(normalizedKey);
+		if (storedKey != null) {
+			return this.targetMap.computeIfAbsent(storedKey, mappingFunction);
 		}
-		return this.targetMap.computeIfAbsent(key, mappingFunction);
+
+		V value = this.targetMap.computeIfAbsent(key, mappingFunction);
+		// An eviction policy can remove even the newly inserted entry.
+		if (value != null && this.targetMap.containsKey(key)) {
+			this.caseInsensitiveKeys.put(normalizedKey, key);
+		}
+		return value;
 	}
 
 	@Override
@@ -312,7 +328,8 @@ public class LinkedCaseInsensitiveMap<V> implements Map<String, V>, Serializable
 
 	@Override
 	public boolean equals(@Nullable Object other) {
-		return (this == other || this.targetMap.equals(other));
+		// Compare the entries as exposed, independently of the other map's lookup rules.
+		return this == other || (other instanceof Map<?, ?> map && this.targetMap.entrySet().equals(map.entrySet()));
 	}
 
 	@Override
@@ -394,7 +411,10 @@ public class LinkedCaseInsensitiveMap<V> implements Map<String, V>, Serializable
 
 		@Override
 		public boolean remove(Object o) {
-			return LinkedCaseInsensitiveMap.this.remove(o) != null;
+			if (!this.delegate.remove(o))
+				return false;
+			removeCaseInsensitiveKey((String) o);
+			return true;
 		}
 
 		@Override

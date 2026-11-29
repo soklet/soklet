@@ -19,20 +19,14 @@ package com.soklet;
 import javax.annotation.concurrent.NotThreadSafe;
 
 /**
- * Indicates that a verification key cannot yet be removed because a sealing
- * reservation still uses it.
- * <p>
- * This is the transient protection-control failure: wait for reservations to
- * drain and retry removal. Other protection-control failures use
- * {@link IllegalArgumentException} or {@link IllegalStateException}.
- *
- * @author <a href="https://www.revetkn.com">Mark Allen</a>
+ * The combined replay and live backlog exceeded the connection queue capacity before handoff.
+ * The connection is closed and its backlog discarded. Applications can resume from durable
+ * history or request a new snapshot on reconnect.
  */
 @NotThreadSafe
-public final class McpProtectionKeyInUseException extends RuntimeException {
-	private static final long serialVersionUID = 1L;
-
-	McpProtectionKeyInUseException() {
-		super("An MCP protection key is still in use.");
+public final class SseReplayOverflowException extends IllegalStateException {
+	/** Creates the termination cause for a replay that exceeded its connection queue capacity. */
+	public SseReplayOverflowException() {
+		super("SSE replay exceeded the connection queue capacity before handoff");
 	}
 }

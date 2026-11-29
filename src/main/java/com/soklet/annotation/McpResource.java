@@ -29,17 +29,16 @@ import java.lang.annotation.Target;
 /**
  * Declares an exact-URI or URI-template MCP resource-read handler.
  * <p>
- * A URI containing RFC 6570 Level 1 variables is a template registration;
- * each variable is bound to exactly one {@link McpResourceUriParameter}
+ * A URI containing supported RFC 6570 expressions is a template registration.
+ * Each variable is bound to exactly one {@link McpResourceUriParameter}
  * method parameter. An exact URI contributes a descriptor to the static
  * {@code resources/list} fallback. A URI template is advertised separately by
  * {@code resources/templates/list}.
  * <p>
- * Level 1 simple variables cannot consume a raw slash: {@code file:///{path}}
- * matches {@code file:///src%2Fmain.rs}, yielding {@code src/main.rs}, but not
- * {@code file:///src/main.rs}. Reserved expansion ({@code {+path}}), explode
- * and prefix modifiers are unsupported. Captured values are UTF-8
- * percent-decoded exactly once.
+ * A simple {@code {path}} captures one value with reserved characters
+ * percent-encoded. A terminal {@code {+path}} captures raw slashes. A
+ * terminal query expression such as {@code {?q,limit}} captures optional
+ * scalar fields in declaration order. All values are UTF-8 percent-decoded once.
  *
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  */
@@ -50,7 +49,7 @@ public @interface McpResource {
 	@NonNull
 	McpProtocolVersion @NonNull [] protocolVersions();
 	/**
-	 * The absolute resource URI or RFC 6570 Level 1 URI template.
+	 * The absolute resource URI or supported RFC 6570 URI template.
 	 *
 	 * @return resource URI or URI template
 	 */

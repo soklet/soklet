@@ -4,6 +4,8 @@
 
 Pull requests and bug reports are welcomed.  For enhancement pull requests, please ask first to save time!  It's possible the proposed enhancement is outside the scope or design goals of the project.
 
+Public 4.x APIs normally retain binary compatibility across minor and patch releases. The intentional 4.1.0 exceptions are listed in [the migration guide](MIGRATING_TO_4_1.md). Keep deprecated overloads until the next major release. When extending a public interface implemented by applications, supply a compatible default or introduce a separate opt-in capability. The [public API comparison](scripts/api-diff/README.md) can help check a proposed change against the released JAR.
+
 #### Local Installation
 
 Use Java 21 for the publishing build; Java 25 is also tested for compatibility.

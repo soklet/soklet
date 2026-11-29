@@ -20,7 +20,12 @@ import com.google.testing.compile.JavaFileObjects;
 import com.soklet.annotation.*;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
 
+import javax.tools.ToolProvider;
+import java.net.URLClassLoader;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -54,8 +59,27 @@ public class ResourceMethodBindingValidationTests {
 	@Test
 	void optionalPathBindingsAreRejected() {
 		for (String transport : List.of("GET", "SseEventSource"))
-			for (String type : List.of("Optional<String>", "Optional"))
+			for (String type : List.of("Optional<String>", "Optional<com.soklet.Request>", "Optional"))
 				assertCompileFailure(transport, "/{value}", "@PathParameter " + type + " value", "Path parameters must not use Optional");
+	}
+
+	@Test
+	void frameworkInjectionTakesPrecedenceOverPathBindings() {
+		for (String transport : List.of("GET", "SseEventSource")) {
+			var source = JavaFileObjects.forSourceString("example.Routes", """
+					package example;
+					import com.soklet.*;
+					import com.soklet.annotation.*;
+					interface AppInstances extends InstanceProvider {}
+					public class Routes {
+					  @%s("/items/{id*}") public %s route(@PathParameter Request request,
+					    @PathParameter(name="id") ResourceMethod method, @PathParameter AppInstances instances) { return %s; }
+					}
+					""".formatted(transport, returnType(transport), returnValue(transport)));
+			assertThat(Compiler.javac().withProcessors(new SokletProcessor()).compile(source)).succeeded();
+			assertCompileFailure(transport, "/items", "@PathParameter @QueryParameter com.soklet.Request request",
+					"Only one Soklet binding annotation is allowed per parameter");
+		}
 	}
 
 	@Test
@@ -69,6 +93,88 @@ public class ResourceMethodBindingValidationTests {
 			assertThat(compilation).failed();
 			assertThat(compilation).hadErrorContaining("Varargs path parameters must use String").inFile(source).onLine(7);
 		}
+	}
+
+	@Test
+	void compilerNormalizesExplicitPathNamesForMatchingAndTypeChecks() {
+		for (String transport : List.of("GET", "SseEventSource")) {
+			var route = source(transport, "/books/{id}", "@PathParameter(name=\" id \") String value", "");
+			assertThat(Compiler.javac().withProcessors(new SokletProcessor()).compile(route)).succeeded();
+			assertCompileFailure(transport, "/books/{id*}", "@PathParameter(name=\" id \") Integer value",
+					"Varargs path parameters must use String");
+		}
+	}
+
+	@Test
+	void genericVarargsCanBeSpecializedByTheReceiver() {
+		var source = JavaFileObjects.forSourceString("example.Routes", """
+				package example;
+				import com.soklet.annotation.*;
+				class Routes<T extends CharSequence> {
+					@GET("/{tail*}") public String route(@PathParameter T tail) { return tail.toString(); }
+				}
+				""");
+		assertThat(Compiler.javac().withProcessors(new SokletProcessor()).compile(source)).succeeded();
+	}
+
+	@Test
+	void genericReceiverDeterminesWhetherAPathBindingIsRequired(@TempDir Path output) throws Exception {
+		Path source = Files.writeString(output.resolve("GenericRoutes.java"), """
+				import com.soklet.*;
+				import com.soklet.annotation.*;
+				public class GenericRoutes<T> {
+				    @GET("/items/{id}") public String route(@PathParameter T value) { return ((Request)value).getPath(); }
+				    public static class Requests extends GenericRoutes<Request> {}
+				    public static class Strings extends GenericRoutes<String> {}
+				}
+				""");
+		assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, "-processor", SokletProcessor.class.getName(),
+				"-parameters", "-classpath", System.getProperty("java.class.path"), "-d", output.toString(), source.toString()));
+		try (var loader = new URLClassLoader(new java.net.URL[]{output.toUri().toURL()}, getClass().getClassLoader())) {
+			var requests = config(loader.loadClass("GenericRoutes$Requests"));
+			SokletSimulator.run(SimulatorConfig.fromSokletConfig(requests), simulator ->
+					assertEquals("/items/42", body(simulator.performHttpRequest(Request.fromPath(HttpMethod.GET, "/items/42")))));
+			var strings = config(loader.loadClass("GenericRoutes$Strings"));
+			var failure = assertThrows(SokletStartupException.class, () -> Soklet.run(strings, () -> {}));
+			assertTrue(failure.getCause().getMessage().contains("no placeholder matching its @PathParameter binding"));
+		}
+	}
+
+	@Test
+	void innerRouteSubclassCanSpecializeAFinalEnclosingType(@TempDir Path output) throws Exception {
+		Path source = Files.writeString(output.resolve("Container.java"), """
+				import com.soklet.*;
+				import com.soklet.annotation.*;
+				public final class Container<T> {
+				    public class Routes {
+				        @GET("/items/{id}") public String route(@PathParameter T request) { return ((Request)request).getPath(); }
+				    }
+				    public static class Requests extends Container<Request>.Routes {
+				        public Requests() { new Container<Request>().super(); }
+				    }
+				}
+				""");
+		assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, "-processor", SokletProcessor.class.getName(),
+				"-parameters", "-classpath", System.getProperty("java.class.path"), "-d", output.toString(), source.toString()));
+		try (var loader = new URLClassLoader(new java.net.URL[]{output.toUri().toURL()}, getClass().getClassLoader())) {
+			SokletSimulator.run(SimulatorConfig.fromSokletConfig(config(loader.loadClass("Container$Requests"))), simulator ->
+					assertEquals("/items/42", body(simulator.performHttpRequest(Request.fromPath(HttpMethod.GET, "/items/42")))));
+		}
+	}
+
+	@Test
+	void finalInnerRouteCannotSpecializeItsEnclosingType() {
+		var source = JavaFileObjects.forSourceString("example.Container", """
+				package example;
+				import com.soklet.annotation.*;
+				class Container<T> {
+				    final class Routes {
+				        @GET("/items/{id}") public String route(@PathParameter T value) { return value.toString(); }
+				    }
+				}
+				""");
+		assertThat(Compiler.javac().withProcessors(new SokletProcessor()).compile(source))
+				.hadErrorContaining("No placeholder {value}");
 	}
 
 	@Test
@@ -95,12 +201,60 @@ public class ResourceMethodBindingValidationTests {
 
 	@Test
 	void defaultBindingFailuresAreRejectedBeforeStartupOrInstanceAcquisition() {
-		for (Class<?> resource : List.of(OptionalPrimitive.class, ConflictingBindings.class, OptionalPath.class, NonStringVarargs.class)) {
+		for (Class<?> resource : List.of(OptionalPrimitive.class, ConflictingBindings.class, OptionalPath.class, NonStringVarargs.class,
+				UnknownPathBinding.class)) {
 			CONSTRUCTIONS.set(0);
 			SokletConfig config = config(resource);
 			SokletStartupException failure = assertThrows(SokletStartupException.class, () -> Soklet.run(config, () -> {}), resource.getName());
 			assertInstanceOf(IllegalArgumentException.class, failure.getCause());
 			assertEquals(0, CONSTRUCTIONS.get());
+		}
+	}
+
+	@Test
+	void implicitNamesRequireMetadataOnlyWhenUsingTheDefaultProvider(@TempDir Path output) throws Exception {
+		Path source = Files.writeString(output.resolve("Routes.java"), """
+				import com.soklet.*;
+				import com.soklet.annotation.*;
+				import java.util.*;
+				public class Routes {
+				    @GET("/implicit") public String implicit(@QueryParameter String term) { return term; }
+				    @GET("/explicit") public String explicit(@QueryParameter(name="term") String term, Request request) { return term; }
+				    @GET("/injected/{id*}") public String injected(@PathParameter Request request,
+				        @PathParameter(name="id") ResourceMethod method) { return method.getMethod().getName() + " " + request.getPath(); }
+				    @POST("/multipart") public String multipart(Optional<List<MultipartField>> files) { return "ok"; }
+				    @SseEventSource("/events") public SseHandshakeResult events(@RequestHeader String token) { return SseHandshakeResult.accept(); }
+				}
+				""");
+		assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, "-proc:none",
+				"-classpath", System.getProperty("java.class.path"), "-d", output.toString(), source.toString()));
+		try (var loader = new URLClassLoader(new java.net.URL[]{output.toUri().toURL()}, getClass().getClassLoader())) {
+			Class<?> routes = loader.loadClass("Routes");
+			for (var method : routes.getDeclaredMethods()) {
+				assertFalse(method.getParameters()[0].isNamePresent());
+				SokletConfig.Builder builder = configBuilder(routes)
+						.resourceMethodResolver(ResourceMethodResolver.fromMethods(Set.of(method)));
+				if (method.isAnnotationPresent(SseEventSource.class))
+					builder.sseServer(SseServer.withPort(0).build());
+				if (method.getName().equals("injected")) {
+					SokletSimulator.run(SimulatorConfig.fromSokletConfig(builder.build()), simulator ->
+							assertEquals("injected /injected/42", body(simulator.performHttpRequest(Request.fromPath(HttpMethod.GET, "/injected/42")))));
+					continue;
+				}
+				if (method.getName().equals("explicit")) {
+					SokletSimulator.run(SimulatorConfig.fromSokletConfig(builder.build()), simulator ->
+							assertEquals("abc", body(simulator.performHttpRequest(Request.withRawUrl(HttpMethod.GET, "/explicit?term=abc").build()))));
+					continue;
+				}
+				SokletStartupException failure = assertThrows(SokletStartupException.class, () -> Soklet.run(builder.build(), () -> {}));
+				assertTrue(failure.getCause().getMessage().contains("-parameters"), failure::toString);
+				assertTrue(failure.getCause().getMessage().contains(method.getName()));
+				if (method.getName().equals("implicit")) {
+					builder.resourceMethodParameterProvider((request, resourceMethod) -> List.of("custom"));
+					SokletSimulator.run(SimulatorConfig.fromSokletConfig(builder.build()), simulator ->
+							assertEquals("custom", body(simulator.performHttpRequest(Request.fromPath(HttpMethod.GET, "/implicit")))));
+				}
+			}
 		}
 	}
 
@@ -125,6 +279,17 @@ public class ResourceMethodBindingValidationTests {
 	}
 
 	@Test
+	void explicitPathBindingsMustReferToAPlaceholderInEachDeclaration() throws Exception {
+		var method = UnknownPathBinding.class.getMethod("book", String.class);
+		for (String valid : List.of("/books/{bookId}", "/books/{bookId*}"))
+			ResourceMethodBindingValidation.validate(ResourceMethod.fromComponents(HttpMethod.GET,
+					ResourcePathDeclaration.fromPath(valid), method, false));
+		for (String invalid : List.of("/books/{id}", "/books/{id*}", "/bookId"))
+			assertThrows(IllegalArgumentException.class, () -> ResourceMethodBindingValidation.validate(
+					ResourceMethod.fromComponents(HttpMethod.GET, ResourcePathDeclaration.fromPath(invalid), method, false)));
+	}
+
+	@Test
 	void bindingDiagnosticsDoNotRetainRequestOrAnnotationValues() {
 		SokletConfig config = config(ConflictingBindings.class);
 		ResourceMethod method = config.getResourceMethodResolver().getResourceMethods().iterator().next();
@@ -136,9 +301,14 @@ public class ResourceMethodBindingValidationTests {
 
 	@Test
 	void dynamicallyResolvedInvalidBindingsFailBeforeInstanceAcquisition() {
+		assertDynamicBindingFailure(OptionalPrimitive.class, "/dynamic");
+		assertDynamicBindingFailure(UnknownPathBinding.class, "/books/42");
+	}
+
+	private static void assertDynamicBindingFailure(Class<?> route, String path) {
 		ResourceMethod stable = config(ValidRuntimeBindings.class).getResourceMethodResolver().getResourceMethods().stream()
 				.filter(method -> method.getMethod().getName().equals("optional")).findFirst().orElseThrow();
-		ResourceMethod invalid = config(OptionalPrimitive.class).getResourceMethodResolver().getResourceMethods().iterator().next();
+		ResourceMethod invalid = config(route).getResourceMethodResolver().getResourceMethods().iterator().next();
 		AtomicInteger calls = new AtomicInteger();
 		SokletConfig config = configBuilder(ValidRuntimeBindings.class).resourceMethodResolver(new ResourceMethodResolver() {
 			@Override public Set<ResourceMethod> getResourceMethods() { return Set.of(stable); }
@@ -147,7 +317,7 @@ public class ResourceMethodBindingValidationTests {
 			@Override public <T> T provide(Class<T> type) { calls.incrementAndGet(); return InstanceProvider.defaultInstance().provide(type); }
 		}).build();
 		SokletSimulator.run(SimulatorConfig.fromSokletConfig(config), simulator ->
-				assertEquals(500, simulator.performHttpRequest(Request.withPath(HttpMethod.GET, "/dynamic").build()).getMarshaledResponse().getStatusCode()));
+				assertEquals(500, simulator.performHttpRequest(Request.withPath(HttpMethod.GET, path).build()).getMarshaledResponse().getStatusCode()));
 		assertEquals(0, calls.get());
 	}
 
@@ -177,6 +347,10 @@ public class ResourceMethodBindingValidationTests {
 				.resourceMethodParameterProvider((request, method) -> List.of(9)).build();
 		SokletSimulator.run(SimulatorConfig.fromSokletConfig(config), simulator ->
 				assertEquals("9", body(simulator.performHttpRequest(Request.withPath(HttpMethod.GET, "/").build()))));
+		SokletConfig customPath = configBuilder(UnknownPathBinding.class)
+				.resourceMethodParameterProvider((request, method) -> List.of("custom")).build();
+		SokletSimulator.run(SimulatorConfig.fromSokletConfig(customPath), simulator ->
+				assertEquals("custom", body(simulator.performHttpRequest(Request.fromPath(HttpMethod.GET, "/books/42")))));
 	}
 
 	@Test
@@ -242,6 +416,8 @@ public class ResourceMethodBindingValidationTests {
 		@GET("/{value}") public String route(@PathParameter Optional<String> value) { return value.orElse(""); } }
 	public static class NonStringVarargs { public NonStringVarargs() { CONSTRUCTIONS.incrementAndGet(); }
 		@GET("/{value*}") public String route(@PathParameter Integer value) { return String.valueOf(value); } }
+	public static class UnknownPathBinding { public UnknownPathBinding() { CONSTRUCTIONS.incrementAndGet(); }
+		@GET("/books/{id}") public String book(@PathParameter(name="bookId") String value) { return value; } }
 	public static class PrivateConstructor { private PrivateConstructor() { CONSTRUCTIONS.incrementAndGet(); }
 		@GET("/") public String route() { return "ok"; } }
 	public static class NoDefaultConstructor { public NoDefaultConstructor(String value) { CONSTRUCTIONS.incrementAndGet(); }

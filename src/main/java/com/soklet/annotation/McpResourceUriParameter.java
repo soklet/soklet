@@ -26,7 +26,8 @@ import java.lang.annotation.Target;
 /**
  * Binds a {@link McpResource} method parameter to a URI-template variable.
  * <p>
- * Resource URI parameters are strings. A blank {@link #name()} uses the
+ * Simple and reserved variables bind as {@link String}. Query variables bind
+ * as {@code Optional<String>} and distinguish an absent field from an empty value. A blank {@link #name()} uses the
  * source-level Java parameter name captured by Soklet's annotation processor;
  * an explicit name keeps the public template contract stable across Java
  * refactoring.

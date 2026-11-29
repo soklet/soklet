@@ -36,6 +36,23 @@ import java.util.stream.IntStream;
 @ThreadSafe
 public class ConditionalRequestsTests {
 	@Test
+	void futureLastModifiedUsesTheEffectiveResponseTimeForEvaluationAndHeaders() {
+		Instant before = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+		Instant future = before.plusSeconds(86_400);
+		Request request = Request.withPath(HttpMethod.GET, "/report")
+				.headers(Map.of("If-Modified-Since", List.of(HttpDate.toHeaderValue(before.plusSeconds(600))))).build();
+		Assertions.assertInstanceOf(ConditionalRequestResult.NotModified.class, ConditionalRequests.evaluate(request, null, future));
+		Response response = ConditionalRequests.responseFor(request, null, future).orElseThrow();
+		Assertions.assertEquals(304, response.getStatusCode());
+		for (Map<String, List<String>> headers : List.of(response.getHeaders(), ConditionalRequests.validatorHeaders(null, future),
+				ConditionalRequests.validatorHeaders(null, future, Map.of()))) {
+			Instant emitted = HttpDate.fromHeaderValue(headers.get("Last-Modified").getFirst()).orElseThrow();
+			Assertions.assertFalse(emitted.isBefore(before));
+			Assertions.assertFalse(emitted.isAfter(Instant.now()));
+		}
+	}
+
+	@Test
 	public void entityTagListsAcceptHttpOptionalWhitespace() {
 		for (String value : List.of("\"v1\",\t\"other\"", "\"other\"\t,\tW/\"v1\"", ",\t,\t\"v1\"\t,")) {
 			Request request = request(HttpMethod.GET, Map.of("If-None-Match", List.of(value)));

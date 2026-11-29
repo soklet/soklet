@@ -20,7 +20,9 @@ import com.soklet.internal.mcp.protocol.McpJsonArray;
 import com.soklet.internal.mcp.protocol.McpJsonBoolean;
 import com.soklet.internal.mcp.protocol.McpJsonNumber;
 import com.soklet.internal.mcp.protocol.McpJsonObject;
+import com.soklet.internal.mcp.protocol.McpJsonString;
 import com.soklet.internal.mcp.protocol.McpJsonValue;
+import com.soklet.internal.mcp.schema.McpToolSchemaProfileNode.SizeBounds;
 import org.jspecify.annotations.NonNull;
 
 import javax.annotation.concurrent.NotThreadSafe;
@@ -218,6 +220,16 @@ final class McpToolSchemaProfileEvaluator {
 				}
 			}
 
+			if (instance instanceof McpJsonString string && !node.stringLength().isUnrestricted()) {
+				String value = string.value();
+				chargeOperations(value.length());
+				valid &= evaluateSize(node, value.codePointCount(0, value.length()), node.stringLength(),
+						"minLength", "maxLength", instancePointer, reportDiagnostics);
+			}
+			if (instance instanceof McpJsonArray array && !node.arraySize().isUnrestricted()) {
+				valid &= evaluateSize(node, array.values().size(), node.arraySize(),
+						"minItems", "maxItems", instancePointer, reportDiagnostics);
+			}
 			if (instance instanceof McpJsonObject object) {
 				valid &= evaluateRequired(node, object, instancePointer,
 						reportDiagnostics);
@@ -276,6 +288,21 @@ final class McpToolSchemaProfileEvaluator {
 			}
 
 			return valid;
+		}
+
+		private boolean evaluateSize(@NonNull McpToolSchemaProfileNode node, int size,
+				@NonNull SizeBounds bounds, @NonNull String minKeyword,
+				@NonNull String maxKeyword, @NonNull List<@NonNull String> instancePointer,
+				boolean reportDiagnostics) {
+			chargeOperation();
+			if (size >= bounds.minimum() && size <= bounds.maximum())
+				return true;
+			if (reportDiagnostics) {
+				String keyword = size < bounds.minimum() ? minKeyword : maxKeyword;
+				addDiagnostic(node, McpSchemaDiagnostic.Code.SIZE_MISMATCH, Optional.of(keyword),
+						Optional.empty(), instancePointer, "The instance size is outside the declared bounds.");
+			}
+			return false;
 		}
 
 		private boolean evaluateRequired(@NonNull McpToolSchemaProfileNode node,

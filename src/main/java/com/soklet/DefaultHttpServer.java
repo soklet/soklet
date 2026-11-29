@@ -267,6 +267,8 @@ final class DefaultHttpServer implements HttpServer {
 	private volatile ResponseMarshaler responseMarshaler;
 	@Nullable
 	private volatile EventLoop eventLoop;
+	@Nullable
+	private volatile InetSocketAddress boundAddress;
 
 	DefaultHttpServer(@NonNull Builder builder) {
 		requireNonNull(builder);
@@ -707,6 +709,7 @@ final class DefaultHttpServer implements HttpServer {
 								Request requestForResponse = request;
 
 								requestHandler.handleRequest(requestForResponse, HttpTransportResponseFeedback.fromWriter(feedback, requestResult -> {
+									HttpResponseStreamObservation observation = requestResult.getResponseStreamObservation();
 									// Elect response ownership before reserving or submitting an HTTP
 									// stream. A late handler observes the timeout's finite response.
 									if (!responseOwner.compareAndSet(ResponseOwner.UNCLAIMED, ResponseOwner.HANDLER)) {
@@ -717,15 +720,17 @@ final class DefaultHttpServer implements HttpServer {
 											Throwable cleanupFailure = null;
 											try { requestResult.getMarshaledResponse().close(); }
 											catch (Throwable failure) { cleanupFailure = failure; }
+											MicrohttpResponse timeoutResponse = requireNonNull(timeoutResponseRef.get());
+											if (observation != null)
+												observation.recordFiniteHandoff(httpMethod, timeoutResponse.bodyLength());
 											return HttpTransportResponseOutcome.replaced(
-													describeFiniteTransportResponse(requireNonNull(timeoutResponseRef.get())), cleanupFailure, null);
+													describeFiniteTransportResponse(timeoutResponse), cleanupFailure, null);
 										}
 										throw new RejectedExecutionException("Response ownership has already been claimed.");
 									}
 									cancelTimeout(timeoutFutureRef.getAndSet(null));
 									MicrohttpResponse microhttpResponse;
 									StreamLifecycleCoordinator terminationCoordinator = this.streamLifecycleCoordinator;
-									HttpResponseStreamObservation observation = requestResult.getResponseStreamObservation();
 									// Establish the admitted stream before source construction, which
 									// can already elect a terminal outcome before preparation is published.
 									Instant streamEstablishedAt = Instant.now();
@@ -768,7 +773,10 @@ final class DefaultHttpServer implements HttpServer {
 											if (statusCode == 503) failsafeResponse = withConnectionClose(failsafeResponse);
 											MarshaledResponse replacement = describeFiniteTransportResponse(failsafeResponse);
 											Throwable writeFailure = null;
-											try { microHttpCallback.accept(failsafeResponse); }
+											try {
+												microHttpCallback.accept(failsafeResponse);
+												if (observation != null) observation.recordFiniteHandoff(httpMethod, failsafeResponse.bodyLength());
+											}
 											catch (Throwable throwable) { writeFailure = throwable; }
 											return HttpTransportResponseOutcome.replaced(replacement, preparationFailure, writeFailure);
 										} finally {
@@ -793,6 +801,8 @@ final class DefaultHttpServer implements HttpServer {
 											return HttpTransportResponseOutcome.replaced(describeFiniteTransportResponse(microhttpResponse), null, throwable);
 										throw propagateResponseWriteFailure(throwable);
 									}
+									if (observation != null && !microhttpResponse.streaming())
+										observation.recordFiniteHandoff(httpMethod, microhttpResponse.bodyLength());
 									return replaced
 											? HttpTransportResponseOutcome.replaced(describeFiniteTransportResponse(microhttpResponse), null, null)
 											: HttpTransportResponseOutcome.accepted();
@@ -1000,7 +1010,9 @@ final class DefaultHttpServer implements HttpServer {
 				EventLoop eventLoop = new EventLoop(options, logger, handler, connectionListener);
 				eventLoop.useCoordinatorOwnedUnexpectedTermination();
 				this.eventLoop = eventLoop;
+				InetSocketAddress address = eventLoop.getLocalAddress();
 				eventLoop.start();
+				this.boundAddress = address;
 				getLifecycleAdapter().markReady(lifecycleGeneration);
 			} catch (BindException e) {
 				getLifecycleAdapter().failedStart(lifecycleGeneration, e, false);
@@ -1074,6 +1086,10 @@ final class DefaultHttpServer implements HttpServer {
 			notifyDidFailToAcceptRequest(request.remoteAddress(), request.uri(),
 					RequestRejectionReason.REQUEST_HANDLER_EXECUTOR_SHUTDOWN, exception);
 		}
+	}
+
+	static @NonNull MarshaledResponse defaultPreparationFailureResponse() {
+		return describeFiniteTransportResponse(provideDefaultMicrohttpFailsafeResponse(500));
 	}
 
 	/** The simulator uses the same finite response as built-in HTTP admission rejection. */
@@ -1445,8 +1461,8 @@ final class DefaultHttpServer implements HttpServer {
 
 		String reasonPhrase = reasonPhraseForStatusCode(marshaledResponse.getStatusCode());
 		StreamingResponseBody streamingResponseBody = marshaledResponse.getStreamingResponseBody().orElse(null);
-		if (streamingResponseBody == null)
-			headers = finiteResponseHeaders(headers, marshaledResponse.getStatusCode(),
+		if (streamingResponseBody == null || marshaledResponse.getStatusCode() == 426)
+			headers = transportResponseHeaders(headers, marshaledResponse,
 					request != null && request.getHttpMethod() == HttpMethod.HEAD);
 
 		if (streamingResponseBody != null) {
@@ -1620,13 +1636,15 @@ final class DefaultHttpServer implements HttpServer {
 	}
 
 	@NonNull
-	static Map<@NonNull String, @NonNull List<@NonNull String>> simulatedFiniteResponseHeaders(@NonNull Request request, @NonNull MarshaledResponse response,
+	static MarshaledResponse simulatedTransportResponse(@NonNull Request request, @NonNull MarshaledResponse response,
 			@Nullable Long headRepresentationLength) {
 		List<Header> fields = new ArrayList<>();
 		for (Map.Entry<String, List<String>> entry : response.getHeaders().entrySet())
 			for (String value : entry.getValue()) fields.add(new Header(entry.getKey(), value));
-		fields = finiteResponseHeaders(fields, response.getStatusCode(), request.getHttpMethod() == HttpMethod.HEAD);
-		fields = finiteContentLengthHeaders(fields, request, response.getStatusCode(), response.getBodyLength(), headRepresentationLength);
+		boolean dropCookies = !response.getCookies().isEmpty() && hasHeaderToken(fields, "Connection", "Set-Cookie");
+		fields = transportResponseHeaders(fields, response, request.getHttpMethod() == HttpMethod.HEAD);
+		if (!response.isStreaming())
+			fields = finiteContentLengthHeaders(fields, request, response.getStatusCode(), response.getBodyLength(), headRepresentationLength);
 		Map<String, List<String>> result = new LinkedCaseInsensitiveMap<>();
 		for (Header field : fields) {
 			// Microhttp omits Content-Length when serializing a 304.
@@ -1638,11 +1656,20 @@ final class DefaultHttpServer implements HttpServer {
 			}
 			values.add(field.value());
 		}
-		return result;
+		if (!result.containsKey("Date"))
+			result.put("Date", List.of(HttpDate.currentSecondHeaderValue()));
+		MarshaledResponse.Copier copy = response.copy().headers(result);
+		if (dropCookies) copy.cookies(List.of());
+		return copy.finish();
 	}
 
 	@NonNull
-	private static List<@NonNull Header> finiteResponseHeaders(@NonNull List<@NonNull Header> headers, int statusCode, boolean head) {
+	private static List<@NonNull Header> transportResponseHeaders(@NonNull List<@NonNull Header> headers,
+			@NonNull MarshaledResponse response, boolean head) {
+		int statusCode = response.getStatusCode();
+		boolean upgradeRequired = statusCode == 426;
+		if (upgradeRequired)
+			Utilities.requireUpgradeProtocols(response);
 		Set<String> connectionNamedHeaders = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
 		boolean close = false;
 		for (Header header : headers) {
@@ -1658,18 +1685,15 @@ final class DefaultHttpServer implements HttpServer {
 		List<Header> lengths = headers.stream().filter(header -> header.name().equalsIgnoreCase("Content-Length")).toList();
 		boolean preserveHeadLength = head && statusCode != 204 && statusCode != 205 && lengths.size() == 1 && !lengths.get(0).value().isEmpty()
 				&& lengths.get(0).value().chars().allMatch(character -> character >= '0' && character <= '9');
-		List<Header> upgrades = statusCode == 426 ? headers.stream()
-				.filter(header -> header.name().equalsIgnoreCase("Upgrade")).toList() : List.of();
-		boolean preserveUpgrade = !upgrades.isEmpty() && upgrades.stream().allMatch(header -> validUpgradeValue(header.value()));
 		List<Header> result = new ArrayList<>(headers.size());
 		for (Header header : headers) {
 			boolean representationLength = preserveHeadLength && header.name().equalsIgnoreCase("Content-Length");
-			boolean upgradeAdvertisement = preserveUpgrade && header.name().equalsIgnoreCase("Upgrade");
+			boolean upgradeAdvertisement = upgradeRequired && header.name().equalsIgnoreCase("Upgrade");
 			if (representationLength || upgradeAdvertisement
 					|| (!transportOwned.contains(header.name().toLowerCase(Locale.ENGLISH)) && !connectionNamedHeaders.contains(header.name())))
 				result.add(header);
 		}
-		if (preserveUpgrade) result.add(new Header("Connection", close ? "Upgrade, close" : "Upgrade"));
+		if (upgradeRequired) result.add(new Header("Connection", close ? "Upgrade, close" : "Upgrade"));
 		else if (close) result.add(new Header("Connection", "close"));
 		result.sort(Comparator.comparing(Header::name, String.CASE_INSENSITIVE_ORDER));
 		return result;
@@ -1693,22 +1717,6 @@ final class DefaultHttpServer implements HttpServer {
 		result.add(new Header("Content-Length", Long.toString(length)));
 		result.sort(Comparator.comparing(Header::name, String.CASE_INSENSITIVE_ORDER));
 		return result;
-	}
-
-	private static boolean validUpgradeValue(@NonNull String value) {
-		for (String entry : value.split(",", -1)) {
-			String protocol = entry.trim();
-			if (protocol.isEmpty()) return false;
-			int separator = protocol.indexOf('/');
-			if (separator == 0 || separator == protocol.length() - 1) return false;
-			for (int index = 0; index < protocol.length(); index++) {
-				char character = protocol.charAt(index);
-				if (character == '/' && index == separator) continue;
-				if (!((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z')
-						|| (character >= '0' && character <= '9') || "!#$%&'*+-.^_`|~".indexOf(character) >= 0)) return false;
-			}
-		}
-		return true;
 	}
 
 	private boolean isResponseCompressionCandidate(@Nullable Request request,
@@ -2016,7 +2024,7 @@ final class DefaultHttpServer implements HttpServer {
 	}
 
 	@NonNull
-	private Boolean hasHeaderToken(@NonNull List<@NonNull Header> headers,
+	private static Boolean hasHeaderToken(@NonNull List<@NonNull Header> headers,
 																 @NonNull String name,
 																 @NonNull String token) {
 		requireNonNull(headers);
@@ -2375,6 +2383,12 @@ final class DefaultHttpServer implements HttpServer {
 			return RequestRejectionReason.REQUEST_HANDLER_EXECUTOR_SHUTDOWN;
 
 		return RequestRejectionReason.REQUEST_HANDLER_QUEUE_FULL;
+	}
+
+	@Override
+	@NonNull
+	public Optional<@NonNull InetSocketAddress> getBoundAddress() {
+		return Optional.ofNullable(this.boundAddress);
 	}
 
 	@NonNull

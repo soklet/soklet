@@ -2,7 +2,7 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { constants, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -26,7 +26,9 @@ function javaEnvironment(home, major) {
   const selectedHome = home ?? env.JAVA_HOME;
   if (selectedHome) {
     env.JAVA_HOME = resolve(selectedHome);
-    env.PATH = `${join(env.JAVA_HOME, 'bin')}${delimiter}${env.PATH ?? ''}`;
+    const pathKey = process.platform === 'win32'
+      ? Object.keys(env).find(key => key.toUpperCase() === 'PATH') ?? 'Path' : 'PATH';
+    env[pathKey] = `${join(env.JAVA_HOME, 'bin')}${delimiter}${env[pathKey] ?? ''}`;
   }
   const result = spawnSync(selectedHome ? join(resolve(selectedHome), 'bin/java') : 'java', ['-version'], { env, encoding: 'utf8', timeout: 10_000 });
   if (result.error || result.status !== 0 || !new RegExp(`version "${major}(?:[."]|$)`).test(`${result.stdout}${result.stderr}`))
@@ -41,6 +43,15 @@ function sourcesBelow(root) {
   }).sort();
 }
 
+async function waitForExit(exit, milliseconds, message) {
+  let timer;
+  try {
+    return await Promise.race([exit, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), milliseconds); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function barebonesSmoke(checkout, candidateJar, env, run) {
   const classes = join(checkout, 'validation-classes');
   mkdirSync(classes);
@@ -48,28 +59,10 @@ async function barebonesSmoke(checkout, candidateJar, env, run) {
   if (!sources.length)
     throw new Error('barebones-app has no Java sources');
   run('javac', ['--release', '21', '-parameters', '-processor', 'com.soklet.SokletProcessor', '-classpath', candidateJar, '-d', classes, ...sources], { cwd: checkout, env });
-  const launcher = join(checkout, 'BarebonesSmoke.java');
-  writeFileSync(launcher, `import com.soklet.*;
-import com.soklet.barebones.App;
-import java.net.*;
-import java.util.Set;
-public class BarebonesSmoke {
-  public static void main(String[] args) throws Exception {
-    int port;
-    try (var socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) { port = socket.getLocalPort(); }
-    var config = SokletConfig.withHttpServer(HttpServer.withPort(port).host("127.0.0.1").build())
-        .resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(App.class)))
-        .jvmShutdownHookEnabled(false).build();
-    Soklet.run(config, () -> {
-      System.out.println("SOKLET_BAREBONES_READY " + port);
-      try { System.in.read(); } catch (java.io.IOException e) { throw new RuntimeException(e); }
-    });
-  }
-}
-`);
   const classpath = `${candidateJar}${delimiter}${classes}`;
-  run('javac', ['--release', '21', '-proc:none', '-classpath', classpath, '-d', classes, launcher], { cwd: checkout, env });
-  const child = spawn('java', ['-classpath', classpath, 'BarebonesSmoke'], { cwd: checkout, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  // Use a locale with non-ASCII decimal digits to exercise JSON number formatting.
+  const child = spawn('java', ['-Duser.language.format=ar', '-Duser.country.format=EG',
+    '-classpath', classpath, 'com.soklet.barebones.App', '0', '--stop-on-stdin-eof'], { cwd: checkout, env, stdio: 'pipe' });
   let stderr = '';
   child.stderr.setEncoding('utf8').on('data', data => { stderr = `${stderr}${data}`.slice(-64 * 1024); });
   const exit = new Promise((resolveExit, rejectExit) => {
@@ -81,7 +74,7 @@ public class BarebonesSmoke {
   try {
     const port = await Promise.race([
       new Promise(resolvePort => reader.on('line', line => {
-        const match = /^SOKLET_BAREBONES_READY ([0-9]+)$/.exec(line);
+        const match = /^Soklet Barebones App started on port ([0-9]+)$/.exec(line);
         if (match) resolvePort(Number(match[1]));
       })),
       exit.then(result => { throw new Error(`barebones-app exited before readiness (${result.code ?? result.signal}): ${stderr}`); }),
@@ -93,19 +86,24 @@ public class BarebonesSmoke {
       if (response.status !== 200 || await response.text() !== expected)
         throw new Error(`barebones-app returned an unexpected response for ${path}`);
     }
+    if (child.exitCode !== null || child.signalCode !== null)
+      throw new Error('barebones-app exited before the shutdown check');
     child.stdin.end();
-    const result = await Promise.race([exit, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('barebones-app shutdown timed out')), 15_000); })]);
-    if (result.code !== 0 || result.signal)
+    const result = await waitForExit(exit, 15_000, 'barebones-app shutdown timed out');
+    if (result.signal !== null || result.code !== 0)
       throw new Error(`barebones-app failed (${result.code ?? result.signal}): ${stderr}`);
-    console.log('barebones-app: compiled with the selected JAR; HTTP and shutdown checks passed.');
+    console.log('barebones-app: bundled JAR matched the candidate; App.main served both routes and shut down.');
   } finally {
     clearTimeout(timer);
     reader.close();
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill('SIGTERM');
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      if (!child.stdin.writableEnded) child.stdin.end();
       const killTimer = setTimeout(() => child.kill('SIGKILL'), 2000);
-      await exit.catch(() => {});
-      clearTimeout(killTimer);
+      try {
+        await waitForExit(exit, 5000, 'barebones-app did not exit after forced cleanup');
+      } finally {
+        clearTimeout(killTimer);
+      }
     }
   }
 }
@@ -144,7 +142,9 @@ export async function verifySiblingProjects({ candidateJar, workspace = resolve(
       const checkout = join(scratch, name);
       cpSync(source, checkout, { recursive: true, mode: constants.COPYFILE_FICLONE, filter: path => path === source || !excludedDirectories.has(basename(path)) });
       if (name === 'barebones-app') {
-        await smoke(checkout, stagedJar, env21, run);
+        const bundledJar = join(checkout, `soklet-${selectedVersion}.jar`);
+        verifySokletCoreJar(bundledJar, selectedHash);
+        await smoke(checkout, bundledJar, env21, run);
       } else {
         run(maven, [...base, `-Dsoklet.version=${version}`, '-DskipTests=false', '-Dmaven.test.skip=false', '-Dmaven.javadoc.skip=true', '-DfailIfNoTests=true', 'clean', 'verify'], { cwd: checkout, env: name === 'toystore-app' ? env25 : env21 });
         const result = verifySurefireReports(join(checkout, 'target/surefire-reports'), name, 'candidate', installedJar, selectedHash);

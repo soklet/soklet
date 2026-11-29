@@ -24,7 +24,7 @@ import com.soklet.annotation.QueryParameter;
 import com.soklet.annotation.RequestBody;
 import com.soklet.annotation.RequestCookie;
 import com.soklet.annotation.RequestHeader;
-import com.soklet.converter.ValueConversionException;
+import com.soklet.converter.ValueConversionResult;
 import com.soklet.converter.ValueConverter;
 import com.soklet.converter.ValueConverterRegistry;
 import org.jspecify.annotations.NonNull;
@@ -68,7 +68,7 @@ public class ParameterBindingTests {
 		ValueConverter<String, Integer> emptyConverter = new ValueConverter<>() {
 			@Override public Type getFromType() { return String.class; }
 			@Override public Type getToType() { return Integer.class; }
-			@Override public Optional<Integer> convert(String from) { return Optional.empty(); }
+			@Override public ValueConversionResult<Integer> convert(String from) { return ValueConversionResult.empty(); }
 		};
 		SokletSimulator.run(SimulatorConfig.builder().httpServer()
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(EmptyConversionResource.class)))
@@ -316,8 +316,8 @@ public class ParameterBindingTests {
 	private static final class StringToObjectValueConverter implements ValueConverter<String, Object> {
 		@NonNull
 		@Override
-		public Optional<Object> convert(@Nullable String from) throws ValueConversionException {
-			return from == null ? Optional.empty() : Optional.of(new ConvertedObject(from));
+		public ValueConversionResult<Object> convert(@Nullable String from) {
+			return from == null ? ValueConversionResult.empty() : ValueConversionResult.converted(new ConvertedObject(from));
 		}
 
 		@NonNull

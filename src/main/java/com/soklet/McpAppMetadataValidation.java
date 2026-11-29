@@ -43,12 +43,15 @@ final class McpAppMetadataValidation {
 	@NonNull
 	static URI requireResourceUri(@NonNull URI resourceUri) {
 		McpResourceValueSupport.requireAbsoluteNormalizedUri(resourceUri);
-		String authority = resourceUri.getRawAuthority();
-		if (!"ui".equalsIgnoreCase(resourceUri.getScheme())
-				|| resourceUri.isOpaque() || authority == null || authority.isEmpty())
+		if (!isUiResourceUri(resourceUri))
 			throw new IllegalArgumentException(
 					"MCP Apps resource URIs must be concrete hierarchical ui:// URIs with an authority.");
 		return resourceUri;
+	}
+
+	static boolean isUiResourceUri(@Nullable URI uri) {
+		return uri != null && "ui".equalsIgnoreCase(uri.getScheme()) && !uri.isOpaque()
+				&& uri.getRawAuthority() != null && !uri.getRawAuthority().isEmpty();
 	}
 
 	@NonNull

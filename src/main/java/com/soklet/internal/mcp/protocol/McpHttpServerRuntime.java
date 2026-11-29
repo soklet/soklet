@@ -120,6 +120,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import java.util.function.ToIntFunction;
 
 import static com.soklet.internal.ObjectIdentity.sameInstance;
 import static java.util.Objects.requireNonNull;
@@ -1025,11 +1026,10 @@ final class McpHttpServerRuntime implements AutoCloseable {
 			Map<String, McpServerCapabilityRegistry> registries = new LinkedHashMap<>();
 			Map<String, ProfileFrameworkResponses> responses = new LinkedHashMap<>();
 			Map<String, McpApplicationRequestRouter> resourceRouters = new LinkedHashMap<>();
+			Optional<McpLegacyCatalogPager> appsToolPager = Optional.empty();
 			Map<String, Map<McpLegacyCatalogPager.Kind, McpLegacyCatalogPager>> pagers = new LinkedHashMap<>();
 			for (String revision : advertisedRevisions) {
 				McpNormalizedEndpoint revisionEndpoint = binding.revisionEndpoint(revision)
-						.orElseThrow();
-				McpProtocolProfile profile = this.protocolProfiles.resolve(revision)
 						.orElseThrow();
 				McpServerCapabilityRegistry registry =
 						McpServerCapabilityRegistry.fromEndpoint(revisionEndpoint,
@@ -1037,6 +1037,7 @@ final class McpHttpServerRuntime implements AutoCloseable {
 										.map(McpRuntimeCatalogLocalizer
 												::localizedResponseKinds)
 										.orElseGet(Set::of), advertisedRevisions);
+				McpProtocolProfile profile = profileForEndpoint(this.protocolProfiles.resolve(revision).orElseThrow(), registry);
 				// Caller-aware catalogs are rendered later, but every declared
 				// legacy descriptor must still satisfy that revision's schema.
 				if (profile instanceof Mcp2025ProtocolProfile
@@ -1056,10 +1057,16 @@ final class McpHttpServerRuntime implements AutoCloseable {
 				if (McpLegacyHttpWire.isLegacyRevision(revision)) {
 					Map<McpLegacyCatalogPager.Kind, McpLegacyCatalogPager> catalogs =
 							new EnumMap<>(McpLegacyCatalogPager.Kind.class);
+					Set<String> allTools = new LinkedHashSet<>(registry.tools());
+					ToIntFunction<String> toolSlots = owner -> endpointPolicy.catalogLocalizer()
+							.map(value -> value.ownerSlotCount(McpRuntimeCatalogLocalizer.ResponseKind.TOOLS_LIST, owner)).orElse(0);
 					catalogs.put(McpLegacyCatalogPager.Kind.TOOLS, new McpLegacyCatalogPager(
 							endpointPolicy.path(), profile, McpLegacyCatalogPager.Kind.TOOLS,
-							registry.toolsListResult(), jsonCodec, owner -> endpointPolicy.catalogLocalizer()
-									.map(value -> value.ownerSlotCount(McpRuntimeCatalogLocalizer.ResponseKind.TOOLS_LIST, owner)).orElse(0)));
+							registry.hasAppTools() ? registry.toolsListResult(allTools, false) : registry.toolsListResult(),
+							jsonCodec, toolSlots));
+					if (profile == Mcp2025ProtocolProfile.NOVEMBER_25_APPS && registry.hasAppTools())
+						appsToolPager = Optional.of(new McpLegacyCatalogPager(endpointPolicy.path(), profile,
+								McpLegacyCatalogPager.Kind.TOOLS, registry.toolsListResult(allTools, true), jsonCodec, toolSlots));
 					catalogs.put(McpLegacyCatalogPager.Kind.PROMPTS, new McpLegacyCatalogPager(
 							endpointPolicy.path(), profile, McpLegacyCatalogPager.Kind.PROMPTS,
 							registry.promptsListResult(), jsonCodec, owner -> endpointPolicy.catalogLocalizer()
@@ -1079,13 +1086,20 @@ final class McpHttpServerRuntime implements AutoCloseable {
 							revisionEndpoint.catalogAccessAdapter().isPresent(), profile));
 			}
 			EndpointRuntime endpointRuntime = new EndpointRuntime(binding,
-					registries, responses, resourceRouters, pagers);
+					registries, responses, resourceRouters, pagers, appsToolPager);
 			if (endpointsByPath.putIfAbsent(endpointRuntime.path(), endpointRuntime)
 					!= null)
 				throw new IllegalArgumentException("Duplicate MCP HTTP endpoint path '"
 						+ endpointRuntime.path() + "'.");
 		}
 		return Collections.unmodifiableMap(endpointsByPath);
+	}
+
+	private static @NonNull McpProtocolProfile profileForEndpoint(@NonNull McpProtocolProfile profile,
+			@NonNull McpServerCapabilityRegistry registry) {
+		return profile.revision().equals(Mcp2025ProtocolProfile.NOVEMBER_25.revision())
+				&& registry.capabilities().extensions().containsKey(McpServerCapabilityRegistry.APPS_EXTENSION_IDENTIFIER)
+				? Mcp2025ProtocolProfile.NOVEMBER_25_APPS : profile;
 	}
 
 	@NonNull
@@ -4960,11 +4974,11 @@ final class McpHttpServerRuntime implements AutoCloseable {
 			return jsonRpcError(400, "Bad Request", Optional.of(wireRequest.id()),
 					McpJsonRpcError.unsupportedProtocolVersion(selectedRevision, supported), corsHeaders);
 		}
-		McpProtocolProfile protocolProfile = selectedProfile.orElseThrow();
 		McpNormalizedEndpoint endpoint = endpointBinding.revisionEndpoint(
 				selectedRevision).orElseThrow();
 		McpServerCapabilityRegistry capabilityRegistry =
 				endpointRuntime.capabilityRegistry(selectedRevision);
+		McpProtocolProfile protocolProfile = profileForEndpoint(selectedProfile.orElseThrow(), capabilityRegistry);
 		McpApplicationRequestRouter applicationRouter = requireNonNull(
 				endpointRuntime.resourceRoutersByRevision().get(selectedRevision));
 
@@ -5591,7 +5605,7 @@ final class McpHttpServerRuntime implements AutoCloseable {
 						.beginCatalogRead(requestControl.legacyCall, catalogFamily).orElse(null));
 		}
 		if (pagedLegacyCatalog)
-			return pagedCatalogResponse(endpointRuntime, protocolProfile, mappedRequest,
+			return pagedCatalogResponse(endpointRuntime, protocolProfile, executionRequest,
 					endpointPolicy, requestControl, corsHeaders, application);
 
 		if (callerAwareCatalog) {
@@ -5875,6 +5889,10 @@ final class McpHttpServerRuntime implements AutoCloseable {
 					capabilities.put("resources", value.toJsonObject()));
 			if (capabilityRegistry.capabilities().completions())
 				capabilities.put("completions", McpJsonObject.empty());
+			McpJsonObject ui = capabilityRegistry.capabilities().extensions().get(McpServerCapabilityRegistry.APPS_EXTENSION_IDENTIFIER);
+			if (protocolProfile == Mcp2025ProtocolProfile.NOVEMBER_25_APPS && sessionEnabled && ui != null
+					&& mappedRequest.params().metadata().clientCapabilities().supports(McpServerCapabilityRegistry.APPS_CAPABILITY))
+				capabilities.put("extensions", new McpJsonObject(Map.of(McpServerCapabilityRegistry.APPS_EXTENSION_IDENTIFIER, ui)));
 			fields.put("capabilities", new McpJsonObject(capabilities));
 			fields.put("serverInfo", McpLegacyResponseWire
 					.projectServerInformation(selectedRevision,
@@ -7241,6 +7259,8 @@ final class McpHttpServerRuntime implements AutoCloseable {
 			default -> null;
 		};
 		return selected != null && (Optional.ofNullable(pagers.get(selected)).map(McpLegacyCatalogPager::hasLocalizableOwners).orElse(false)
+				|| family == McpResourceNotificationType.TOOLS_LIST_CHANGED && revision.equals(Mcp2025ProtocolProfile.NOVEMBER_25.revision())
+						&& runtime.appsToolPager().map(McpLegacyCatalogPager::hasLocalizableOwners).orElse(false)
 				|| family == McpResourceNotificationType.RESOURCES_LIST_CHANGED
 				&& Optional.ofNullable(pagers.get(McpLegacyCatalogPager.Kind.TEMPLATES)).map(McpLegacyCatalogPager::hasLocalizableOwners).orElse(false));
 	}
@@ -7798,8 +7818,10 @@ final class McpHttpServerRuntime implements AutoCloseable {
 				&& (kind == McpLegacyCatalogPager.Kind.TOOLS || kind == McpLegacyCatalogPager.Kind.PROMPTS)
 				&& endpointRuntime.binding().endpoint().catalogAccessAdapter().isPresent())
 			return observedPolicyHookInternalError(control, mappedRequest.id(), headers, null);
-		McpLegacyCatalogPager pager = endpointRuntime.pagersByRevision()
-				.get(profile.revision()).get(kind);
+		McpLegacyCatalogPager ordinaryPager = endpointRuntime.pagersByRevision().get(profile.revision()).get(kind);
+		McpLegacyCatalogPager pager = kind == McpLegacyCatalogPager.Kind.TOOLS && profile == Mcp2025ProtocolProfile.NOVEMBER_25_APPS
+				&& mappedRequest.params().metadata().clientCapabilities().supports(McpServerCapabilityRegistry.APPS_CAPABILITY)
+				? endpointRuntime.appsToolPager().orElse(ordinaryPager) : ordinaryPager;
 		McpJsonValue cursorValue = mappedRequest.params().fields().members().get("cursor");
 		McpLegacyCatalogPager.Cursor cursor = cursorValue instanceof McpJsonString string
 				? McpLegacyCatalogPager.decode(string.value()).orElseThrow() : null;
@@ -8053,12 +8075,15 @@ final class McpHttpServerRuntime implements AutoCloseable {
 			return invalidParams(protocolProfile, mappedRequest, corsHeaders);
 		if (capabilityRegistry.toolRequiresAppCapability(toolName)
 				&& !mappedRequest.params().metadata().clientCapabilities()
-						.supports(McpServerCapabilityRegistry.APPS_CAPABILITY))
+						.supports(McpServerCapabilityRegistry.APPS_CAPABILITY)) {
+			if (protocolProfile == Mcp2025ProtocolProfile.NOVEMBER_25_APPS)
+				return invalidParams(protocolProfile, mappedRequest, corsHeaders);
 			return profiledJsonRpcError(protocolProfile,
 					McpProfileErrorKind.OPERATION, 400, "Bad Request",
 					Optional.of(mappedRequest.id()),
 					McpJsonRpcError.missingRequiredClientCapabilities(
 							Set.of(McpServerCapabilityRegistry.APPS_CAPABILITY)), corsHeaders);
+		}
 		return null;
 	}
 
@@ -17871,7 +17896,8 @@ final class McpHttpServerRuntime implements AutoCloseable {
 			@NonNull Map<@NonNull String, @NonNull McpApplicationRequestRouter>
 					resourceRoutersByRevision,
 			@NonNull Map<@NonNull String, @NonNull Map<McpLegacyCatalogPager.@NonNull Kind, @NonNull McpLegacyCatalogPager>>
-					pagersByRevision) {
+					pagersByRevision,
+			@NonNull Optional<@NonNull McpLegacyCatalogPager> appsToolPager) {
 		private EndpointRuntime {
 			requireNonNull(binding);
 			capabilityRegistriesByRevision = Map.copyOf(
@@ -17880,6 +17906,7 @@ final class McpHttpServerRuntime implements AutoCloseable {
 					requireNonNull(frameworkResponsesByRevision));
 			resourceRoutersByRevision = Map.copyOf(requireNonNull(resourceRoutersByRevision));
 			pagersByRevision = Map.copyOf(requireNonNull(pagersByRevision));
+			requireNonNull(appsToolPager);
 		}
 
 		@NonNull

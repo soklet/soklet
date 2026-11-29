@@ -8,20 +8,20 @@ on:
         required: false
         type: string
       javax_ref:
-        description: Git ref for the javax adapter
+        description: Candidate Git ref for the javax adapter
         required: false
         type: string
-        default: feature/2.0.0
+        default: v2.1.0
       jakarta_ref:
-        description: Git ref for the Jakarta adapter
+        description: Candidate Git ref for the Jakarta adapter
         required: false
         type: string
-        default: feature/2.0.0
+        default: v2.1.0
       otel_ref:
-        description: Git ref for the OpenTelemetry adapter
+        description: Candidate Git ref for the OpenTelemetry adapter
         required: false
         type: string
-        default: feature/mcp-v2
+        default: v2.1.0
       toystore_ref:
         description: Git ref containing the ToyStore SSE broadcast port
         required: false
@@ -31,7 +31,7 @@ on:
         description: Git ref for barebones
         required: false
         type: string
-        default: feature/mcp-v2
+        default: main
 
 concurrency:
   group: release-verification-${{ inputs.candidate_commit || github.ref }}
@@ -41,8 +41,22 @@ permissions:
   contents: read
 
 jobs:
+  resolve-core:
+    name: Resolve core revision
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
+    steps:
+      - name: Resolve selected core ref
+        id: checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.candidate_commit || github.sha }}
+
   verify:
     name: ${{ matrix.jdk == '21' && 'Publishing build' || 'Compatibility check' }} (JDK ${{ matrix.jdk }})
+    needs: resolve-core
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -54,7 +68,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-          ref: ${{ inputs.candidate_commit || github.sha }}
+          ref: ${{ needs.resolve-core.outputs.sha }}
 
       - name: Set up JDK 26 for Javadoc
         uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
@@ -122,23 +136,27 @@ jobs:
             target/build-verification.log
 
   sibling-projects:
-    name: Sibling consumer tests
-    needs: verify
+    name: Sibling consumer tests (${{ matrix.adapters }} adapters)
+    needs: [resolve-core, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        adapters: ['candidate', 'v2.0.0']
     steps:
       - name: Check out Soklet
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-          ref: ${{ inputs.candidate_commit || github.sha }}
+          ref: ${{ needs.resolve-core.outputs.sha }}
           path: soklet
 
       - name: Check out javax adapter
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: soklet/soklet-servlet-javax
-          ref: ${{ inputs.javax_ref || 'feature/2.0.0' }}
+          ref: ${{ matrix.adapters == 'candidate' && (inputs.javax_ref || 'v2.1.0') || matrix.adapters }}
           persist-credentials: false
           path: soklet-servlet-javax
 
@@ -146,7 +164,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: soklet/soklet-servlet-jakarta
-          ref: ${{ inputs.jakarta_ref || 'feature/2.0.0' }}
+          ref: ${{ matrix.adapters == 'candidate' && (inputs.jakarta_ref || 'v2.1.0') || matrix.adapters }}
           persist-credentials: false
           path: soklet-servlet-jakarta
 
@@ -154,11 +172,12 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: soklet/soklet-otel
-          ref: ${{ inputs.otel_ref || 'feature/mcp-v2' }}
+          ref: ${{ matrix.adapters == 'candidate' && (inputs.otel_ref || 'v2.1.0') || matrix.adapters }}
           persist-credentials: false
           path: soklet-otel
 
       - name: Check out ToyStore
+        if: matrix.adapters == 'candidate'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: soklet/toystore-app
@@ -167,10 +186,11 @@ jobs:
           path: toystore-app
 
       - name: Check out barebones
+        if: matrix.adapters == 'candidate'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: soklet/barebones-app
-          ref: ${{ inputs.barebones_ref || 'feature/mcp-v2' }}
+          ref: ${{ inputs.barebones_ref || 'main' }}
           persist-credentials: false
           path: barebones-app
 
@@ -190,23 +210,34 @@ jobs:
         run: printf 'SOKLET_JDK21_HOME=%s\n' "$JAVA_HOME" >> "$GITHUB_ENV"
 
       - name: Set up JDK 25 for ToyStore
+        if: matrix.adapters == 'candidate'
         uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
         with:
           distribution: corretto
           java-version: '25'
 
       - name: Retain JDK 25 home
+        if: matrix.adapters == 'candidate'
         run: printf 'SOKLET_JDK25_HOME=%s\n' "$JAVA_HOME" >> "$GITHUB_ENV"
 
       - name: Check sibling builds and barebones HTTP behavior
+        if: matrix.adapters == 'candidate'
         run: >-
           node soklet/scripts/verify-sibling-projects.mjs
           "publication-inputs/target/soklet-$(sh soklet/scripts/soklet-version.sh publication-inputs/pom.xml).jar"
           --workspace "${GITHUB_WORKSPACE}"
 
+      - name: Check compatibility with published adapters
+        if: matrix.adapters != 'candidate'
+        run: >-
+          node soklet/scripts/verify-sibling-projects.mjs
+          "publication-inputs/target/soklet-$(sh soklet/scripts/soklet-version.sh publication-inputs/pom.xml).jar"
+          --workspace "${GITHUB_WORKSPACE}"
+          --project soklet-servlet-javax --project soklet-servlet-jakarta --project soklet-otel
+
   sdk-interoperability:
     name: TypeScript and Go MCP interoperability
-    needs: verify
+    needs: [resolve-core, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -214,7 +245,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-          ref: ${{ inputs.candidate_commit || github.sha }}
+          ref: ${{ needs.resolve-core.outputs.sha }}
 
       - name: Download JDK 21 publication inputs
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7

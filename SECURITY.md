@@ -10,9 +10,9 @@ You should receive an acknowledgment within 3 business days. We will work with y
 
 ## Supported Versions
 
-Security and maintenance fixes target the latest published 4.x release. Once 4.1.0 ships, 4.0.x falls outside that support window. The 3.x line has reached end of life. Snapshots and unreleased builds are for development.
+Security and maintenance fixes target the latest published 4.x release. The 4.1 line receives these fixes with the 4.1.0 release. The 3.x line has reached end of life. Snapshots and unreleased builds are for development.
 
-A 4.x minor release may include documented source or binary incompatibilities. Review the changelog and migration guide before upgrading.
+4.x minor and patch releases preserve binary compatibility for public APIs. Deprecated methods remain available through 4.x, with removals reserved for the next major release. Review the changelog and migration guide before upgrading.
 
 ## Scope
 
@@ -45,7 +45,7 @@ claim to secure an application or deployment end to end. In particular:
   decorator that lies about its identity, delegation, termination, or resource
   ownership.
 - MCP Tool Schema Profile 1 is a closed, bounded subset for Java-derived and
-  explicitly authored tool-input schemas. It is not
+  explicitly authored tool input and output schemas. It is not
   universal JSON Schema safety, semantic sensitive-data classification,
   protection against prompt injection, or validation of application business
   rules. JSON decoded-string and escaped-token limits are independent UTF-16
@@ -95,7 +95,7 @@ An accepted HTTP response, including its headers and cookies, can reach the clie
 See the [MCP privacy boundary](release/MCP_PRIVACY_BOUNDARY.md) for the exact
 division between Soklet-owned redacted diagnostics and built-in metrics,
 application callback values, simulator fixtures, and operator retention.
-`com.soklet:soklet-otel:2.0.0` is the supported OpenTelemetry integration for
+`com.soklet:soklet-otel:2.1.0` is the supported OpenTelemetry integration for
 Soklet 4.0.0 and 4.1.0. Core security updates follow the [supported versions](#supported-versions) policy.
 
 Soklet's MCP 2026-07-28 support runs on a dedicated `McpServer` listener. It is
@@ -180,9 +180,10 @@ Soklet validates response-header safety and transports application-owned
 authentication decisions and challenges, including Bearer challenges with an
 absolute `resource_metadata` URI and operation scopes. The typed
 `BearerAuthenticationChallenge` validates and renders Bearer challenge syntax;
-manually supplied header values receive response-header safety checks. Soklet
-does not publish OAuth protected-resource metadata or choose an authorization
-server. A deployment claiming MCP Authorization owns
+manually supplied header values receive response-header safety checks.
+`McpProtectedResourceMetadata` generates RFC 9728 metadata and a matching challenge
+URL from configured public resource and issuer URLs. The application publishes
+the metadata on its ordinary HTTP listener or through its gateway. A deployment claiming MCP Authorization owns
 the referenced metadata, authorization-server selection, scope semantics, and
 RFC compliance, including RFC 9728 protected-resource metadata with at least
 one authorization server; it must not require `offline_access` as a protected-
@@ -405,7 +406,8 @@ define the frozen labels, envelope, binding, vectors, publication boundary,
 drain check, rollback, and emergency-revocation procedure. In particular, a
 ring fingerprint proves complete configuration equality but does not prove
 that sealing reservations have drained; removal is the authoritative drain
-check and must be retried after `McpProtectionKeyInUseException`.
+check. Retry removal on each node that returns `IN_USE` after its reservations
+drain. A node that returns `REMOVED` or `ABSENT` has completed removal.
 
 `withDevelopmentEphemeralProtection()` is an explicit development convenience.
 Its state is process-local and becomes unreadable after restart or on another

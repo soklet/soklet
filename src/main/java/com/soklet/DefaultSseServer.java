@@ -55,13 +55,13 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -396,6 +396,8 @@ final class DefaultSseServer implements SseServer {
 	private volatile Thread eventLoopThread;
 	@Nullable
 	private volatile ServerSocketChannel serverSocketChannel;
+	@Nullable
+	private volatile InetSocketAddress boundAddress;
 	@NonNull
 	private final AtomicLong lifecycleGeneration = new AtomicLong();
 	// Tracks back-to-back accept() failures so the loop escalates backoff and coalesces logging
@@ -572,15 +574,18 @@ final class DefaultSseServer implements SseServer {
 				DefaultSseConnection.WriteQueueElement element =
 						DefaultSseConnection.WriteQueueElement.withPreSerializedPayload(payload, System.nanoTime());
 				EnqueueResult outcome = connection.lifecycle.runIfOpen(
-						() -> queue.offer(element) ? EnqueueResult.ENQUEUED : EnqueueResult.QUEUE_FULL, EnqueueResult.CLOSED);
+						() -> connection.offer(element, true) ? EnqueueResult.ENQUEUED : EnqueueResult.QUEUE_FULL, EnqueueResult.CLOSED);
 				switch (outcome) {
 					case ENQUEUED -> counts.enqueued++;
 					case QUEUE_FULL -> {
 						counts.dropped++;
-						handleFullQueue(connection, payload, queue.size());
+						handleFullQueue(connection, payload, queue.size(), null);
 					}
 					case CLOSED -> { /* No queue offer occurred. */ }
 				}
+			} catch (SseReplayOverflowException overflow) {
+				counts.dropped++;
+				handleFullQueue(connection, payload, connection.queueCapacity, overflow);
 			} catch (Throwable failure) {
 				getLogEventConsumer().accept(LogEvent.with(LogEventType.SSE_SERVER_INTERNAL_ERROR,
 						format("Failed to enqueue an SSE broadcast on %s", getResourcePath()))
@@ -589,8 +594,8 @@ final class DefaultSseServer implements SseServer {
 		}
 
 		private void handleFullQueue(@NonNull DefaultSseConnection connection,
-				DefaultSseConnection.@NonNull PreSerializedPayload payload, int queueDepth) {
-			connection.lifecycle.terminate(StreamTerminationReason.BACKPRESSURE, null);
+				DefaultSseConnection.@NonNull PreSerializedPayload payload, int queueDepth, @Nullable Throwable cause) {
+			connection.lifecycle.terminate(StreamTerminationReason.BACKPRESSURE, cause);
 			if (payload.getSseEvent() != null) {
 				recordDroppedEvent(connection, payload, queueDepth);
 				getBackpressureHandler().onBackpressure(this, connection, "event");
@@ -1058,6 +1063,7 @@ final class DefaultSseServer implements SseServer {
 
 			serverSocketChannel.setOption(StandardSocketOptions.SO_REUSEADDR, true);
 			serverSocketChannel.bind(new InetSocketAddress(getHost(), getPort()));
+			InetSocketAddress address = (InetSocketAddress) serverSocketChannel.getLocalAddress();
 
 			this.requestHandlerExecutorService = getRequestHandlerExecutorServiceSupplier().get();
 			this.requestHandlerTimeoutScheduler = new TimeoutScheduler(runnable -> {
@@ -1091,6 +1097,7 @@ final class DefaultSseServer implements SseServer {
 					startedAdapterGeneration), "sse-event-loop");
 			this.eventLoopThread.setDaemon(false);
 			this.eventLoopThread.start();
+			this.boundAddress = address;
 			getLifecycleAdapter().markReady(startedAdapterGeneration);
 		} catch (RuntimeException e) {
 			if (adapterGeneration != null)
@@ -2073,7 +2080,8 @@ final class DefaultSseServer implements SseServer {
 							try {
 								channelLock.lock();
 								try {
-									writeHandshakeFully(clientSocketChannel, createFailsafeHandshakeHttpResponse(StatusCode.HTTP_503));
+									writeHandshakeFully(clientSocketChannel, createFailsafeHandshakeHttpResponse(StatusCode.HTTP_503,
+											request.getHttpMethod() == HttpMethod.HEAD));
 								} finally {
 									channelLock.unlock();
 								}
@@ -2105,20 +2113,29 @@ final class DefaultSseServer implements SseServer {
 					notifyDidFailToEstablishSseConnection(request, resourceMethod,
 							SseConnection.HandshakeFailureReason.HANDSHAKE_REJECTED, e);
 
+				byte[] responseBytes;
 				try {
-					ResponseMarshaler responseMarshaler = requiredResponseMarshaler();
-					MarshaledResponse response = failedHandshakeResponse(responseMarshaler, request, e);
-					channelLock.lock();
-					try {
-						writeHandshakeResponseToChannel(clientSocketChannel, response);
-					} finally {
-						channelLock.unlock();
-					}
-				} catch (Throwable t) {
-					// best effort
+					MarshaledResponse response = failedHandshakeResponse(requiredResponseMarshaler(), request, e);
+					responseBytes = createHandshakeHttpResponse(HttpRequestResult.withMarshaledResponse(response).build());
+				} catch (Throwable preparationFailure) {
+					safelyLog(LogEvent.with(LogEventType.SSE_SERVER_INTERNAL_ERROR, "Unable to prepare SSE admission rejection response")
+							.request(request).throwable(preparationFailure).build());
+					recordTransportFailure(MetricsCollector.TransportFailureReason.RESPONSE_READY_ERROR, preparationFailure, "response_ready_error");
+					responseBytes = createFailsafeHandshakeHttpResponse(StatusCode.HTTP_500);
 				}
 
-				closeSocketChannel(clientSocketChannel, channelLock);
+				channelLock.lock();
+				try {
+					writeHandshakeFully(clientSocketChannel, responseBytes);
+				} catch (Throwable writeFailure) {
+					if (!isRemoteClose(writeFailure) && !(writeFailure instanceof HandshakeWriterStoppedException))
+						safelyLog(LogEvent.with(LogEventType.SSE_SERVER_WRITING_HANDSHAKE_RESPONSE_FAILED, "Unable to write SSE admission rejection response")
+								.request(request).throwable(socketFailureCause(writeFailure)).build());
+					recordWriteTransportFailure(writeFailure);
+				} finally {
+					channelLock.unlock();
+					closeSocketChannel(clientSocketChannel, channelLock);
+				}
 				return;
 			}
 
@@ -2130,41 +2147,10 @@ final class DefaultSseServer implements SseServer {
 
 			handshakeContext.resourceMethodRef.set(resourceMethod);
 
-			// Fast-path check for overload (authoritative limit enforcement occurs after handshake acceptance)
-			if (request.getHttpMethod() == HttpMethod.GET && resourcePathDeclaration != null
-					&& getConcurrentConnectionLimit() > 0 && getActiveConnectionCount() >= getConcurrentConnectionLimit()) {
-				if (!claimHandshakeResponseForHandler(handshakeContext)) {
-					closeHandshakeChannelUnlessTimeoutOwned(clientSocketChannel,
-							handshakeContext);
-					return;
-				}
-
-				if (acceptanceFinalized.compareAndSet(false, true))
-					notifyDidFailToAcceptConnection(remoteAddress, ConnectionRejectionReason.MAX_CONNECTIONS, null);
-				if (establishmentFailureNotified.compareAndSet(false, true))
-					notifyDidFailToEstablishSseConnection(request, resourceMethod,
-							SseConnection.HandshakeFailureReason.CAPACITY_EXCEEDED, null);
-
-				safelyLog(LogEvent.with(LogEventType.SSE_SERVER_CONNECTION_REJECTED,
-						format("Rejecting request: Concurrent connection limit (%d) reached", getConcurrentConnectionLimit())).build());
-
-				ResponseMarshaler responseMarshaler = requiredResponseMarshaler();
-				MarshaledResponse response = serviceUnavailableHandshakeResponse(responseMarshaler, request, resourceMethod);
-
-				try {
-					channelLock.lock();
-					try {
-						writeMarshaledResponseToChannel(clientSocketChannel, response);
-					} finally {
-						channelLock.unlock();
-					}
-				} catch (Throwable t) {
-					// best effort
-				}
-
-				closeSocketChannel(clientSocketChannel, channelLock);
-				return;
-			}
+			// Skip application dispatch when the connection limit is already full. The shared writer
+			// still owns marshaling, file materialization, fallback, and failure reporting.
+			boolean connectionLimitReached = request.getHttpMethod() == HttpMethod.GET && resourcePathDeclaration != null
+					&& getConcurrentConnectionLimit() > 0 && getActiveConnectionCount() >= getConcurrentConnectionLimit();
 
 			// We're now ready to write the handshake response - and then we keep the socket open for subsequent writes if handshake was accepted (otherwise we write the body and close).
 			// To write the handshake response, we delegate to the Soklet instance, handing it the request we just parsed
@@ -2189,7 +2175,7 @@ final class DefaultSseServer implements SseServer {
 				}
 				final Request requestForHandler = request;
 				InetSocketAddress remoteAddressSnapshotForHandler = remoteAddress;
-				requiredRequestHandler().handleRequest(requestForHandler, HttpTransportResponseFeedback.fromWriter(feedback, (@NonNull HttpRequestResult requestResult) -> {
+				Function<HttpRequestResult, HttpTransportResponseOutcome> writeResponse = requestResult -> {
 					if (!handshakeResponseOwner.compareAndSet(
 							HandshakeResponseOwner.UNCLAIMED, HandshakeResponseOwner.HANDLER)) {
 						HandshakeResponseOwner owner = handshakeResponseOwner.get();
@@ -2206,59 +2192,56 @@ final class DefaultSseServer implements SseServer {
 					cancelTimeout(handshakeContext.handshakeTimeoutFutureRef.getAndSet(null));
 					// Failure observers must use the same wrapped request and routed method
 					// as dispatch, including an intentionally unmatched method.
-					handshakeContext.requestRef.set(requestResult.getEffectiveSseRequest().orElse(requestForHandler));
+					Request effectiveRequest = requestResult.getEffectiveSseRequest().orElse(requestForHandler);
+					handshakeContext.requestRef.set(effectiveRequest);
 					handshakeContext.resourceMethodRef.set(requestResult.getResourceMethod().orElse(null));
-					Throwable requestHandlingFailure = requestResult.getRequestHandlingFailure().orElse(null);
+					Throwable requestHandlingFailure = requestResult.getSseRequestHandlingFailure().orElse(null);
 					if (requestHandlingFailure != null) {
 						handshakeFailureReason.set(SseConnection.HandshakeFailureReason.INTERNAL_ERROR);
 						handshakeFailureCause.set(requestHandlingFailure);
 					}
 
-					// Set to the value Soklet processing gives us. Will be the empty Optional if no resource method was matched
-					SseHandshakeResult sseHandshakeResult = requestResult.getSseHandshakeResult().orElse(null);
-
 					HttpRequestResult effectiveRequestResult = requestResult;
+					HttpRequestResult normalizedOffer = requestResult;
 
 					byte[] handshakeHttpResponse;
 					Throwable preparationFailure = null;
 
 					try {
-						// Store a reference to the accepted handshake if we have it and there is capacity
-						if (sseHandshakeResult instanceof SseHandshakeResult.Accepted accepted) {
+						normalizedOffer = Soklet.builtinSseHandshakeOffer(requestResult);
+						effectiveRequestResult = normalizedOffer;
+						SseHandshakeResult sseHandshakeResult = effectiveRequestResult.getSseHandshakeResult().orElse(null);
+						// A transport decorator can rewrite the request before the framework sees it.
+						// Only the original wire GET may reserve a slot or publish an accepted stream.
+						boolean wireGet = requestForHandler.getHttpMethod() == HttpMethod.GET;
+						if (wireGet && !connectionLimitReached && sseHandshakeResult instanceof SseHandshakeResult.Accepted accepted) {
 							StreamLifecycleCoordinator coordinator = this.streamLifecycleCoordinator;
-							StreamLifecycleCoordinator.Reservation reservation = coordinator == null
-									? null : coordinator.tryReserve();
-							if (reservation != null && reserveConnectionSlot()) {
-								connectionSlotReserved.set(true);
-								pendingReservation.set(reservation);
-								handshakeWork.set(reservation.retainWork());
-								handshakeAcceptedReference.set(accepted);
-							} else {
-								terminationHandshake.close();
-								boolean shuttingDown = isStopping();
-								handshakeFailureReason.set(shuttingDown ? SseConnection.HandshakeFailureReason.HANDSHAKE_REJECTED
-										: SseConnection.HandshakeFailureReason.CAPACITY_EXCEEDED);
-								if (reservation != null)
+							StreamLifecycleCoordinator.Reservation reservation = coordinator == null ? null : coordinator.tryReserve();
+							if (reservation != null) {
+								if (reserveConnectionSlot()) {
+									connectionSlotReserved.set(true);
+									pendingReservation.set(reservation);
+									handshakeWork.set(reservation.retainWork());
+									handshakeAcceptedReference.set(accepted);
+								} else {
 									reservation.abandon();
-								if (!shuttingDown && acceptanceFinalized.compareAndSet(false, true))
-									notifyDidFailToAcceptConnection(remoteAddressSnapshotForHandler, ConnectionRejectionReason.MAX_CONNECTIONS, null);
-
-								if (!shuttingDown)
+								}
+							}
+						}
+						if (handshakeAcceptedReference.get() == null) {
+							terminationHandshake.close();
+							if (connectionLimitReached || sseHandshakeResult instanceof SseHandshakeResult.Accepted) {
+								if (wireGet && !isStopping()) {
+									handshakeFailureReason.set(SseConnection.HandshakeFailureReason.CAPACITY_EXCEEDED);
+									if (acceptanceFinalized.compareAndSet(false, true))
+										notifyDidFailToAcceptConnection(remoteAddressSnapshotForHandler, ConnectionRejectionReason.MAX_CONNECTIONS, null);
 									safelyLog(LogEvent.with(LogEventType.SSE_SERVER_CONNECTION_REJECTED,
 											"Rejecting request: SSE connection or lifecycle capacity reached").build());
-
-								ResponseMarshaler responseMarshaler = requiredResponseMarshaler();
-								MarshaledResponse response = serviceUnavailableHandshakeResponse(responseMarshaler,
-										requestForHandler, requestResult.getResourceMethod().orElse(null));
-								response = ResponseBodyCleanup.retain(requestResult.getMarshaledResponse(), response);
-
-								effectiveRequestResult = requestResult.copy()
-										.marshaledResponse(response)
-										.sseHandshakeResult(null)
-										.finish();
+								}
+								try (LifecycleExecutionContext.Scope ignored = getLifecycleAdapter().enterCallbackExecution()) {
+									effectiveRequestResult = Soklet.rejectSseStreamAdmission(requestForHandler, requestResult, requiredResponseMarshaler());
+								}
 							}
-						} else {
-							terminationHandshake.close();
 						}
 
 						handshakeHttpResponse = createHandshakeHttpResponse(effectiveRequestResult,
@@ -2266,13 +2249,12 @@ final class DefaultSseServer implements SseServer {
 						SseHandshakeResult.Accepted accepted = handshakeAcceptedReference.get();
 						if (accepted != null) {
 							StreamLifecycleCoordinator.Reservation reservation = requireNonNull(pendingReservation.get());
-							Request acceptedRequest = requestResult.getEffectiveSseRequest().orElse(requestForHandler);
 							ResourceMethod acceptedMethod = requestResult.getResourceMethod().orElseThrow();
 							reservation.bindProducerFailureObserver(failure -> safelyLog(LogEvent.with(
 									LogEventType.SSE_SERVER_INTERNAL_ERROR, "SSE initializer failed after stream termination")
-									.throwable(failure).request(acceptedRequest).resourceMethod(acceptedMethod).build()));
+									.throwable(failure).request(effectiveRequest).resourceMethod(acceptedMethod).build()));
 							pendingConnection.set(new DefaultSseConnection(
-									acceptedRequest, acceptedMethod,
+									effectiveRequest, acceptedMethod,
 									accepted.getClientContext().orElse(null), getConnectionQueueCapacity(),
 									clientSocketChannel, reservation, this.terminationRegistry));
 						}
@@ -2355,11 +2337,22 @@ final class DefaultSseServer implements SseServer {
 									"Unable to publish accepted SSE connection").throwable(failure).build());
 						}
 					}
-					if (!sameInstance(effectiveRequestResult, requestResult) || responseWriteFailure != null)
+					if (!sameInstance(effectiveRequestResult, normalizedOffer) || preparationFailure != null || responseWriteFailure != null)
 						return HttpTransportResponseOutcome.replaced(effectiveRequestResult.getMarshaledResponse(),
 								preparationFailure, responseWriteFailure);
-					return HttpTransportResponseOutcome.accepted();
-				}));
+					return HttpTransportResponseOutcome.writtenSseHandshake(requestResult, effectiveRequestResult.getMarshaledResponse());
+				};
+				if (connectionLimitReached) {
+					// No application request lifecycle is waiting for replacement feedback. If another
+					// owner won, it also owns the failure notification.
+					HttpTransportResponseOutcome outcome = writeResponse.apply(HttpRequestResult.withMarshaledResponse(MarshaledResponse.fromStatusCode(503))
+							.resourceMethod(resourceMethod).build());
+					if (outcome instanceof HttpTransportResponseOutcome.NotWritten)
+						return;
+				} else {
+					requiredRequestHandler().handleRequest(requestForHandler, HttpTransportResponseFeedback.fromWriter(feedback, writeResponse));
+				}
+
 				Runnable replay = deferredTermination.get();
 				if (replay != null) {
 					// Application predicates must run outside the handshake's interceptor scope.
@@ -3237,20 +3230,8 @@ final class DefaultSseServer implements SseServer {
 				throw new IllegalArgumentException("SSE handshake rejection responses require a finite body");
 
 			if (sseHandshakeResult instanceof SseHandshakeResult.Accepted accepted) {
-				final Set<String> APPLICATION_FORBIDDEN_LOWERCASE_HEADER_NAMES = Set.of(
-						"content-length", "proxy-connection", "te", "trailer",
-						"transfer-encoding", "upgrade");
-				final Set<String> FINAL_FORBIDDEN_LOWERCASE_HEADER_NAMES = Set.of(
-						"content-length", "transfer-encoding");
-
-				for (String headerName : accepted.getHeaders().keySet()) {
-					if (headerName != null && APPLICATION_FORBIDDEN_LOWERCASE_HEADER_NAMES
-							.contains(headerName.toLowerCase(Locale.ENGLISH)))
-						throw new IllegalArgumentException(format(
-								"You may not specify the '%s' header for %s.%s responses",
-								headerName, SseHandshakeResult.class.getSimpleName(),
-								SseHandshakeResult.Accepted.class.getSimpleName()));
-				}
+				Soklet.validateAcceptedSseHeaders(accepted.getHeaders());
+				Soklet.validateAcceptedSseHeaders(marshaledResponse.getHeaders());
 
 				// HTTP status line
 				printWriter.print("HTTP/1.1 200 OK\r\n");
@@ -3261,10 +3242,6 @@ final class DefaultSseServer implements SseServer {
 
 						if (headerName == null)
 							continue;
-
-					if (FINAL_FORBIDDEN_LOWERCASE_HEADER_NAMES.contains(headerName.toLowerCase(Locale.ENGLISH)))
-						throw new IllegalArgumentException(format("You may not specify the '%s' header for %s.%s responses",
-								headerName, SseHandshakeResult.class.getSimpleName(), SseHandshakeResult.Accepted.class.getSimpleName()));
 
 						List<String> values = entry.getValue();
 						if (values == null || values.isEmpty())
@@ -3298,13 +3275,7 @@ final class DefaultSseServer implements SseServer {
 				printWriter.print("HTTP/1.1 " + statusCode + " " + reasonPhrase + "\r\n");
 
 				// This transport writes one finite body and closes the connection.
-				Set<String> transportOwnedHeaderNames = new HashSet<>(Set.of(
-						"connection", "keep-alive", "content-length", "transfer-encoding",
-						"te", "trailer", "upgrade", "proxy-connection"));
-				for (String connectionValue : marshaledResponse.getHeaders().getOrDefault("Connection", List.of())) {
-					for (String name : connectionValue.split(",", -1))
-						transportOwnedHeaderNames.add(name.trim().toLowerCase(Locale.ENGLISH));
-				}
+				Set<String> transportOwnedHeaderNames = Utilities.closingResponseTransportHeaders(marshaledResponse);
 				boolean hasResponseDate = hasDate && !transportOwnedHeaderNames.contains("date");
 
 					for (Entry<String, List<String>> entry : marshaledResponse.getHeaders().entrySet()) {
@@ -3330,9 +3301,10 @@ final class DefaultSseServer implements SseServer {
 							printWriter.printf("%s: %s\r\n", headerName, headerValue);
 					}
 
-				// Emit cookies (one header per cookie)
-				for (ResponseCookie cookie : marshaledResponse.getCookies())
-					printWriter.printf("Set-Cookie: %s\r\n", cookie.toSetCookieHeaderRepresentation());
+				if (!transportOwnedHeaderNames.contains("set-cookie")) {
+					for (ResponseCookie cookie : marshaledResponse.getCookies())
+						printWriter.printf("Set-Cookie: %s\r\n", cookie.toSetCookieHeaderRepresentation());
+				}
 
 				boolean bodyAllowed = !headRequest && statusCode >= 200 && statusCode != 204 && statusCode != 205 && statusCode != 304;
 				// Materialization closes owned channels even when reading fails. All
@@ -3345,8 +3317,7 @@ final class DefaultSseServer implements SseServer {
 				if (!headRequest && statusCode >= 200 && statusCode != 204 && statusCode != 304)
 					printWriter.print("Content-Length: " + bodyLength + "\r\n");
 
-				// Default Connection: close (rejected handshakes do not remain open)
-				printWriter.print("Connection: close\r\n");
+				printWriter.printf("Connection: %s\r\n", Utilities.closingResponseConnection(statusCode));
 
 				// End headers
 				if (!hasResponseDate)
@@ -3480,28 +3451,9 @@ final class DefaultSseServer implements SseServer {
 		writeFully(socketChannel, ByteBuffer.wrap(bytes));
 	}
 
-	private void writeHandshakeResponseToChannel(@NonNull SocketChannel socketChannel,
-																							 @NonNull MarshaledResponse marshaledResponse) throws IOException {
-		requireNonNull(socketChannel);
-		requireNonNull(marshaledResponse);
-
-		byte[] responseBytes = createHandshakeHttpResponse(HttpRequestResult.withMarshaledResponse(marshaledResponse).build());
-		writeHandshakeFully(socketChannel, responseBytes);
-	}
-
 	private void cancelTimeout(TimeoutScheduler.@Nullable ScheduledTask timeoutTask) {
 		if (timeoutTask != null)
 			timeoutTask.cancel();
-	}
-
-	// Helper to write the marshaled response directly to the channel
-	private void writeMarshaledResponseToChannel(@NonNull SocketChannel socketChannel,
-																							 @NonNull MarshaledResponse marshaledResponse) throws IOException {
-		requireNonNull(socketChannel);
-		requireNonNull(marshaledResponse);
-
-		writeHandshakeFully(socketChannel, createHandshakeHttpResponse(
-				HttpRequestResult.withMarshaledResponse(marshaledResponse).build()));
 	}
 
 	@NonNull
@@ -3630,6 +3582,11 @@ final class DefaultSseServer implements SseServer {
 	private static final class DefaultSseConnection /* implements SseConnection */ {
 		@NonNull
 		private final BlockingQueue<@NonNull WriteQueueElement> writeQueue;
+		private final int queueCapacity;
+		// Written while holding the lifecycle's open-state lock or after termination has excluded all writers.
+		private @Nullable ArrayDeque<@NonNull WriteQueueElement> replayBroadcasts;
+		private @Nullable SseReplayOverflowException replayOverflow;
+		private @Nullable Runnable replayRegistrationCleanup;
 		@NonNull
 		private final Instant establishedAt;
 		@NonNull
@@ -3747,6 +3704,7 @@ final class DefaultSseServer implements SseServer {
 			requireNonNull(connectionQueueCapacity);
 			requireNonNull(socketChannel);
 
+			this.queueCapacity = connectionQueueCapacity;
 			this.writeQueue = connectionQueueCapacity <= 8192
 					? new ArrayBlockingQueue<>(connectionQueueCapacity)
 					: new LinkedBlockingQueue<>(connectionQueueCapacity);
@@ -3761,6 +3719,11 @@ final class DefaultSseServer implements SseServer {
 				// No application code, channel lock, or wait for an initializer/finalizer.
 				this.closing.set(true);
 				terminationRegistry.remove(this.snapshot);
+				this.replayBroadcasts = null;
+				if (this.replayRegistrationCleanup != null) {
+					this.replayRegistrationCleanup.run();
+					this.replayRegistrationCleanup = null;
+				}
 				this.writeQueue.clear();
 				boolean poisonQueued = this.writeQueue.offer(WriteQueueElement.poisonPill());
 				try {
@@ -3771,6 +3734,32 @@ final class DefaultSseServer implements SseServer {
 				if (!poisonQueued)
 					throw new IllegalStateException("Unable to signal terminated SSE connection writer");
 			});
+		}
+
+		// Called under lifecycle.whileOpen/runIfOpen. A replay overflow forbids activation,
+		// even if a publisher has not yet completed termination outside the lock.
+		private boolean offer(@NonNull WriteQueueElement element, boolean broadcast) {
+			if (this.replayBroadcasts == null)
+				return this.writeQueue.offer(element);
+			if (this.replayOverflow != null)
+				throw this.replayOverflow;
+			if (this.writeQueue.remainingCapacity() <= this.replayBroadcasts.size()) {
+				this.replayOverflow = new SseReplayOverflowException();
+				throw this.replayOverflow;
+			}
+			if (broadcast)
+				this.replayBroadcasts.addLast(element);
+			else
+				this.writeQueue.add(element);
+			return true;
+		}
+
+		private void finishReplay() {
+			if (this.replayOverflow != null)
+				throw this.replayOverflow;
+			this.writeQueue.addAll(requireNonNull(this.replayBroadcasts));
+			this.replayBroadcasts = null;
+			this.replayRegistrationCleanup = null;
 		}
 
 		@NonNull
@@ -3832,7 +3821,18 @@ final class DefaultSseServer implements SseServer {
 		ResourceMethod resourceMethod = sseConnection.getSnapshot().getResourceMethod();
 		ManagedSseLifecycle lifecycle = sseConnection.lifecycle;
 		DefaultSseUnicaster sseUnicaster = new DefaultSseUnicaster(
-				request, sseConnection.getWriteQueue(), lifecycle);
+				request, element -> sseConnection.offer(element, false), lifecycle);
+
+		DefaultSseBroadcaster replayBroadcaster = handshakeAccepted.isReplayEnabled() ? lifecycle.whileOpen(() -> {
+			sseConnection.replayBroadcasts = new ArrayDeque<>();
+			DefaultSseBroadcaster broadcaster = registerConnectionWithBroadcaster(resourcePath, resourceMethod, sseConnection);
+			sseConnection.replayRegistrationCleanup = () -> {
+				broadcaster.unregisterSseConnection(sseConnection, false);
+				maybeCleanupBroadcaster(broadcaster);
+			};
+			connectionSlotReserved.set(false);
+			return broadcaster;
+		}) : null;
 
 		boolean initialized;
 		try {
@@ -3859,14 +3859,24 @@ final class DefaultSseServer implements SseServer {
 
 		// Admit activation only while open. Broadcasts skip any connection
 		// canceled concurrently with registration.
-		ClientSocketChannelRegistration registration = lifecycle.whileOpen(() -> {
-			int initialApplicationWriteCount = sseConnection.getWriteQueue().size();
-			DefaultSseBroadcaster broadcaster = registerConnectionWithBroadcaster(
-					resourcePath, resourceMethod, sseConnection);
-			connectionSlotReserved.set(false);
-			return new ClientSocketChannelRegistration(sseConnection, broadcaster,
-					initialApplicationWriteCount, getVerifyConnectionOnceEstablished());
-		});
+		ClientSocketChannelRegistration registration;
+		try {
+			registration = lifecycle.whileOpen(() -> {
+				int initialApplicationWriteCount = sseConnection.getWriteQueue().size();
+				DefaultSseBroadcaster broadcaster = replayBroadcaster;
+				if (broadcaster == null) {
+					broadcaster = registerConnectionWithBroadcaster(resourcePath, resourceMethod, sseConnection);
+					connectionSlotReserved.set(false);
+				} else {
+					sseConnection.finishReplay();
+				}
+				return new ClientSocketChannelRegistration(sseConnection, broadcaster,
+						initialApplicationWriteCount, getVerifyConnectionOnceEstablished());
+			});
+		} catch (SseReplayOverflowException overflow) {
+			lifecycle.terminate(StreamTerminationReason.BACKPRESSURE, overflow);
+			throw overflow;
+		}
 		getIdleBroadcastersByResourcePath().remove(resourcePath, registration.broadcaster());
 		return Optional.of(registration);
 	}
@@ -3885,7 +3895,7 @@ final class DefaultSseServer implements SseServer {
 	@ThreadSafe
 	protected static class DefaultSseUnicaster implements SseUnicaster {
 		private final @NonNull Request request;
-		private final @NonNull BlockingQueue<DefaultSseConnection.@NonNull WriteQueueElement> writeQueue;
+		private final @NonNull Predicate<DefaultSseConnection.@NonNull WriteQueueElement> queueOffer;
 		private final @NonNull ManagedSseLifecycle lifecycle;
 		private final @NonNull Object initializerLock = new Object();
 		private boolean initializing;
@@ -3893,8 +3903,14 @@ final class DefaultSseServer implements SseServer {
 		DefaultSseUnicaster(@NonNull Request request,
 				@NonNull BlockingQueue<DefaultSseConnection.@NonNull WriteQueueElement> writeQueue,
 				@NonNull ManagedSseLifecycle lifecycle) {
+			this(request, writeQueue::offer, lifecycle);
+		}
+
+		private DefaultSseUnicaster(@NonNull Request request,
+				@NonNull Predicate<DefaultSseConnection.@NonNull WriteQueueElement> queueOffer,
+				@NonNull ManagedSseLifecycle lifecycle) {
 			this.request = requireNonNull(request);
-			this.writeQueue = requireNonNull(writeQueue);
+			this.queueOffer = requireNonNull(queueOffer);
 			this.lifecycle = requireNonNull(lifecycle);
 		}
 
@@ -3922,15 +3938,15 @@ final class DefaultSseServer implements SseServer {
 		@Override @NonNull public ResourcePath getResourcePath() { return this.request.getResourcePath(); }
 
 		private void enqueue(DefaultSseConnection.@NonNull WriteQueueElement element) {
-			boolean accepted;
-			synchronized (this.initializerLock) {
-				requireInitializingUnderLock();
-				accepted = this.lifecycle.whileOpen(() -> this.writeQueue.offer(element));
-			}
-			if (!accepted) {
-				IllegalStateException failure = new SseInitializerQueueCapacityExceededException();
-				this.lifecycle.terminate(StreamTerminationReason.BACKPRESSURE, failure);
-				throw failure;
+			try {
+				synchronized (this.initializerLock) {
+					requireInitializingUnderLock();
+					if (!this.lifecycle.whileOpen(() -> this.queueOffer.test(element)))
+						throw new SseInitializerQueueCapacityExceededException();
+				}
+			} catch (SseInitializerQueueCapacityExceededException | SseReplayOverflowException overflow) {
+				this.lifecycle.terminate(StreamTerminationReason.BACKPRESSURE, overflow);
+				throw overflow;
 			}
 		}
 
@@ -5009,9 +5025,13 @@ final class DefaultSseServer implements SseServer {
 		return Optional.of(new StableBroadcasterHandle(resourcePath));
 	}
 
-	@NonNull
 	@Override
-	public Long terminateConnections(@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+	public @NonNull Boolean supportsReplayInitialization() {
+		return true;
+	}
+
+	@Override
+	public @NonNull Long terminateConnections(@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
 		requireNonNull(connectionPredicate);
 		return this.started ? this.terminationRegistry.terminateConnections(connectionPredicate) : 0L;
 	}
@@ -5535,6 +5555,12 @@ final class DefaultSseServer implements SseServer {
 					.resourceMethod(resourceMethod)
 					.build());
 		}
+	}
+
+	@Override
+	@NonNull
+	public Optional<@NonNull InetSocketAddress> getBoundAddress() {
+		return Optional.ofNullable(this.boundAddress);
 	}
 
 	@NonNull

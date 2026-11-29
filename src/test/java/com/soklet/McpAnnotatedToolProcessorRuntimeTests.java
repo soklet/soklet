@@ -145,8 +145,8 @@ public class McpAnnotatedToolProcessorRuntimeTests {
 						Assertions.assertSame(endpointClass, instanceClass);
 						providedInstances.incrementAndGet();
 						try {
-							return instanceClass.cast(instanceClass.getConstructor()
-									.newInstance());
+							return instanceClass.cast(instanceClass.getConstructor(String.class)
+									.newInstance("injected"));
 						} catch (ReflectiveOperationException exception) {
 							throw new IllegalStateException(exception);
 						}
@@ -222,7 +222,28 @@ public class McpAnnotatedToolProcessorRuntimeTests {
 							return McpRateLimitDecision.allowed();
 						})
 						.build();
-					McpServer server = serverBuilder(registry, context -> {
+				McpEndpoint copiedTools = McpEndpoint.withPath("/copy/tools", endpoint.getServerInfo(), endpoint.getProtocolVersions())
+						.toolRegistrations(endpoint.getToolRegistrations()).build();
+				McpEndpoint copiedPrompts = McpEndpoint.withPath("/copy/prompts", endpoint.getServerInfo(), endpoint.getProtocolVersions())
+						.promptRegistrations(endpoint.getPromptRegistrations()).build();
+				McpPromptRegistration renamedPrompt = McpPromptRegistration.withName("renamed", prompt.getProtocolVersions())
+						.handler(prompt.getHandler()).build();
+				McpEndpoint copiedHandler = McpEndpoint.withPath("/copy/handler", endpoint.getServerInfo(), endpoint.getProtocolVersions())
+						.promptRegistrations(List.of(renamedPrompt)).build();
+				for (McpEndpoint candidate : List.of(endpoint, copiedTools, copiedPrompts, copiedHandler)) {
+					McpEndpointRegistry rebuilt = McpEndpointRegistry.fromEndpoints(List.of(candidate));
+					McpServer invalidServer = serverBuilder(rebuilt, allow, McpAdmissionController.acceptAllInstance())
+							.rateLimiterRegistry(rateLimiterRegistry).build();
+					SokletStartupException startupFailure = Assertions.assertThrows(SokletStartupException.class,
+							() -> Soklet.run(managedSokletConfig(invalidServer, InstanceProvider.defaultInstance()),
+									() -> Assertions.fail("Invalid endpoint reached the application callback")));
+					Assertions.assertTrue(startupFailure.getCause().getMessage().contains(endpointClass.getName()));
+					Assertions.assertTrue(startupFailure.getCause().getMessage().contains("InstanceProvider"));
+					Assertions.assertTrue(invalidServer.getDiagnostics().getBoundAddress().isEmpty());
+					Assertions.assertNull(System.getProperty(INITIALIZED_PROPERTY));
+				}
+
+				McpServer server = serverBuilder(registry, context -> {
 					fallbackLimiterInvocations.incrementAndGet();
 					return McpRateLimitDecision.allowed();
 				}, context -> {
@@ -446,6 +467,84 @@ public class McpAnnotatedToolProcessorRuntimeTests {
 		}
 	}
 
+	@Test
+	void programmaticToolInitializedByGeneratedSchemaHasNoGeneratedReceiver(@TempDir Path directory) throws Exception {
+		Path source = directory.resolve("AnnotatedEndpoint.java");
+		Files.writeString(source, """
+				package example;
+				import com.soklet.*;
+				import com.soklet.annotation.*;
+				import java.lang.annotation.*;
+				import java.util.Set;
+				@McpServerEndpoint(path = "/generated", name = "example", version = "1",
+				    protocolVersions = McpProtocolVersion.V2026_07_28)
+				public final class AnnotatedEndpoint {
+				  public AnnotatedEndpoint(String dependency) { throw new AssertionError(); }
+				  @McpTool(name = "hello", protocolVersions = McpProtocolVersion.V2026_07_28)
+				  public Value hello() { return new Value("hello"); }
+				  public record Value(@Tag(Catalog.HEALTH) String value) {}
+				  @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.RECORD_COMPONENT)
+				  public @interface Tag { Catalog value(); }
+				  public enum Catalog {
+				    HEALTH;
+				    public final McpToolRegistration<McpJsonObject> registration =
+				        McpToolRegistration.withName("health", Set.of(McpProtocolVersion.V2026_07_28))
+				            .jsonObjectArguments().handler((ctx, args, features) -> McpCompleteResult.fromToolText("ok")).build();
+				  }
+				}
+				""");
+		Path classes = Files.createDirectory(directory.resolve("classes"));
+		compile(source, classes, Files.createDirectory(directory.resolve("generated")));
+		for (boolean initializeCatalogFirst : List.of(false, true)) {
+			try (URLClassLoader loader = new URLClassLoader(new URL[] { classes.toUri().toURL() }, getClass().getClassLoader())) {
+				Class<?> catalog = Class.forName("example.AnnotatedEndpoint$Catalog", initializeCatalogFirst, loader);
+				Class<?> annotated = Class.forName("example.AnnotatedEndpoint", false, loader);
+				McpEndpoint generated = McpEndpointRegistry.fromClasses(annotated).getEndpoints().get(0);
+				McpToolRegistration<?> health = (McpToolRegistration<?>) catalog.getField("registration").get(catalog.getField("HEALTH").get(null));
+				McpEndpoint standalone = McpEndpoint.withPath("/catalog/mcp", generated.getServerInfo(), generated.getProtocolVersions())
+						.toolRegistrations(List.of(health)).build();
+				McpServer server = serverBuilder(McpEndpointRegistry.fromEndpoints(List.of(standalone)),
+						context -> McpRateLimitDecision.allowed(), McpAdmissionController.acceptAllInstance()).build();
+				SokletConfig config = managedSokletConfig(server, InstanceProvider.defaultInstance());
+				SokletSimulator.run(SimulatorConfig.fromSokletConfig(config), simulator -> {});
+				Soklet.run(config, () -> {
+					int port = server.getDiagnostics().getBoundAddress().orElseThrow().getPort();
+					HttpResponse<String> response = send(port, "tools/call", """
+							{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"health","arguments":{},
+							"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+							""", Map.of("Mcp-Name", "health"));
+					Assertions.assertEquals(200, response.statusCode(), response.body());
+					Assertions.assertTrue(response.body().contains("\"text\":\"ok\""), response.body());
+				});
+			}
+		}
+	}
+
+	@Test
+	void defaultProviderAllowsGeneratedEndpointWithoutInstanceHandlers(@TempDir Path directory) throws Exception {
+		Path source = directory.resolve("CatalogOnly.java");
+		Files.writeString(source, """
+				package example;
+				import com.soklet.McpProtocolVersion;
+				import com.soklet.annotation.McpServerEndpoint;
+				@McpServerEndpoint(path = "/catalog", name = "catalog", version = "1",
+				    protocolVersions = McpProtocolVersion.V2026_07_28)
+				public final class CatalogOnly {
+				  private CatalogOnly(String unused) { throw new AssertionError(); }
+				}
+				""");
+		Path classes = Files.createDirectory(directory.resolve("classes"));
+		compile(source, classes, Files.createDirectory(directory.resolve("generated")));
+		try (URLClassLoader loader = new URLClassLoader(new URL[] { classes.toUri().toURL() },
+				getClass().getClassLoader())) {
+			Class<?> type = Class.forName("example.CatalogOnly", false, loader);
+			McpServer server = serverBuilder(McpEndpointRegistry.fromClasses(type),
+					context -> McpRateLimitDecision.allowed(), McpAdmissionController.acceptAllInstance()).build();
+			Soklet.run(managedSokletConfig(server, InstanceProvider.defaultInstance()),
+					() -> Assertions.assertTrue(server.getDiagnostics().getBoundAddress().isPresent()));
+		}
+	}
+
 	private static SokletConfig managedSokletConfig(McpServer server,
 			InstanceProvider instanceProvider) {
 		return SokletConfig.withMcpServer(server)
@@ -577,7 +676,7 @@ public class McpAnnotatedToolProcessorRuntimeTests {
 				        "com.soklet.tests.generated-endpoint-initialized", "true");
 				  }
 
-				  public CatalogEndpoint() {}
+				  public CatalogEndpoint(String dependency) {}
 
 				  @McpTool(protocolVersions = com.soklet.McpProtocolVersion.V2026_07_28,
 				      name = "catalog.search",

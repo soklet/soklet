@@ -59,7 +59,8 @@ import static java.util.Objects.requireNonNull;
  *     : GSON.toJson(bodyObject).getBytes(StandardCharsets.UTF_8);
  *
  *   // To be a good citizen, set the Content-Type header
- *   Map<String, List<String>> headers = new HashMap<>(response.getHeaders());
+ *   Map<String, List<String>> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+ *   headers.putAll(response.getHeaders());
  *   headers.put("Content-Type", List.of("application/json;charset=UTF-8"));
  *
  *   // Supply the prepared body for Soklet's remaining response processing

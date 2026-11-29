@@ -85,7 +85,7 @@ record McpNormalizedResourceDescriptor(@NonNull String uri,
 }
 
 /**
- * Immutable resource-template catalog descriptor and its parsed Level-1 route.
+ * Immutable resource-template catalog descriptor and its parsed URI route.
  *
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  */
@@ -163,7 +163,7 @@ record McpResourceCachePolicy(long timeToLiveMilliseconds,
 }
 
 /**
- * Parsed RFC 6570 Level-1 URI template. Matching and overlap detection are
+ * Parsed resource URI template supporting simple, trailing reserved and trailing query expansion. Matching and overlap detection are
  * deliberately implemented without regular expressions so application values
  * never become regex source.
  *
@@ -181,7 +181,7 @@ final class McpLevelOneUriTemplate {
 	static final int MAXIMUM_OVERLAP_COMPARISON_STATES = 65_536;
 	static final int MAXIMUM_ENDPOINT_OVERLAP_COMPARISON_STATES = 1_048_576;
 
-	private sealed interface Part permits LiteralPart, VariablePart {
+	private sealed interface Part permits LiteralPart, VariablePart, QueryPart {
 	}
 
 	private record LiteralPart(@NonNull String value) implements Part {
@@ -190,9 +190,39 @@ final class McpLevelOneUriTemplate {
 		}
 	}
 
-	private record VariablePart(@NonNull String name) implements Part {
-		private VariablePart {
-			requireNonNull(name);
+	private record VariablePart(@NonNull String name, boolean reserved) implements Part {}
+
+	private record QueryPart(@NonNull List<@NonNull String> names) implements Part {
+		private QueryPart {
+			names = List.copyOf(names);
+			if (names.stream().map(McpLevelOneUriTemplate::normalizePercentTripletCase)
+					.distinct().count() != names.size())
+				throw new IllegalArgumentException("Duplicate URI-template query variable.");
+		}
+
+		// All scalar fields are optional and RFC 6570 emits them in declaration order.
+		private boolean capture(@NonNull String uri, int start, int @NonNull [] tokens,
+				@NonNull Map<@NonNull String, @NonNull String> captures) {
+			if (start == uri.length())
+				return true;
+			int field = start + 1;
+			for (String name : names) {
+				String wireName = normalizePercentTripletCase(name);
+				int equals = field + wireName.length();
+				if (equals >= uri.length() || uri.charAt(equals) != '='
+						|| !uri.startsWith(wireName, field))
+					continue;
+				int end = equals + 1;
+				while (end < uri.length() && tokens[end] > 0)
+					end += tokens[end];
+				captures.put(name, strictPercentDecode(uri.substring(equals + 1, end)));
+				if (end == uri.length())
+					return true;
+				if (uri.charAt(end) != '&')
+					return false;
+				field = end + 1;
+			}
+			return false;
 		}
 	}
 
@@ -228,10 +258,13 @@ final class McpLevelOneUriTemplate {
 	@ThreadSafe
 	static final class NormalizedResourceUri {
 		@NonNull
+		private final String original;
+		@NonNull
 		private final String value;
 		private final boolean serverAuthority;
 
-		private NormalizedResourceUri(@NonNull String value, boolean serverAuthority) {
+		private NormalizedResourceUri(@NonNull String original, @NonNull String value, boolean serverAuthority) {
+			this.original = requireNonNull(original);
 			this.value = requireNonNull(value);
 			this.serverAuthority = serverAuthority;
 		}
@@ -249,19 +282,18 @@ final class McpLevelOneUriTemplate {
 		}
 	}
 
-	private record OverlapAtom(@NonNull String value, boolean wildcard,
-			boolean variableConsumable) {
-		private OverlapAtom {
-			requireNonNull(value);
-			if (wildcard && (!value.isEmpty() || variableConsumable))
-				throw new IllegalArgumentException("Invalid overlap wildcard atom.");
-			if (!wildcard && value.isEmpty())
-				throw new IllegalArgumentException("Invalid overlap literal atom.");
+	// A finite graph for bounded pairwise overlap checks. A literal consumes one wire
+	// token, a wildcard can consume matching tokens repeatedly, and a branch is empty.
+	private enum AtomKind { LITERAL, SIMPLE, RESERVED, BRANCH }
+
+	private record OverlapAtom(@NonNull AtomKind kind, @NonNull String value,
+			int next, int alternate, boolean simpleConsumable, boolean reservedConsumable) {
+		boolean wildcard() {
+			return kind == AtomKind.SIMPLE || kind == AtomKind.RESERVED;
 		}
 
-		@NonNull
-		private static OverlapAtom wildcardAtom() {
-			return new OverlapAtom("", true, false);
+		boolean canConsume(@NonNull OverlapAtom literal) {
+			return kind == AtomKind.RESERVED ? literal.reservedConsumable : literal.simpleConsumable;
 		}
 	}
 
@@ -326,31 +358,32 @@ final class McpLevelOneUriTemplate {
 				expanded.append(literal);
 				previousWasVariable = false;
 			}
-			if (previousWasVariable)
-				throw new IllegalArgumentException(
-						"Adjacent resource URI-template variables are ambiguous.");
-
 			int closing = template.indexOf('}', index + 1);
 			if (closing < 0 || (template.indexOf('{', index + 1) >= 0
 					&& template.indexOf('{', index + 1) < closing))
 				throw invalidTemplate();
-			String variableName = template.substring(index + 1, closing);
-			requireMaximumUtf8Bytes(variableName,
-					MAXIMUM_VARIABLE_NAME_UTF_8_BYTES,
-					"Resource URI-template variable name");
-			if (!validVariableName(variableName))
-				throw new IllegalArgumentException(
-						"Only RFC 6570 Level-1 variable expressions are supported.");
-			if (!variableNames.add(variableName))
-				throw new IllegalArgumentException(
-						"Duplicate resource URI-template variable '" + variableName + "'.");
-			if (variableNames.size() > MAXIMUM_VARIABLE_COUNT)
-				throw new IllegalArgumentException(
-						"A resource URI template may contain at most "
-								+ MAXIMUM_VARIABLE_COUNT + " variables.");
-			parts.add(new VariablePart(variableName));
-			variablePositions.set(expanded.length());
-			expanded.append('x');
+			String expression = template.substring(index + 1, closing);
+			boolean query = expression.startsWith("?");
+			boolean reserved = expression.startsWith("+");
+			if ((query || reserved) && closing != template.length() - 1)
+				throw new IllegalArgumentException("Query and reserved expansions must be terminal.");
+			if (previousWasVariable && !query)
+				throw new IllegalArgumentException("Adjacent resource URI-template variables are ambiguous.");
+			if (query) {
+				if (expanded.indexOf("?") >= 0 || expanded.indexOf("#") >= 0)
+					throw new IllegalArgumentException("Query expansion must introduce the URI query.");
+				List<String> names = List.of(expression.substring(1).split(",", -1));
+				for (String name : names)
+					addVariable(variableNames, name);
+				parts.add(new QueryPart(names));
+				expanded.append('?').append(String.join("=x&", names)).append("=x");
+			} else {
+				String name = reserved ? expression.substring(1) : expression;
+				addVariable(variableNames, name);
+				parts.add(new VariablePart(name, reserved));
+				variablePositions.set(expanded.length());
+				expanded.append('x');
+			}
 			previousWasVariable = true;
 			index = closing + 1;
 			literalStart = index;
@@ -361,18 +394,24 @@ final class McpLevelOneUriTemplate {
 			parts.add(new LiteralPart(literal));
 			expanded.append(literal);
 		}
-		if (parts.stream().noneMatch(VariablePart.class::isInstance))
+		if (variableNames.isEmpty())
 			throw new IllegalArgumentException(
 					"A resource URI template must contain at least one variable.");
 		requireMaximumUtf8Bytes(expanded.toString(),
 				MAXIMUM_TEMPLATE_UTF_8_BYTES,
 				"Expanded resource URI template");
-		// A letter placeholder makes a variable port look like a registry
-		// authority (and makes an IPv6 port invalid). Numeric port placeholders
-		// let URI identify the actual server-host span before case folding.
+		// A digit is valid in IPv6 hextets, embedded IPv4 octets, and ports.
+		// Use it there so URI can recognize the host before case folding.
 		String expandedUri = requireValidAbsoluteUri(
-				withNumericPortPlaceholders(expanded.toString(), variablePositions),
+				withNumericAuthorityPlaceholders(expanded.toString(), variablePositions),
 				"Expanded resource URI template");
+		if (parts.get(parts.size() - 1) instanceof VariablePart variable && variable.reserved()) {
+			URI uri = URI.create(expandedUri);
+			// Java calls rootless paths opaque and includes their query in the scheme-specific part.
+			if (expandedUri.indexOf('?') >= 0 || uri.getRawFragment() != null
+					|| (!uri.isOpaque() && uri.getRawPath().isEmpty()))
+				throw new IllegalArgumentException("Reserved expansion must start in the URI path.");
+		}
 		List<Part> serverParts = syntaxNormalizedParts(parts,
 				normalizeRfc3986SyntaxCase(expandedUri));
 		List<Part> registryParts = syntaxNormalizedParts(parts,
@@ -380,6 +419,17 @@ final class McpLevelOneUriTemplate {
 		McpLevelOneUriTemplate registryVariant = serverParts.equals(registryParts)
 				? null : new McpLevelOneUriTemplate(template, registryParts, null);
 		return new McpLevelOneUriTemplate(template, serverParts, registryVariant);
+	}
+
+	private static void addVariable(@NonNull Set<@NonNull String> names, @NonNull String name) {
+		requireMaximumUtf8Bytes(name, MAXIMUM_VARIABLE_NAME_UTF_8_BYTES, "Resource URI-template variable name");
+		if (!validVariableName(name))
+			throw new IllegalArgumentException("Unsupported RFC 6570 variable expression.");
+		if (!names.add(name))
+			throw new IllegalArgumentException("Duplicate resource URI-template variable '" + name + "'.");
+		if (names.size() > MAXIMUM_VARIABLE_COUNT)
+			throw new IllegalArgumentException("A resource URI template may contain at most "
+					+ MAXIMUM_VARIABLE_COUNT + " variables.");
 	}
 
 	@NonNull
@@ -401,7 +451,7 @@ final class McpLevelOneUriTemplate {
 	}
 
 	@NonNull
-	private static String withNumericPortPlaceholders(@NonNull String expanded,
+	private static String withNumericAuthorityPlaceholders(@NonNull String expanded,
 			@NonNull BitSet variablePositions) {
 		int schemeEnd = expanded.indexOf(':');
 		if (schemeEnd < 0 || !expanded.startsWith("//", schemeEnd + 1))
@@ -413,16 +463,17 @@ final class McpLevelOneUriTemplate {
 			++authorityEnd;
 		int hostStart = Math.max(authorityStart,
 				expanded.lastIndexOf('@', authorityEnd - 1) + 1);
-		int portColon = expanded.lastIndexOf(':', authorityEnd - 1);
-		if (portColon < hostStart)
-			return expanded;
+		int numericStart;
 		if (hostStart < authorityEnd && expanded.charAt(hostStart) == '[') {
-			int closingBracket = expanded.indexOf(']', hostStart);
-			if (closingBracket < 0 || portColon != closingBracket + 1)
+			numericStart = hostStart + 1;
+		} else {
+			int portColon = expanded.lastIndexOf(':', authorityEnd - 1);
+			if (portColon < hostStart)
 				return expanded;
+			numericStart = portColon + 1;
 		}
 		StringBuilder numeric = null;
-		for (int index = variablePositions.nextSetBit(portColon + 1);
+		for (int index = variablePositions.nextSetBit(numericStart);
 				index >= 0 && index < authorityEnd;
 				index = variablePositions.nextSetBit(index + 1)) {
 			if (numeric == null)
@@ -447,10 +498,19 @@ final class McpLevelOneUriTemplate {
 
 	@NonNull
 	Set<@NonNull String> variableNames() {
-		return parts.stream()
-				.filter(part -> part instanceof VariablePart)
-				.map(part -> ((VariablePart) part).name())
-				.collect(java.util.stream.Collectors.toUnmodifiableSet());
+		Set<String> names = new LinkedHashSet<>();
+		for (Part part : parts) {
+			if (part instanceof VariablePart variable)
+				names.add(variable.name());
+			else if (part instanceof QueryPart query)
+				names.addAll(query.names());
+		}
+		return Collections.unmodifiableSet(names);
+	}
+
+	@NonNull
+	List<@NonNull String> queryVariableNames() {
+		return parts.get(parts.size() - 1) instanceof QueryPart query ? query.names() : List.of();
 	}
 
 	@NonNull
@@ -489,7 +549,17 @@ final class McpLevelOneUriTemplate {
 		if (!couldMatch(prepared.normalized))
 			return Optional.empty();
 		int[] tokenLengths = prepared.tokenLengths;
-		BitSet[] canMatchFrom = matchReachability(uri, tokenLengths);
+		Map<String, String> queryVariables = Map.of();
+		int queryStart = uri.length();
+		if (parts.get(parts.size() - 1) instanceof QueryPart query) {
+			queryVariables = new LinkedHashMap<>();
+			int delimiter = uri.indexOf('?');
+			if (delimiter >= 0)
+				queryStart = delimiter;
+			if (!query.capture(uri, queryStart, tokenLengths, queryVariables))
+				return Optional.empty();
+		}
+		BitSet[] canMatchFrom = matchReachability(uri, tokenLengths, queryStart);
 		if (!canMatchFrom[0].get(0))
 			return Optional.empty();
 
@@ -505,21 +575,29 @@ final class McpLevelOneUriTemplate {
 				continue;
 			}
 
+			if (part instanceof QueryPart) {
+				captured.putAll(queryVariables);
+				uriIndex = uri.length();
+				continue;
+			}
 			VariablePart variable = (VariablePart) part;
 			BitSet nextPart = canMatchFrom[partIndex + 1];
 			int selectedEnd = nextPart.get(uriIndex) ? uriIndex : -1;
 			int candidateEnd = uriIndex;
-			while (candidateEnd < uri.length()
-					&& tokenLengths[candidateEnd] > 0) {
-				candidateEnd += tokenLengths[candidateEnd];
+			while (candidateEnd < uri.length()) {
+				int length = variableTokenLength(variable, uri, tokenLengths, candidateEnd);
+				if (length == 0)
+					break;
+				candidateEnd += length;
 				if (nextPart.get(candidateEnd))
 					selectedEnd = candidateEnd;
 			}
 			if (selectedEnd < 0)
 				throw new IllegalStateException(
 						"A resource-template match path is incomplete.");
+			// Case normalization preserves wire offsets, including those inside the host and scheme.
 			captured.put(variable.name(), strictPercentDecode(
-					uri.substring(uriIndex, selectedEnd)));
+					prepared.normalized.original.substring(uriIndex, selectedEnd)));
 			uriIndex = selectedEnd;
 		}
 		if (uriIndex != uri.length())
@@ -537,7 +615,7 @@ final class McpLevelOneUriTemplate {
 				"Template-routed resource URI");
 		String percentNormalized = normalizePercentTripletCase(uri);
 		URI parsed = URI.create(percentNormalized);
-		return new NormalizedResourceUri(normalizeRfc3986SyntaxCase(
+		return new NormalizedResourceUri(uri, normalizeRfc3986SyntaxCase(
 				percentNormalized, parsed, true), parsed.getHost() != null);
 	}
 
@@ -579,7 +657,7 @@ final class McpLevelOneUriTemplate {
 			return true;
 		ArrayDeque<MatchState> pending = new ArrayDeque<>();
 		Set<MatchState> discovered = new LinkedHashSet<>();
-		MatchState initial = new MatchState(0, 0);
+		MatchState initial = new MatchState(overlapAtoms.size() - 1, other.overlapAtoms.size() - 1);
 		discovered.add(initial);
 		pending.add(initial);
 
@@ -587,47 +665,48 @@ final class McpLevelOneUriTemplate {
 			MatchState state = pending.removeFirst();
 			int left = state.leftIndex();
 			int right = state.rightIndex();
-			if (left == overlapAtoms.size()
-					&& right == other.overlapAtoms.size())
-				return true;
-			if (left == overlapAtoms.size()) {
-				if (onlyWildcardsRemain(other.overlapAtoms, right))
+			if (left < 0) {
+				if (acceptsEmpty(other.overlapAtoms, right))
 					return true;
 				continue;
 			}
-			if (right == other.overlapAtoms.size()) {
-				if (onlyWildcardsRemain(overlapAtoms, left))
+			if (right < 0) {
+				if (acceptsEmpty(overlapAtoms, left))
 					return true;
 				continue;
 			}
 
-			OverlapAtom leftAtom = overlapAtoms.get(left);
-			OverlapAtom rightAtom = other.overlapAtoms.get(right);
-			boolean leftWildcard = leftAtom.wildcard();
-			boolean rightWildcard = rightAtom.wildcard();
-			if (leftWildcard) {
-				if (!enqueueOverlapState(pending, discovered, endpointBudget,
-						new MatchState(left + 1, right)))
+			OverlapAtom a = overlapAtoms.get(left);
+			OverlapAtom b = other.overlapAtoms.get(right);
+			if (a.kind() == AtomKind.BRANCH) {
+				if (!enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(a.next(), right))
+						|| !enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(a.alternate(), right)))
 					return true;
-				if (!rightWildcard && rightAtom.variableConsumable())
-					if (!enqueueOverlapState(pending, discovered, endpointBudget,
-							new MatchState(left, right + 1)))
-						return true;
+				continue;
 			}
-			if (rightWildcard) {
-				if (!enqueueOverlapState(pending, discovered, endpointBudget,
-						new MatchState(left, right + 1)))
+			if (b.kind() == AtomKind.BRANCH) {
+				if (!enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(left, b.next()))
+						|| !enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(left, b.alternate())))
 					return true;
-				if (!leftWildcard && leftAtom.variableConsumable())
-					if (!enqueueOverlapState(pending, discovered, endpointBudget,
-							new MatchState(left + 1, right)))
-						return true;
+				continue;
 			}
-			if (!leftWildcard && !rightWildcard
-					&& leftAtom.value().equals(rightAtom.value()))
-				if (!enqueueOverlapState(pending, discovered, endpointBudget,
-						new MatchState(left + 1, right + 1)))
+			if (a.wildcard()) {
+				if (!enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(a.next(), right)))
 					return true;
+				if (!b.wildcard() && a.canConsume(b)
+						&& !enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(left, b.next())))
+					return true;
+			}
+			if (b.wildcard()) {
+				if (!enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(left, b.next())))
+					return true;
+				if (!a.wildcard() && b.canConsume(a)
+						&& !enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(a.next(), right)))
+					return true;
+			}
+			if (!a.wildcard() && !b.wildcard() && a.value().equals(b.value())
+					&& !enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(a.next(), b.next())))
+				return true;
 		}
 
 		return false;
@@ -971,29 +1050,65 @@ final class McpLevelOneUriTemplate {
 
 	private static @NonNull List<@NonNull OverlapAtom> overlapAtoms(
 			@NonNull List<@NonNull Part> parts) {
+		// Build backwards so both branches of an optional query field share the
+		// suffix. Even 32 optional variables need only linear storage.
 		List<OverlapAtom> atoms = new ArrayList<>();
-		for (Part part : parts) {
-			if (part instanceof VariablePart) {
-				atoms.add(OverlapAtom.wildcardAtom());
-			} else {
-				String literal = ((LiteralPart) part).value();
-				for (int index = 0; index < literal.length();) {
-					int tokenLength = literalWireTokenLength(literal, index);
-					String token = literal.substring(index, index + tokenLength);
-					atoms.add(new OverlapAtom(token, false,
-							levelOneExpansionTokenLength(token, 0) == token.length()));
-					index += tokenLength;
+		int next = -1;
+		for (int index = parts.size() - 1; index >= 0; --index) {
+			Part part = parts.get(index);
+			if (part instanceof LiteralPart literal) {
+				next = prependLiteral(atoms, literal.value(), next);
+			} else if (part instanceof VariablePart variable) {
+				next = prependWildcard(atoms, variable.reserved(), next);
+			} else if (part instanceof QueryPart query) {
+				int first = next;
+				int remaining = next;
+				for (int field = query.names().size() - 1; field >= 0; --field) {
+					String name = normalizePercentTripletCase(query.names().get(field));
+					int pair = prependLiteral(atoms, name + "=", prependWildcard(atoms, false, remaining));
+					remaining = prependBranch(atoms, prependLiteral(atoms, "&", pair), remaining);
+					first = prependBranch(atoms, prependLiteral(atoms, "?", pair), first);
 				}
+				next = first;
 			}
 		}
 		return Collections.unmodifiableList(atoms);
 	}
 
-	private static boolean onlyWildcardsRemain(
-			@NonNull List<@NonNull OverlapAtom> atoms, int index) {
-		for (; index < atoms.size(); ++index) {
-			if (!atoms.get(index).wildcard())
+	private static int prependLiteral(@NonNull List<@NonNull OverlapAtom> atoms,
+			@NonNull String literal, int next) {
+		List<String> tokens = new ArrayList<>();
+		for (int index = 0; index < literal.length();) {
+			int length = literalWireTokenLength(literal, index);
+			tokens.add(literal.substring(index, index + length));
+			index += length;
+		}
+		for (int index = tokens.size() - 1; index >= 0; --index) {
+			String token = tokens.get(index);
+			int simpleLength = levelOneExpansionTokenLength(token, 0);
+			atoms.add(new OverlapAtom(AtomKind.LITERAL, token, next, -1, simpleLength == token.length(),
+					reservedTokenLength(token, 0, simpleLength) == token.length()));
+			next = atoms.size() - 1;
+		}
+		return next;
+	}
+
+	private static int prependWildcard(@NonNull List<@NonNull OverlapAtom> atoms, boolean reserved, int next) {
+		atoms.add(new OverlapAtom(reserved ? AtomKind.RESERVED : AtomKind.SIMPLE, "", next, -1, false, false));
+		return atoms.size() - 1;
+	}
+
+	private static int prependBranch(@NonNull List<@NonNull OverlapAtom> atoms, int take, int skip) {
+		atoms.add(new OverlapAtom(AtomKind.BRANCH, "", take, skip, false, false));
+		return atoms.size() - 1;
+	}
+
+	private static boolean acceptsEmpty(@NonNull List<@NonNull OverlapAtom> atoms, int index) {
+		while (index >= 0) {
+			OverlapAtom atom = atoms.get(index);
+			if (atom.kind() == AtomKind.LITERAL)
 				return false;
+			index = atom.kind() == AtomKind.BRANCH ? atom.alternate() : atom.next();
 		}
 		return true;
 	}
@@ -1006,7 +1121,7 @@ final class McpLevelOneUriTemplate {
 	}
 
 	private @NonNull BitSet @NonNull [] matchReachability(@NonNull String uri,
-			int @NonNull [] tokenLengths) {
+			int @NonNull [] tokenLengths, int queryStart) {
 		BitSet[] rows = new BitSet[parts.size() + 1];
 		rows[parts.size()] = new BitSet(uri.length() + 1);
 		rows[parts.size()].set(uri.length());
@@ -1019,12 +1134,17 @@ final class McpLevelOneUriTemplate {
 			}
 
 			BitSet row = new BitSet(uri.length() + 1);
-			BitSet next = rows[partIndex + 1];
-			for (int uriIndex = uri.length(); uriIndex >= 0; --uriIndex) {
-					if (next.get(uriIndex)
-							|| (uriIndex < uri.length() && tokenLengths[uriIndex] > 0
-							&& row.get(uriIndex + tokenLengths[uriIndex])))
-					row.set(uriIndex);
+			if (part instanceof QueryPart) {
+				row.set(queryStart);
+			} else {
+				VariablePart variable = (VariablePart) part;
+				BitSet next = rows[partIndex + 1];
+				for (int uriIndex = uri.length(); uriIndex >= 0; --uriIndex) {
+					int length = uriIndex == uri.length() ? 0 :
+							variableTokenLength(variable, uri, tokenLengths, uriIndex);
+					if (next.get(uriIndex) || (length > 0 && row.get(uriIndex + length)))
+						row.set(uriIndex);
+				}
 			}
 			rows[partIndex] = row;
 		}
@@ -1057,6 +1177,23 @@ final class McpLevelOneUriTemplate {
 			}
 		}
 		return row;
+	}
+
+	private static int variableTokenLength(@NonNull VariablePart variable, @NonNull String uri,
+			int @NonNull [] simpleLengths, int index) {
+		int length = simpleLengths[index];
+		return variable.reserved() ? reservedTokenLength(uri, index, length) : length;
+	}
+
+	private static int reservedTokenLength(@NonNull String uri, int index, int simpleLength) {
+		if (simpleLength != 0)
+			return simpleLength;
+		char c = uri.charAt(index);
+		if (":/?#[]@!$&'()*+,;=".indexOf(c) >= 0)
+			return 1;
+		// Reserved expansions can preserve an existing percent-encoded triplet,
+		// including an encoded unreserved character.
+		return c == '%' && isUnreserved((char) encodedByte(uri, index)) ? 3 : 0;
 	}
 
 	private static int @NonNull [] levelOneExpansionTokenLengths(

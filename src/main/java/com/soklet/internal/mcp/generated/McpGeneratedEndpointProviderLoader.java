@@ -313,8 +313,7 @@ public final class McpGeneratedEndpointProviderLoader {
 						"Generated MCP endpoint provider identity does not match '"
 								+ entry.endpointClassName() + "'.");
 			McpEndpoint endpoint = (McpEndpoint) requireProviderValue(
-					endpointMethod.invoke(provider,
-							instanceResolver(endpointClass)),
+					endpointMethod.invoke(provider, instanceResolver(endpointClass)),
 					"The generated MCP endpoint provider returned null.");
 			if (!entry.endpointPath().equals(endpoint.getPath()))
 				throw new IllegalStateException(

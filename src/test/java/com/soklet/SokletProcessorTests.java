@@ -133,7 +133,7 @@ public class SokletProcessorTests {
 	}
 
 	@Test
-	void rejectsMissingPathParameter() {
+	void acceptsUnusedPathPlaceholders() {
 		JavaFileObject src = JavaFileObjects.forSourceString("example.MissingParam",
 				"""
 						import com.soklet.annotation.SseEventSource;
@@ -149,8 +149,7 @@ public class SokletProcessorTests {
 				.withProcessors(new SokletProcessor())
 				.compile(src);
 
-		assertThat(compilation).failed();
-		assertThat(compilation).hadErrorContaining("Resource Method path parameter {id} not bound to a @PathParameter argument");
+		assertThat(compilation).succeeded();
 
 		JavaFileObject getSrc = JavaFileObjects.forSourceString("example.MissingParamGet",
 				"""
@@ -166,8 +165,7 @@ public class SokletProcessorTests {
 				.withProcessors(new SokletProcessor())
 				.compile(getSrc);
 
-		assertThat(getCompilation).failed();
-		assertThat(getCompilation).hadErrorContaining("Resource Method path parameter {id} not bound to a @PathParameter argument");
+		assertThat(getCompilation).succeeded();
 	}
 
 	@Test
@@ -331,7 +329,7 @@ public class SokletProcessorTests {
 	}
 
 	@Test
-	void rejectsUnboundVarargPlaceholder() {
+	void rejectsUnmatchedBindingOnVarargsRoute() {
 		JavaFileObject src = JavaFileObjects.forSourceString("example.VarargBad",
 				"""
 						import org.jspecify.annotations.NonNull;
@@ -352,7 +350,7 @@ public class SokletProcessorTests {
 
 		assertThat(compilation).failed();
 		assertThat(compilation)
-				.hadErrorContaining("Resource Method path parameter {cssPath*} not bound to a @PathParameter argument")
+				.hadErrorContaining("No placeholder {other} present in resource path declaration")
 				.inFile(src);
 	}
 

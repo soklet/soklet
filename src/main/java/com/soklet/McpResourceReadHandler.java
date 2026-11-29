@@ -41,6 +41,9 @@ import javax.annotation.concurrent.ThreadSafe;
  * declared multi-round-trip result. Implementations must be safe for
  * concurrent invocation.
  *
+ * <p>A handler may return {@link McpProtocolErrorResult#fromError(McpJsonRpcError)}
+ * to report an intentional client-visible protocol error.
+ *
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  */
 @ThreadSafe

@@ -24,8 +24,6 @@ import org.junit.jupiter.api.Timeout;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.lang.reflect.Modifier;
-import java.net.InetAddress;
-import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -187,14 +185,14 @@ class HttpStreamGracefulShutdownTests {
 		final int port;
 		final Soklet soklet;
 		Fixture() throws Exception {
-			try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) { this.port = socket.getLocalPort(); }
-			this.soklet = Soklet.run(SokletConfig.withHttpServer(HttpServer.withPort(this.port).host("127.0.0.1")
-					.streamingResponseTimeout(Duration.ofSeconds(10)).build()).resourceMethodResolver(resolver()).instanceProvider(provider(this.resource))
+			HttpServer server = HttpServer.withPort(0).host("127.0.0.1").streamingResponseTimeout(Duration.ofSeconds(10)).build();
+			this.soklet = Soklet.run(SokletConfig.withHttpServer(server).resourceMethodResolver(resolver()).instanceProvider(provider(this.resource))
 					.lifecyclePolicy(policy()).lifecycleObserver(new LifecycleObserver() {
 						@Override public void didTerminateResponseStream(StreamingResponseHandle handle, StreamTermination termination) {
 							terminations.put(handle.getRequest().getResourcePath().getPath(), termination);
 						}
 					}).build());
+			this.port = server.getBoundAddress().orElseThrow().getPort();
 		}
 		@Override public void close() { this.resource.cleanupRequested.set(true); this.resource.releaseFinite.countDown(); com.soklet.SokletTestScope.close(this.soklet); }
 	}

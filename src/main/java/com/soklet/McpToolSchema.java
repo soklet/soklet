@@ -26,14 +26,12 @@ import static java.util.Objects.requireNonNull;
 /**
  * Immutable schema compiled under Soklet MCP Tool Schema Profile 1.
  *
- * <p>Instances expose derived, fixed, and application-authored input schemas
- * for inspection, but applications cannot construct or replace this type
- * directly. Programmatic tool registrations may provide an authored Profile 1
- * object-root input document through
- * {@link McpToolRegistration.ArgumentTypeStage#inputSchema(McpJsonObject)};
- * output schemas remain derived. Profile 1 is a closed generation and
- * validation profile based on JSON Schema Draft 2020-12, not a complete Draft
- * 2020-12 implementation.</p>
+ * <p>Instances expose the input and output schemas used by a tool.
+ * Programmatic registrations may supply an authored object-root input schema
+ * through {@link McpToolRegistration.ArgumentTypeStage#inputSchema(McpJsonObject)}
+ * or both documents through
+ * {@link McpToolRegistration.ArgumentTypeStage#inputAndOutputSchemas(McpJsonObject, McpJsonObject)}.
+ * Profile 1 implements a closed subset of JSON Schema Draft 2020-12.</p>
  *
  * <p>Evaluation has independent resource bounds, including one million
  * operations and 128 active evaluation calls. A value within the JSON byte,

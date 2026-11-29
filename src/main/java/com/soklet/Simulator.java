@@ -71,8 +71,9 @@ import java.util.function.Consumer;
  *     // Single-shot latch; we'll wait until a Server-Sent Event comes through
  *     CountDownLatch eventReceivedLatch = new CountDownLatch(1);
  *
- *     // The Simulator provides 3 logical outcomes for SSE connections:
+ *     // The simulator returns one of four SSE outcomes.
  *     // * Accepted Handshake (connection stays open)
+ *     // * Terminated during establishment (accepted HTTP response, stream already terminated)
  *     // * Rejected Handshake (explicit rejection, connection closed)
  *     // * Request Failed (implicit rejection, e.g. uncaught exception, connection closed)
  *     switch (eventSourceResult) {
@@ -88,6 +89,9 @@ import java.util.function.Consumer;
  *           // ... not shown
  *         }).start();
  *       }
+ *
+ *       case TerminatedDuringEstablishment ended ->
+ *         Assertions.fail("SSE terminated during establishment: " + ended.getStreamTermination().getReason());
  *
  *       // Explicit handshake rejection
  *       case HandshakeRejected handshakeRejected ->
@@ -219,7 +223,8 @@ public interface Simulator {
 	HttpRequestResult performHttpRequest(@NonNull Request request);
 
 	/**
-	 * Given a request that would normally be handled by your {@link SseServer} (that is, for a <em>Resource Method</em> decorated with the {@link com.soklet.annotation.SseEventSource} annotation), process it and return response data ({@link com.soklet.SseRequestResult.HandshakeAccepted}, {@link com.soklet.SseRequestResult.HandshakeRejected}, or {@link com.soklet.SseRequestResult.RequestFailed});
+	 * Processes a request to an {@link com.soklet.annotation.SseEventSource}-annotated method and
+	 * returns the simulated handshake outcome.
 	 * <p>
 	 * To make requests that would normally be handled by your {@link HttpServer}, use {@link #performHttpRequest(Request)}.
 	 * <p>
@@ -250,14 +255,14 @@ public interface Simulator {
 	 * beyond that allowance are omitted with a log event. No socket-write callbacks or wire metrics are simulated.
 	 *
 	 * @param request the Server-Sent Event HTTP request to process
-	 * @return the handshake result. When application cancellation wins during establishment, returns
-	 *         an already closed {@link SseRequestResult.HandshakeAccepted} with its accepted response.
-	 *         Subsequent initializer failures do not replace that outcome.
-	 * @throws IllegalStateException if an initializer's checked failure, queue overflow, or shutdown
-	 *         prevents activation. Unless application cancellation won, an initializer's unchecked
-	 *         exception or error propagates unchanged,
-	 *         including after shutdown or queue overflow. An independent failure after termination
-	 *         can also be logged as {@link LogEventType#SSE_SERVER_INTERNAL_ERROR}.
+	 * @return the handshake result. Backpressure or server shutdown during establishment returns
+	 *         {@link SseRequestResult.TerminatedDuringEstablishment} with the accepted HTTP response
+	 *         and the original stream termination. Application cancellation during establishment returns
+	 *         an already closed {@link SseRequestResult.HandshakeAccepted}.
+	 * @throws IllegalStateException if an initializer throws an independent checked exception.
+	 *         Independent unchecked exceptions and errors propagate unchanged, including after shutdown
+	 *         or queue overflow. When application cancellation wins, subsequent initializer failures
+	 *         can be logged as {@link LogEventType#SSE_SERVER_INTERNAL_ERROR} and the accepted result is retained.
 	 */
 	@NonNull
 	SseRequestResult performSseRequest(@NonNull Request request);

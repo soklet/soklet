@@ -20,7 +20,7 @@ explicitly:
   <dependency>
     <groupId>com.soklet</groupId>
     <artifactId>soklet</artifactId>
-    <version>4.0.0</version>
+    <version>4.1.0</version>
   </dependency>
 </dependencies>
 
@@ -36,7 +36,7 @@ explicitly:
           <path>
             <groupId>com.soklet</groupId>
             <artifactId>soklet</artifactId>
-            <version>4.0.0</version>
+            <version>4.1.0</version>
           </path>
         </annotationProcessorPaths>
         <annotationProcessors>
@@ -68,8 +68,8 @@ repositories {
 }
 
 dependencies {
-  implementation 'com.soklet:soklet:4.0.0'
-  annotationProcessor 'com.soklet:soklet:4.0.0'
+  implementation 'com.soklet:soklet:4.1.0'
+  annotationProcessor 'com.soklet:soklet:4.1.0'
 }
 
 tasks.withType(JavaCompile).configureEach {
@@ -78,7 +78,7 @@ tasks.withType(JavaCompile).configureEach {
 ```
 
 Gradle does not discover processors from the implementation classpath. Add
-`testAnnotationProcessor 'com.soklet:soklet:4.0.0'` if test sources also declare
+`testAnnotationProcessor 'com.soklet:soklet:4.1.0'` if test sources also declare
 annotated endpoints. Explicit processor selection also makes the Maven recipe
 work on JDK 23+, which does not enable processing from a dependency alone.
 
@@ -141,8 +141,8 @@ Java declaration and both are validated. Programmatic registrations may
 start with `McpToolRegistration.withName(name, protocolVersions)` and configure
 an authored Profile 1 object-root input document when Java derivation cannot
 express the required constraints. The handler then receives the validated
-immutable `McpJsonObject`. Applications cannot replace annotation-derived
-schemas, construct `McpToolSchema` directly, or author output schemas.
+immutable `McpJsonObject`. Use `inputAndOutputSchemas(input, output)` when
+the handler also returns JSON under an authored output contract.
 The endpoint and tool name their exact protocol revision; there is no implicit
 "current" or "latest" version.
 
@@ -180,7 +180,7 @@ Then run:
 
 ```sh
 mvn -B -ntp clean package
-java -cp target/classes:$HOME/.m2/repository/com/soklet/soklet/4.0.0/soklet-4.0.0.jar \
+java -cp target/classes:$HOME/.m2/repository/com/soklet/soklet/4.1.0/soklet-4.1.0.jar \
   example.CatalogMcpApp
 ```
 

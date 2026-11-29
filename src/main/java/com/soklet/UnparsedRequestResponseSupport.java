@@ -28,7 +28,6 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
@@ -40,7 +39,6 @@ import java.util.function.Supplier;
 
 import static com.soklet.internal.ObjectIdentity.sameInstance;
 import static com.soklet.Utilities.emptyByteArray;
-import static com.soklet.Utilities.trimAggressivelyToEmpty;
 import static java.lang.String.format;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
@@ -211,6 +209,8 @@ final class UnparsedRequestResponseSupport {
 					"HTTP status %d must not include an unparsed-request response body.",
 					statusCode));
 
+		Set<String> transportOwned = Utilities.closingResponseTransportHeaders(marshaledResponse);
+		String connection = Utilities.closingResponseConnection(statusCode);
 		byte[] body = unparsedRequestResponseBody(marshaledResponse);
 		String reasonPhrase = StatusCode.fromStatusCode(statusCode)
 				.map(StatusCode::getReasonPhrase).orElse("Unknown");
@@ -218,33 +218,17 @@ final class UnparsedRequestResponseSupport {
 				+ "HTTP/1.1".length() + 1L
 				+ Integer.toString(statusCode).length() + 1L
 				+ reasonPhrase.length() + 2L
-				+ serializedHeaderSize("Connection", "close") + 2L;
+				+ serializedHeaderSize("Connection", connection) + 2L;
 		if (!statusMustNotIncludeBody(statusCode))
 			serializedSize += serializedHeaderSize("Content-Length",
 					Integer.toString(body.length));
 		ensureUnparsedResponseSize(serializedSize);
 
-		Set<String> connectionNamedHeaders = new TreeSet<>(
-				String.CASE_INSENSITIVE_ORDER);
-		List<String> connectionValues = marshaledResponse.getHeaders()
-				.get("Connection");
-
-		if (connectionValues != null) {
-			for (String value : connectionValues) {
-				for (String token : value.split(",", -1)) {
-					String normalized = trimAggressivelyToEmpty(token);
-					if (!normalized.isEmpty())
-						connectionNamedHeaders.add(normalized);
-				}
-			}
-		}
-
 		List<Header> headers = new ArrayList<>();
 		for (Map.Entry<String, List<String>> entry :
 				marshaledResponse.getHeaders().entrySet()) {
 			String name = entry.getKey();
-			if (unparsedResponseHeaderIsTransportOwned(name)
-					|| connectionNamedHeaders.contains(name))
+			if (transportOwned.contains(name.toLowerCase(ENGLISH)))
 				continue;
 
 			for (String value : entry.getValue()) {
@@ -256,7 +240,7 @@ final class UnparsedRequestResponseSupport {
 
 		List<ResponseCookie> cookies = marshaledResponse.getCookies();
 		List<ResponseCookie> sortedCookies = new ArrayList<>(cookies);
-		if (!connectionNamedHeaders.contains("Set-Cookie")) {
+		if (!transportOwned.contains("set-cookie")) {
 			for (ResponseCookie cookie : sortedCookies) {
 				String value = cookie.toSetCookieHeaderRepresentation();
 				serializedSize += serializedHeaderSize("Set-Cookie", value);
@@ -270,7 +254,7 @@ final class UnparsedRequestResponseSupport {
 		MicrohttpResponse response = new MicrohttpResponse(statusCode,
 				reasonPhrase, headers, body);
 		List<Header> transportHeaders = new ArrayList<>();
-		transportHeaders.add(new Header("Connection", "close"));
+		transportHeaders.add(new Header("Connection", connection));
 		if (!statusMustNotIncludeBody(statusCode))
 			transportHeaders.add(new Header("Content-Length",
 					Integer.toString(body.length)));
@@ -316,16 +300,6 @@ final class UnparsedRequestResponseSupport {
 		throw new IllegalArgumentException(format(
 				"Unsupported unparsed-request response body type: %s",
 				body.getClass().getName()));
-	}
-
-	private static boolean unparsedResponseHeaderIsTransportOwned(
-			@NonNull String name) {
-		return switch (requireNonNull(name).toLowerCase(ENGLISH)) {
-			case "connection", "content-length", "keep-alive",
-					"proxy-connection", "te", "trailer", "transfer-encoding",
-					"upgrade" -> true;
-			default -> false;
-		};
 	}
 
 	private static boolean statusMustNotIncludeBody(int statusCode) {

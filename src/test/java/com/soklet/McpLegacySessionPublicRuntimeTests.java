@@ -27,6 +27,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -597,6 +598,48 @@ class McpLegacySessionPublicRuntimeTests {
 	}
 
 	@Test
+	void novemberAppsNegotiationProjectsEachSessionsCatalogAndUiResources() throws Exception {
+		McpProtocolVersion version = McpProtocolVersion.V2025_11_25;
+		Set<McpProtocolVersion> versions = Set.of(version);
+		URI uri = URI.create("ui://catalog/view");
+		String mime = "text/html;profile=mcp-app";
+		McpToolRegistration<?> catalog = McpToolRegistration.withName("catalog", versions).jsonObjectArguments()
+				.handler(QUIET).appToolMetadata(McpAppToolMetadata.withProtocolVersions(versions).resourceUri(uri).build()).build();
+		McpToolRegistration<?> refresh = McpToolRegistration.withName("refresh", versions).jsonObjectArguments()
+				.handler(QUIET).appToolMetadata(McpAppToolMetadata.withProtocolVersions(versions)
+						.visibility(Set.of(McpAppToolMetadata.Visibility.APP)).build()).build();
+		McpResourceRegistration view = McpResourceRegistration.withUriAndName(uri, "view", versions)
+				.handler((context, resource, features) -> McpCompleteResult.fromResourceOutput(McpResourceOutput.fromContent(
+						McpTextResourceContents.withUriAndText(uri, "<p>Catalog</p>").mimeType(mime)
+								.appResourceMetadata(McpAppResourceMetadata.builder().prefersBorder(true).build()).build())))
+				.mimeType(mime).build();
+		Fixture fixture = new Fixture(QUIET, builder -> builder, builder -> {}, endpoint ->
+				endpoint.toolRegistrations(List.of(catalog, refresh)).resourceRegistrations(List.of(view)));
+		Soklet.run(fixture.config, () -> {
+			Response apps = fixture.initialize(version, "alice", null,
+					"{\"extensions\":{\"io.modelcontextprotocol/ui\":{\"mimeTypes\":[\"" + mime + "\"]}}}", "host");
+			Response ordinary = fixture.initialize(version, "alice", null, "{}", "ordinary");
+			String appId = sessionId(apps);
+			String ordinaryId = sessionId(ordinary);
+			assertTrue(apps.body().contains("io.modelcontextprotocol/ui"), apps.body());
+			assertFalse(ordinary.body().contains("io.modelcontextprotocol/ui"), ordinary.body());
+			for (String id : List.of(appId, ordinaryId)) {
+				Response tools = fixture.post("/mcp", version, "tools/list", "", "1", id, "alice", List.of());
+				assertTrue(tools.body().contains("\"name\":\"catalog\""), tools.body());
+				assertEquals(id.equals(appId), tools.body().contains(uri.toString()), tools.body());
+				assertEquals(id.equals(appId), tools.body().contains("\"name\":\"refresh\""), tools.body());
+				Response call = fixture.post("/mcp", version, "tools/call", "\"name\":\"refresh\",\"arguments\":{}", "2", id, "alice", List.of());
+				assertTrue(call.body().contains(id.equals(appId) ? "\"text\":\"ok\"" : "\"code\":-32602"), call.body());
+			}
+			Response resources = fixture.post("/mcp", version, "resources/list", "", "3", appId, "alice", List.of());
+			assertTrue(resources.body().contains(uri.toString()), resources.body());
+			Response read = fixture.post("/mcp", version, "resources/read", "\"uri\":\"" + uri + "\"", "4", appId, "alice", List.of());
+			assertTrue(read.body().contains("<p>Catalog</p>"), read.body());
+			assertTrue(read.body().contains("\"prefersBorder\":true"), read.body());
+		});
+	}
+
+	@Test
 	void initializationPublishesAUsableIdBeforeAcknowledgementAndKeepsMetadataSeparate() throws Exception {
 		List<McpRequestContext> contexts = new CopyOnWriteArrayList<>();
 		Fixture fixture = new Fixture((requestContext, toolArguments, invocationFeatures) -> {
@@ -962,11 +1005,18 @@ class McpLegacySessionPublicRuntimeTests {
 
 		Fixture(McpToolHandler<McpJsonObject> handler, UnaryOperator<McpSessionConfig.Builder> configureSessions,
 				Consumer<McpServer.Builder> configureServer) throws Exception {
+			this(handler, configureSessions, configureServer, endpoint -> {});
+		}
+
+		Fixture(McpToolHandler<McpJsonObject> handler, UnaryOperator<McpSessionConfig.Builder> configureSessions,
+				Consumer<McpServer.Builder> configureServer, Consumer<McpEndpoint.Builder> configureEndpoint) throws Exception {
 			McpToolRegistration<McpJsonObject> tool = McpToolRegistration.withName("work", ALL)
 					.jsonObjectArguments().handler(handler).build();
 			McpImplementation implementation = McpImplementation.withNameAndVersion("session-test", "1").build();
-			McpEndpoint main = McpEndpoint.withPath("/mcp", implementation, ALL)
-					.sessionProtocolVersions(Set.copyOf(LEGACY)).toolRegistrations(List.of(tool)).build();
+			McpEndpoint.Builder mainBuilder = McpEndpoint.withPath("/mcp", implementation, ALL)
+					.sessionProtocolVersions(Set.copyOf(LEGACY)).toolRegistrations(List.of(tool));
+			configureEndpoint.accept(mainBuilder);
+			McpEndpoint main = mainBuilder.build();
 			McpEndpoint other = McpEndpoint.withPath("/other", implementation, ALL)
 					.sessionProtocolVersions(Set.copyOf(LEGACY)).toolRegistrations(List.of(tool)).build();
 			McpEndpoint stateless = McpEndpoint.withPath("/stateless", implementation, ALL)

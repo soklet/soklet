@@ -50,7 +50,7 @@ class HeaderLocaleTests {
 	private static final String REJECTION_BODY = "denied-\u2603";
 	private static final byte[] REJECTION_BYTES = REJECTION_BODY.getBytes(StandardCharsets.UTF_8);
 	private static final Instant FILE_MODIFIED = Instant.ofEpochSecond(1_757_800_000L);
-	private static final String FILE_ENTITY_TAG = "W/\"mtime-1757800000-size-6\"";
+	private static final String FILE_ENTITY_TAG = "W/\"mtime-1757800000-0-size-6\"";
 
 	@Test
 	@Timeout(150)

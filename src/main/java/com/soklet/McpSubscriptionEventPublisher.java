@@ -53,9 +53,13 @@ public interface McpSubscriptionEventPublisher {
 	 * The publisher reaches only listeners registered with that instance in the
 	 * current process and invokes them synchronously on the publishing thread.
 	 * Closing a registration does not wait for a delivery already selected or
-	 * in flight. If a listener throws a runtime exception, all other current
-	 * listeners are still attempted before the first exception is rethrown with
-	 * later exceptions suppressed.
+	 * in flight. If a listener throws an exception, delivery continues to the other
+	 * listeners. A single runtime exception propagates directly. A single checked
+	 * exception is wrapped in an {@link IllegalStateException}. For multiple
+	 * exceptions, each publication throws a fresh {@link IllegalStateException}
+	 * with the first as its cause and the others suppressed in delivery order.
+	 * An {@link InterruptedException} restores the publishing thread's interrupt status.
+	 * Errors propagate immediately.
 	 *
 	 * @return in-memory event publisher
 	 */

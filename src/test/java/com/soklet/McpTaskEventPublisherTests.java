@@ -19,6 +19,7 @@ package com.soklet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -62,26 +63,91 @@ public class McpTaskEventPublisherTests {
 	}
 
 	@Test
-	public void inMemoryPublisherAttemptsEveryListenerBeforeRethrowingFailure() {
+	public void multipleFailuresAreIsolatedToOnePublication() {
 		McpTaskEventPublisher publisher =
 				McpTaskEventPublisher.fromInMemoryDefaults();
 		RuntimeException firstFailure = new IllegalStateException("first");
-		RuntimeException secondFailure = new IllegalArgumentException("second");
 		List<String> delivered = new ArrayList<>();
 		publisher.subscribe(taskId -> {
 			throw firstFailure;
 		});
 		publisher.subscribe(delivered::add);
+		Assertions.assertSame(firstFailure, Assertions.assertThrows(RuntimeException.class,
+				() -> publisher.publishTaskChanged("task-one")));
+		List<Throwable> laterFailures = new ArrayList<>();
 		publisher.subscribe(taskId -> {
-			throw secondFailure;
+			RuntimeException failure = new IllegalArgumentException(taskId);
+			laterFailures.add(failure);
+			throw failure;
 		});
+		var first = Assertions.assertThrows(IllegalStateException.class,
+				() -> publisher.publishTaskChanged("task-two"));
+		var second = Assertions.assertThrows(IllegalStateException.class,
+				() -> publisher.publishTaskChanged("task-three"));
+		Assertions.assertNotSame(first, second);
+		Assertions.assertSame(firstFailure, first.getCause());
+		Assertions.assertSame(firstFailure, second.getCause());
+		Assertions.assertArrayEquals(new Throwable[]{laterFailures.get(0)}, first.getSuppressed());
+		Assertions.assertArrayEquals(new Throwable[]{laterFailures.get(1)}, second.getSuppressed());
+		Assertions.assertEquals(0, firstFailure.getSuppressed().length);
+		Assertions.assertEquals(List.of("task-one", "task-two", "task-three"), delivered);
+	}
 
-		RuntimeException thrown = Assertions.assertThrows(RuntimeException.class,
-				() -> publisher.publishTaskChanged("task-one"));
-		Assertions.assertSame(firstFailure, thrown);
-		Assertions.assertArrayEquals(new Throwable[]{secondFailure},
-				thrown.getSuppressed());
-		Assertions.assertEquals(List.of("task-one"), delivered);
+	@Test
+	public void checkedListenerFailuresPreserveBroadcastAndCommittedWorkerState() {
+		McpInMemoryTaskManager manager = McpTaskManager.fromInMemoryDefaults();
+		McpTaskEventPublisher tasks = manager.getTaskEventPublisher().orElseThrow();
+		InterruptedException interrupted = new InterruptedException();
+		List<String> delivered = new ArrayList<>();
+		tasks.subscribe(taskId -> throwChecked(interrupted));
+		tasks.subscribe(taskId -> {
+			// A second listener may consume thread interruptions during its work.
+			Thread.interrupted();
+			delivered.add(taskId);
+		});
+		try {
+			RuntimeException thrown = Assertions.assertThrows(IllegalStateException.class,
+					() -> tasks.publishTaskChanged("changed"));
+			Assertions.assertSame(interrupted, thrown.getCause());
+			Assertions.assertTrue(Thread.interrupted());
+			McpTask task = manager.createTask(McpInMemoryTaskManagerTests.control("/one", "owner", "origin"));
+			Assertions.assertTrue(Thread.interrupted());
+			McpTaskTransitionResult result = manager.completeTask(task.getTaskId(),
+					McpCompleteResult.fromToolText("done"), null);
+			Assertions.assertTrue(Thread.interrupted());
+			Assertions.assertSame(McpInMemoryTaskManagerTests.assertApplied(result),
+					manager.findTask(task.getTaskId()).orElseThrow());
+			Assertions.assertEquals(List.of("changed", task.getTaskId(), task.getTaskId()), delivered);
+		} finally {
+			Thread.interrupted();
+		}
+	}
+
+	@Test
+	public void subscriptionPublisherContinuesAfterCheckedFailureAndPropagatesErrors() {
+		McpSubscriptionEventPublisher publisher = McpSubscriptionEventPublisher.fromInMemoryDefaults();
+		IOException checked = new IOException();
+		List<McpSubscriptionEvent> delivered = new ArrayList<>();
+		publisher.subscribe(event -> throwChecked(checked));
+		publisher.subscribe(delivered::add);
+		McpSubscriptionEvent event = McpSubscriptionEvent.toolsListChanged();
+		Assertions.assertSame(checked, Assertions.assertThrows(IllegalStateException.class,
+				() -> publisher.publish(event)).getCause());
+		Assertions.assertEquals(List.of(event), delivered);
+		RuntimeException runtimeFailure = new IllegalStateException();
+		publisher.subscribe(ignored -> { throw runtimeFailure; });
+		var multiple = Assertions.assertThrows(IllegalStateException.class, () -> publisher.publish(event));
+		Assertions.assertSame(checked, multiple.getCause());
+		Assertions.assertArrayEquals(new Throwable[]{runtimeFailure}, multiple.getSuppressed());
+		Assertions.assertEquals(0, checked.getSuppressed().length);
+		LinkageError fatal = new LinkageError();
+		publisher.subscribe(ignored -> { throw fatal; });
+		Assertions.assertSame(fatal, Assertions.assertThrows(LinkageError.class, () -> publisher.publish(event)));
+	}
+
+	@SuppressWarnings("unchecked")
+	private static <T extends Throwable> void throwChecked(Throwable failure) throws T {
+		throw (T) failure;
 	}
 
 	@Test

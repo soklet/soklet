@@ -16,20 +16,19 @@
 
 package com.soklet.converter;
 
+import com.soklet.internal.util.GenericTypes;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import javax.annotation.concurrent.ThreadSafe;
-import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.lang.reflect.Type;
 import java.lang.reflect.TypeVariable;
 import java.util.AbstractMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -41,7 +40,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 @ThreadSafe
 public class AbstractValueConverterTests {
 	@Test
-	public void semanticTypeVariableFixedPointDoesNotRequireReferenceIdentity() throws Exception {
+	public void semanticTypeVariableFixedPointDoesNotRequireReferenceIdentity() {
 		TypeVariable<?> variable = equalVariableCopy(GenericListConverter.class.getTypeParameters()[0]);
 		TypeVariable<?> equalCopy = equalVariableCopy(variable);
 		Assertions.assertNotSame(variable, equalCopy);
@@ -64,9 +63,7 @@ public class AbstractValueConverterTests {
 				return Set.of(Map.entry(variable, equalCopy));
 			}
 		};
-		Method resolve = AbstractValueConverter.class.getDeclaredMethod("resolve", Type.class, Map.class);
-		resolve.setAccessible(true);
-		Assertions.assertSame(variable, resolve.invoke(null, variable, substitutions));
+		Assertions.assertSame(variable, GenericTypes.resolve(variable, substitutions));
 		Assertions.assertEquals(1, lookups.get());
 	}
 
@@ -138,6 +135,27 @@ public class AbstractValueConverterTests {
 	}
 
 	@Test
+	public void explicitSourceTypeWorksWithAnErasedSourceParameter() {
+		class ToText<F> extends AbstractValueConverter<F, String> {
+			ToText(Class<F> source) {
+				super(source);
+			}
+
+			@Override
+			public @NonNull ValueConversionResult<String> performConversion(@Nullable F from) {
+				return from == null ? ValueConversionResult.empty() : ValueConversionResult.converted(from.toString());
+			}
+		}
+
+		var converter = new ToText<>(Integer.class);
+		Assertions.assertEquals(Integer.class, converter.getFromType());
+		Assertions.assertEquals(String.class, converter.getToType());
+		var registry = ValueConverterRegistry.fromBlankSlateSupplementedBy(Set.of(converter));
+		Assertions.assertEquals(ValueConversionResult.converted("42"),
+				registry.get(Integer.class, String.class).orElseThrow().convert(42));
+	}
+
+	@Test
 	public void unresolvedTypeNamesTheConverterClassWithoutRenderingIt() {
 		IllegalStateException exception = Assertions.assertThrows(
 				IllegalStateException.class,
@@ -155,14 +173,21 @@ public class AbstractValueConverterTests {
 	}
 
 	@Test
-	public void conversionFailureMessageDoesNotRenderTheInputValue() {
-		ValueConversionException exception = Assertions.assertThrows(
-				ValueConversionException.class,
-				() -> new FailingConverter().convert("secret-input"));
+	public void conversionResultsRequireAValueOrAnExplicitReason() {
+		Assertions.assertThrows(NullPointerException.class, () -> ValueConversionResult.converted(null));
+		Assertions.assertThrows(NullPointerException.class, () -> ValueConversionResult.invalid(null));
+		Assertions.assertThrows(IllegalArgumentException.class, () -> ValueConversionResult.invalid("  "));
+		var rejected = ValueConversionResult.invalid("Expected a token.");
+		Assertions.assertEquals("Expected a token.", rejected.getReason());
+		Assertions.assertInstanceOf(ValueConversionResult.Empty.class, ValueConversionResult.empty());
+		Assertions.assertEquals("value", ValueConversionResult.converted("value").getValue());
+	}
 
-		Assertions.assertFalse(exception.getMessage().contains("secret-input"));
-		Assertions.assertEquals("secret-input",
-				exception.getFromValue().orElseThrow());
+	@Test
+	public void unexpectedImplementationFailurePropagates() {
+		IllegalStateException failure = Assertions.assertThrows(IllegalStateException.class,
+				() -> new FailingConverter().convert("secret-input"));
+		Assertions.assertEquals("conversion failed", failure.getMessage());
 	}
 
 	private interface Marker {
@@ -175,8 +200,8 @@ public class AbstractValueConverterTests {
 			extends FromStringValueConverter<Token> implements Marker {
 		@Override
 		@NonNull
-		public Optional<@NonNull Token> performConversion(@Nullable String from) {
-			return Optional.ofNullable(from).map(Token::new);
+		public ValueConversionResult<@NonNull Token> performConversion(@Nullable String from) {
+			return from == null ? ValueConversionResult.empty() : ValueConversionResult.converted(new Token(from));
 		}
 	}
 
@@ -184,8 +209,8 @@ public class AbstractValueConverterTests {
 			extends FromStringValueConverter<Token> {
 		@Override
 		@NonNull
-		public Optional<@NonNull Token> performConversion(@Nullable String from) {
-			return Optional.ofNullable(from).map(Token::new);
+		public ValueConversionResult<@NonNull Token> performConversion(@Nullable String from) {
+			return from == null ? ValueConversionResult.empty() : ValueConversionResult.converted(new Token(from));
 		}
 	}
 
@@ -196,8 +221,8 @@ public class AbstractValueConverterTests {
 			extends FromStringValueConverter<List<T>> {
 		@Override
 		@NonNull
-		public Optional<@NonNull List<T>> performConversion(@Nullable String from) {
-			return Optional.empty();
+		public ValueConversionResult<@NonNull List<T>> performConversion(@Nullable String from) {
+			return ValueConversionResult.empty();
 		}
 	}
 
@@ -209,8 +234,8 @@ public class AbstractValueConverterTests {
 			extends FromStringValueConverter<T[]> {
 		@Override
 		@NonNull
-		public Optional<T @NonNull []> performConversion(@Nullable String from) {
-			return Optional.empty();
+		public ValueConversionResult<T @NonNull []> performConversion(@Nullable String from) {
+			return ValueConversionResult.empty();
 		}
 	}
 
@@ -222,9 +247,9 @@ public class AbstractValueConverterTests {
 			extends FromStringValueConverter<List<? extends T>> {
 		@Override
 		@NonNull
-		public Optional<@NonNull List<? extends T>> performConversion(
+		public ValueConversionResult<@NonNull List<? extends T>> performConversion(
 				@Nullable String from) {
-			return Optional.empty();
+			return ValueConversionResult.empty();
 		}
 	}
 
@@ -236,9 +261,8 @@ public class AbstractValueConverterTests {
 			extends AbstractValueConverter<Long, Token> implements Marker {
 		@Override
 		@NonNull
-		public Optional<@NonNull Token> performConversion(@Nullable Long from) {
-			return Optional.ofNullable(from)
-					.map(value -> new Token(value.toString()));
+		public ValueConversionResult<@NonNull Token> performConversion(@Nullable Long from) {
+			return from == null ? ValueConversionResult.empty() : ValueConversionResult.converted(new Token(from.toString()));
 		}
 	}
 
@@ -246,8 +270,8 @@ public class AbstractValueConverterTests {
 			extends FromStringValueConverter<T> {
 		@Override
 		@NonNull
-		public Optional<@NonNull T> performConversion(@Nullable String from) {
-			return Optional.empty();
+		public ValueConversionResult<@NonNull T> performConversion(@Nullable String from) {
+			return ValueConversionResult.empty();
 		}
 	}
 
@@ -255,9 +279,9 @@ public class AbstractValueConverterTests {
 			extends FromStringValueConverter<List<? extends T>> {
 		@Override
 		@NonNull
-		public Optional<@NonNull List<? extends T>> performConversion(
+		public ValueConversionResult<@NonNull List<? extends T>> performConversion(
 				@Nullable String from) {
-			return Optional.empty();
+			return ValueConversionResult.empty();
 		}
 	}
 
@@ -265,7 +289,7 @@ public class AbstractValueConverterTests {
 			extends FromStringValueConverter<Token> {
 		@Override
 		@NonNull
-		public Optional<@NonNull Token> performConversion(@Nullable String from) {
+		public ValueConversionResult<@NonNull Token> performConversion(@Nullable String from) {
 			throw new IllegalStateException("conversion failed");
 		}
 	}

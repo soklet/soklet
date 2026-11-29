@@ -4,7 +4,6 @@ import com.soklet.annotation.GET;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -23,15 +22,15 @@ import static org.junit.jupiter.api.Assertions.*;
 class DecoratedHttpQueuedAdmissionTests {
 	@Test
 	void transparentDecoratorCanRedispatchACopyWhileAdmissionIsOpen() throws Exception {
-		int port;
-		try (ServerSocket reserved = new ServerSocket(0)) { port = reserved.getLocalPort(); }
 		Resource resource = new Resource();
-		Decorator decorator = new Decorator(HttpServer.withPort(port).host("127.0.0.1").build(), false);
+		HttpServer delegate = HttpServer.withPort(0).host("127.0.0.1").build();
+		Decorator decorator = new Decorator(delegate, false);
 		SokletConfig config = SokletConfig.withHttpServer(decorator)
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(Resource.class)))
 				.instanceProvider(new InstanceProvider() { @Override public <T> T provide(Class<T> type) { return type.cast(resource); } })
 				.lifecycleObserver(new LifecycleObserver() { @Override public void didReceiveLogEvent(LogEvent event) {} }).build();
 		ShutdownResult result = Soklet.run(config, () -> {
+			int port = delegate.getBoundAddress().orElseThrow().getPort();
 			try (Socket socket = open(port, "/fallback")) {
 				String response = read(socket);
 				assertTrue(response.startsWith("HTTP/1.1 200"), response);
@@ -48,8 +47,6 @@ class DecoratedHttpQueuedAdmissionTests {
 	void terminationOwningDecoratorPreservesQueuedAdmissionAcrossQuiesce() throws Exception { assertQueuedAdmission(true); }
 
 	private static void assertQueuedAdmission(boolean owning) throws Exception {
-		int port;
-		try (ServerSocket reserved = new ServerSocket(0)) { port = reserved.getLocalPort(); }
 		CountDownLatch queued = new CountDownLatch(1);
 		CountDownLatch quiesced = new CountDownLatch(1);
 		ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
@@ -62,7 +59,7 @@ class DecoratedHttpQueuedAdmissionTests {
 			@Override public void shutdown() { super.shutdown(); quiesced.countDown(); }
 		};
 		Resource resource = new Resource();
-		HttpServer delegate = HttpServer.withPort(port).host("127.0.0.1").concurrency(1)
+		HttpServer delegate = HttpServer.withPort(0).host("127.0.0.1").concurrency(1)
 				.requestHandlerTimeout(Duration.ofSeconds(8)).requestHandlerExecutorServiceSupplier(() -> executor).build();
 		Decorator decorator = new Decorator(delegate, owning);
 		SokletConfig config = SokletConfig.withHttpServer(decorator)
@@ -78,6 +75,7 @@ class DecoratedHttpQueuedAdmissionTests {
 		try (SokletTestScope sokletScope = SokletTestScope.of(Soklet.fromConfig(config))) {
 			Soklet soklet = sokletScope.soklet();
 			soklet.start();
+			int port = delegate.getBoundAddress().orElseThrow().getPort();
 			try (Socket first = open(port, "/block")) {
 				assertTrue(resource.entered.await(2, TimeUnit.SECONDS));
 				try (Socket second = open(port, "/queued")) {

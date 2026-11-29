@@ -166,22 +166,20 @@ the durable startup ring to remove the former key, but do not release that
 freeze until live removal and convergence complete. This ordering prevents a
 restart from reintroducing the retired key while removal is in progress.
 
-On each node, call:
+Use the removal result to decide whether the node has completed this phase.
 
 ```java
-Boolean removed = control.removeVerificationKey(formerKeyId);
+boolean removalCompleteOnThisNode = switch (control.removeVerificationKey(formerKeyId)) {
+    case REMOVED, ABSENT -> true;
+    case IN_USE -> false;
+};
 ```
 
-Interpret the result exactly:
+- `REMOVED` means Soklet removed the verification-only key and cleared its owned live key bytes.
+- `ABSENT` means the ID was already absent. A retry is complete on that node.
+- `IN_USE` means a sealing reservation still holds the key. Keep it installed and retry on this node after the seal finishes or the stuck process is retired.
 
-- `true`: the verification-only key was removed and Soklet cleared its owned
-  live key bytes;
-- `false`: the ID was already absent, so the retry is complete on that node;
-- `McpProtectionKeyInUseException`: a sealing reservation under that key remains; leave
-  the key installed, let the seal complete or fail (or retire a stuck process),
-  and retry; or
-- `IllegalArgumentException`: the ID is active, indicating unexpected role
-  state; stop and reconcile rather than removing a different key.
+An active key ID raises `IllegalArgumentException`. Stop and reconcile the node's key roles before continuing.
 
 After removal completes everywhere, collect another snapshot and require the
 former ID to be absent and the remaining complete fingerprint to agree. Keep
@@ -255,7 +253,7 @@ removed directly; a trusted key must become active first.
 | Activation rejects unknown ID | Staging did not complete on that node | Stage and recompare before retrying |
 | Activation initialization fails | New sealer context was not published; old state remains active | Correct entropy/provider health, then retry or roll back fleet |
 | Snapshots or fingerprints differ | Nodes have different roles, IDs, or material | Stop progression; reconcile the complete ring |
-| Removal throws `McpProtectionKeyInUseException` | A seal under the target key is still reserved | Keep the key; let the seal finish/fail or retire a stuck process, then retry |
+| Removal returns `IN_USE` | A seal under the target key is still reserved | Keep the key and retry after the seal finishes or the stuck process is retired |
 | Removal says key is active | Node missed activation or reverted after restart | Reconcile live and durable role state |
 | Old state fails before planned removal | Key missing, wrong material, binding mismatch, expiry, or tampering | Treat as invalid state; inspect secret-free rollout evidence, not client bytes |
 | A restarted node shows old roles | Durable configuration lagged live rotation | Remove it from traffic, update configuration, and repeat convergence checks |

@@ -20,6 +20,7 @@ import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.ThreadSafe;
+import java.lang.reflect.Parameter;
 import java.util.List;
 
 /**
@@ -36,7 +37,9 @@ import java.util.List;
 public interface ResourceMethodParameterProvider {
 	/**
 	 * For the given {@code request} and {@code resourceMethod}, vends the list of parameters to use when invoking the
-	 * underlying Java method located at {@link ResourceMethod#getMethod()}.
+	 * underlying Java method located at {@link ResourceMethod#getMethod()}. Use
+	 * {@link ResourceMethod#getBindingMethod()} for parameter names and annotations and
+	 * {@link ResourceMethod#getBindingParameterType(Parameter)} for receiver-resolved generic types.
 	 * <p>
 	 * The size of the returned list of parameters must exactly match the number of parameters required by the Java method signature.
 	 *

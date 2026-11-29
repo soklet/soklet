@@ -328,9 +328,9 @@ public class McpSecurityControlsTests {
 		Assertions.assertEquals("rotated", rotatedSnapshot.getActiveKeyId());
 		Assertions.assertEquals(Set.of("active", "staged"),
 				rotatedSnapshot.getVerificationKeyIds());
-		Assertions.assertFalse(controls.removeVerificationKey("absent"));
-		Assertions.assertTrue(controls.removeVerificationKey("active"));
-		Assertions.assertFalse(controls.removeVerificationKey("active"));
+		Assertions.assertEquals(McpProtectionKeyringManager.RemovalResult.ABSENT, controls.removeVerificationKey("absent"));
+		Assertions.assertEquals(McpProtectionKeyringManager.RemovalResult.REMOVED, controls.removeVerificationKey("active"));
+		Assertions.assertEquals(McpProtectionKeyringManager.RemovalResult.ABSENT, controls.removeVerificationKey("active"));
 		assertRejectedWithoutProtectionChange(controls,
 				() -> controls.removeVerificationKey("rotated"));
 	}
@@ -491,7 +491,7 @@ public class McpSecurityControlsTests {
 				McpProtectionConfig.Builder.class.getMethod(
 						"maximumRequestStateRounds", Integer.class)
 						.getReturnType());
-		Assertions.assertEquals(Boolean.class, McpProtectionKeyringManager.class
+		Assertions.assertEquals(McpProtectionKeyringManager.RemovalResult.class, McpProtectionKeyringManager.class
 				.getMethod("removeVerificationKey", String.class).getReturnType());
 		Assertions.assertEquals(Boolean.class, McpTraceCorrelationKeyManager.class
 				.getMethod("isEnabled").getReturnType());
@@ -543,8 +543,6 @@ public class McpSecurityControlsTests {
 		Assertions.assertEquals("Request-state protection is unavailable.",
 				unavailable.getMessage());
 		Assertions.assertNull(unavailable.getCause());
-		Assertions.assertEquals("An MCP protection key is still in use.",
-				new McpProtectionKeyInUseException().getMessage());
 	}
 
 	@Test
@@ -907,14 +905,14 @@ public class McpSecurityControlsTests {
 			Assertions.assertEquals("second", keyId(newState));
 			Assertions.assertArrayEquals(new byte[]{2},
 					controls.openRequestState(context, newState));
-			Assertions.assertThrows(McpProtectionKeyInUseException.class,
-					() -> controls.removeVerificationKey("first"));
+			Assertions.assertEquals(McpProtectionKeyringManager.RemovalResult.IN_USE,
+					controls.removeVerificationKey("first"));
 			assertLive(formerMasterKey);
 			entropy.releaseNonce.countDown();
 			String oldState = oldSeal.get(5, TimeUnit.SECONDS);
 			Assertions.assertArrayEquals(new byte[]{1},
 					controls.openRequestState(context, oldState));
-			Assertions.assertTrue(controls.removeVerificationKey("first"));
+			Assertions.assertEquals(McpProtectionKeyringManager.RemovalResult.REMOVED, controls.removeVerificationKey("first"));
 			assertWiped(formerMasterKey);
 			assertInvalidState(() -> controls.openRequestState(context,
 					oldState));
@@ -954,7 +952,7 @@ public class McpSecurityControlsTests {
 				snapshot.getVerificationKeyIds());
 		Assertions.assertArrayEquals(new byte[]{1},
 				controls.openRequestState(context, firstState));
-		Assertions.assertTrue(controls.removeVerificationKey("first"));
+		Assertions.assertEquals(McpProtectionKeyringManager.RemovalResult.REMOVED, controls.removeVerificationKey("first"));
 		assertWiped(firstMasterKey);
 		assertLive(secondMasterKey);
 		Assertions.assertArrayEquals(bytesFrom(0), first.copyKeyMaterial());
@@ -1041,13 +1039,13 @@ public class McpSecurityControlsTests {
 		controls.rotateActiveKey(trace);
 		assertLive(activeServerCopy, verificationServerCopy, traceServerCopy);
 
-		Assertions.assertTrue(controls.removeVerificationKey("verification"));
+		Assertions.assertEquals(McpProtectionKeyringManager.RemovalResult.REMOVED, controls.removeVerificationKey("verification"));
 		assertWiped(verificationServerCopy);
 		controls.rotateActiveKey(traceKey("rotated-trace", 96));
 		assertWiped(traceServerCopy);
 		controls.rotateActiveKey(protectionKey("rotated-protection", 128));
 		assertLive(activeServerCopy);
-		Assertions.assertTrue(controls.removeVerificationKey("active"));
+		Assertions.assertEquals(McpProtectionKeyringManager.RemovalResult.REMOVED, controls.removeVerificationKey("active"));
 		assertWiped(activeServerCopy);
 
 		Assertions.assertArrayEquals(bytesFrom(0), active.copyKeyMaterial());

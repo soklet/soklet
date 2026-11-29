@@ -41,7 +41,7 @@ import static com.soklet.Utilities.trimAggressivelyToNull;
  * For example, the registry will automatically generate and cache off {@link ValueConverter} instances when a requested 'from' type is {@link String}
  * and the 'to' type is an {@link Enum} if no converter was previously specified (this is almost always the behavior you want).
  * Generated enum converters trim surrounding space-separator characters like the other default text converters;
- * blank input converts to {@link Optional#empty()}, and constant names remain case-sensitive.
+ * blank input converts to {@link ValueConversionResult#empty()}, and constant names remain case-sensitive.
  * Explicitly registered enum converters retain their own input handling.
  * <p>
  * The registry will also perform primitive mapping when locating {@link ValueConverter} instances.
@@ -274,18 +274,17 @@ public final class ValueConverterRegistry {
 				valueConverter = new ValueConverter<>() {
 					@Override
 					@NonNull
-					public Optional<T> convert(@Nullable Object from) throws ValueConversionException {
+					public ValueConversionResult<T> convert(@Nullable Object from) {
 						if (from == null)
-							return Optional.empty();
+							return ValueConversionResult.empty();
 						String value = trimAggressivelyToNull(from.toString());
 						if (value == null)
-							return Optional.empty();
+							return ValueConversionResult.empty();
 
 						try {
-							return Optional.ofNullable((T) Enum.valueOf(toClass, value));
-						} catch (Exception e) {
-							throw new ValueConversionException(format("Unable to convert value '%s' of type %s to an instance of %s",
-									from, getFromType(), getToType()), e, getFromType(), from, getToType());
+							return ValueConversionResult.converted((T) Enum.valueOf(toClass, value));
+						} catch (IllegalArgumentException ignored) {
+							return ValueConversionResult.invalid("Expected an exact enum constant name.");
 						}
 					}
 
@@ -341,8 +340,8 @@ public final class ValueConverterRegistry {
 
 		@NonNull
 		@Override
-		public Optional<T> performConversion(@Nullable T from) throws Exception {
-			return Optional.ofNullable(from);
+		public ValueConversionResult<T> performConversion(@Nullable T from) {
+			return from == null ? ValueConversionResult.empty() : ValueConversionResult.converted(from);
 		}
 	}
 

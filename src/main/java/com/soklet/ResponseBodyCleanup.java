@@ -35,13 +35,13 @@ final class ResponseBodyCleanup {
 		MarshaledResponse replacement;
 		try {
 			replacement = requireNonNull(transformation.apply(previous));
-		} catch (RuntimeException | Error failure) {
+		} catch (Throwable failure) {
 			discard(previous, null, failure);
 			throw failure;
 		}
 		try {
 			return retain(previous, replacement);
-		} catch (RuntimeException | Error failure) {
+		} catch (Throwable failure) {
 			discard(replacement, null, failure);
 			throw failure;
 		}

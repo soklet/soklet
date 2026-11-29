@@ -19,12 +19,11 @@ class DeepDiveProcessorRegressionTests {
 		Path source = temporary.resolve("Subclasses.java");
 		Files.writeString(source, """
 				import com.soklet.converter.*;
-				import java.util.Optional;
 				class Converter extends FromStringValueConverter<Integer> {
-				  public Optional<Integer> performConversion(String value) { return Optional.of(1); }
+				  public ValueConversionResult<Integer> performConversion(String value) { return ValueConversionResult.converted(1); }
 				}
 				class AbstractConverter extends AbstractValueConverter<String, Integer> {
-				  public Optional<Integer> performConversion(String value) { return Optional.of(1); }
+				  public ValueConversionResult<Integer> performConversion(String value) { return ValueConversionResult.converted(1); }
 				}
 				class Reference extends TypeReference<String> {}
 				class BadRequest extends com.soklet.exception.BadRequestException {

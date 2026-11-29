@@ -18,6 +18,7 @@ package com.soklet.internal.mcp.protocol;
 
 import org.jspecify.annotations.NonNull;
 
+import java.util.List;
 import java.util.Set;
 import java.net.URI;
 
@@ -69,6 +70,11 @@ public final class McpResourceTemplateValidation {
 		@NonNull
 		public Set<@NonNull String> variableNames() {
 			return delegate.variableNames();
+		}
+
+		@NonNull
+		public List<@NonNull String> queryVariableNames() {
+			return delegate.queryVariableNames();
 		}
 
 		public boolean potentiallyOverlaps(@NonNull Template other, @NonNull OverlapBudget budget) {

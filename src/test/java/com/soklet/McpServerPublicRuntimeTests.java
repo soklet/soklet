@@ -24,7 +24,6 @@ import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-import java.io.IOException;
 import java.lang.reflect.Field;
 import java.net.BindException;
 import java.net.InetSocketAddress;
@@ -541,7 +540,7 @@ public class McpServerPublicRuntimeTests {
 	public void freshOwnerStartsAfterUnexpectedMcpListenerTermination()
 			throws Exception {
 		// Keep explicit owners to verify recovery after an unexpectedly terminated generation.
-		int port = findFreePort();
+		int port = TestSupport.findFreePort();
 		McpServer failedServer = newMcpServer(port,
 				McpAdmissionController.acceptAllInstance(), true);
 		Soklet failedOwner = Soklet.fromConfig(mcpOnlyConfig(failedServer,
@@ -833,11 +832,10 @@ public class McpServerPublicRuntimeTests {
 	public void failedFixedPortBindLeavesResourceAvailableToFreshOwnerAfterRelease()
 			throws Exception {
 		// Keep explicit startup control to verify bind failure and subsequent resource reuse.
-		int port;
+		int port = TestSupport.findFreePort();
 		try (ServerSocket occupied = new ServerSocket()) {
 			occupied.setReuseAddress(false);
-			occupied.bind(new InetSocketAddress(LOOPBACK, 0));
-			port = occupied.getLocalPort();
+			occupied.bind(new InetSocketAddress(LOOPBACK, port));
 			McpServer failedServer = newMcpServer(port,
 					McpAdmissionController.acceptAllInstance(), true);
 			Soklet failedOwner = Soklet.fromConfig(mcpOnlyConfig(failedServer,
@@ -989,7 +987,7 @@ public class McpServerPublicRuntimeTests {
 	public void startupDoesNotPublishReadyBeforeConfigurationDiagnosticsReturn()
 			throws Exception {
 		// Keep explicit startup control to hold readiness while the diagnostic callback is blocked.
-		int port = findFreePort();
+		int port = TestSupport.findFreePort();
 		CountDownLatch diagnosticEntered = new CountDownLatch(1);
 		CountDownLatch releaseDiagnostic = new CountDownLatch(1);
 		AtomicReference<Throwable> startFailure = new AtomicReference<>();
@@ -1116,8 +1114,7 @@ public class McpServerPublicRuntimeTests {
 
 	@Test
 	public void mcpAndOrdinaryHttpUseSeparateListenersAndPorts() throws Exception {
-		int httpPort = findFreePort();
-		HttpServer httpServer = HttpServer.withPort(httpPort).host(LOOPBACK).build();
+		HttpServer httpServer = HttpServer.withPort(0).host(LOOPBACK).build();
 		McpServer mcpServer = newMcpServer(0,
 				McpAdmissionController.acceptAllInstance(), true);
 		SokletConfig config = SokletConfig.withHttpServer(httpServer)
@@ -1128,6 +1125,7 @@ public class McpServerPublicRuntimeTests {
 				.build();
 
 		Soklet.run(config, () -> {
+			int httpPort = httpServer.getBoundAddress().orElseThrow().getPort();
 			int mcpPort = mcpServer.getDiagnostics().getBoundAddress()
 					.orElseThrow().getPort();
 
@@ -1444,14 +1442,6 @@ public class McpServerPublicRuntimeTests {
 				.connectTimeout(Duration.ofSeconds(5))
 				.version(HttpClient.Version.HTTP_1_1)
 				.build();
-	}
-
-	private static int findFreePort() throws IOException {
-		try (ServerSocket socket = new ServerSocket()) {
-			socket.setReuseAddress(false);
-			socket.bind(new InetSocketAddress(LOOPBACK, 0));
-			return socket.getLocalPort();
-		}
 	}
 
 	public static final class HealthResource {

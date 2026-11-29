@@ -138,6 +138,7 @@ class ShutdownDiagnosticsTests {
 					Fixture fixture = new Fixture();
 					AtomicReference<Thread> worker = new AtomicReference<>();
 					AtomicReference<Throwable> workerFailure = new AtomicReference<>();
+					AtomicReference<SseRequestResult> sseResult = new AtomicReference<>();
 					RuntimeException bodyFailure = new IllegalStateException("original body failure");
 					try {
 						Class<? extends RuntimeException> expectedFailureType = bodyFails ? IllegalStateException.class : SokletShutdownIncompleteException.class;
@@ -146,7 +147,7 @@ class ShutdownDiagnosticsTests {
 									Thread thread = new Thread(() -> {
 										try {
 											Request request = Request.withPath(HttpMethod.GET, sse ? "/held-sse" : "/held-http").build();
-											if (sse) simulator.performSseRequest(request); else simulator.performHttpRequest(request);
+											if (sse) sseResult.set(simulator.performSseRequest(request)); else simulator.performHttpRequest(request);
 										} catch (Throwable failure) { workerFailure.set(failure); }
 									}, "diagnostic-held-" + (sse ? "sse" : "http"));
 									worker.set(thread); thread.start(); await(fixture.entered);
@@ -169,7 +170,12 @@ class ShutdownDiagnosticsTests {
 						fixture.release.countDown(); join(worker.get());
 						assertEquals(frozenMessage, incomplete.getMessage()); assertFalse(result.isComplete());
 						assertSame(result, incomplete.getShutdownResult());
-						if (sse) assertInstanceOf(IllegalStateException.class, workerFailure.get()); else assertNull(workerFailure.get());
+						assertNull(workerFailure.get());
+						if (sse) {
+							var terminated = assertInstanceOf(SseRequestResult.TerminatedDuringEstablishment.class, sseResult.get());
+							assertEquals(200, terminated.getHttpRequestResult().getMarshaledResponse().getStatusCode());
+							assertEquals(StreamTerminationReason.SERVER_STOPPING, terminated.getStreamTermination().getReason());
+						}
 					} finally { fixture.release.countDown(); join(worker.get()); }
 				}))));
 	}

@@ -46,12 +46,19 @@ class RequestCopyRawQueryTests {
 	}
 
 	@Test
-	void pathOnlyCopiesKeepExistingAbsentAndEmptyQueryBehavior() {
-		for (String target : List.of("/old", "/old?")) {
-			Request original = Request.fromRawUrl(HttpMethod.GET, target);
-			Request rewritten = original.copy().path("/new").finish();
-			assertEquals(original.getRawQuery(), rewritten.getRawQuery());
-			assertEquals("/new", rewritten.getRawPathAndQuery());
+	void pathOnlyCopiesDistinguishAnEmptyQueryFromAnAbsentQuery() {
+		for (String base : List.of("/old", "https://example.test/old")) {
+			Request empty = Request.fromRawUrl(HttpMethod.GET, base + "?");
+			assertEquals("", empty.getRawQuery().orElseThrow());
+			assertEquals("/old?", empty.getRawPathAndQuery());
+			assertTrue(empty.getQueryParameters().isEmpty());
+			assertEquals("/old?", empty.copy().finish().getRawPathAndQuery());
+			assertEquals("/new?", empty.copy().path("/new").finish().getRawPathAndQuery());
+			assertEquals("/old", empty.copy().queryParameters(Map.of()).finish().getRawPathAndQuery());
+
+			Request absent = Request.fromRawUrl(HttpMethod.GET, base);
+			assertTrue(absent.getRawQuery().isEmpty());
+			assertEquals("/new", absent.copy().path("/new").finish().getRawPathAndQuery());
 		}
 
 		Request constructed = Request.withPath(HttpMethod.GET, "/old")

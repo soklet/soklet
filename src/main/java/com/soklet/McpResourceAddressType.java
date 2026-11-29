@@ -27,6 +27,6 @@ package com.soklet;
 public enum McpResourceAddressType {
 	/** One exact resource URI. */
 	URI,
-	/** An RFC 6570 Level 1 URI template. */
+	/** A resource URI template using Soklet's supported RFC 6570 expressions. */
 	URI_TEMPLATE
 }

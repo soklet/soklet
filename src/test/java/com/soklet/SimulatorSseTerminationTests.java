@@ -25,7 +25,6 @@ import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
@@ -372,7 +371,7 @@ class SimulatorSseTerminationTests {
 			probe.didEstablish = callback;
 
 		try (var worker = Executors.newSingleThreadExecutor()) {
-			var request = new AtomicReference<Future<SseRequestResult.HandshakeAccepted>>();
+			var request = new AtomicReference<Future<SseRequestResult>>();
 			try {
 				SimulatorConfig config = configBuilder(noInitializer, probe, RequestInterceptor.defaultInstance())
 						.lifecyclePolicy(LifecyclePolicy.builder().gracefulShutdownTimeout(Duration.ofMillis(100))
@@ -384,7 +383,7 @@ class SimulatorSseTerminationTests {
 					}
 					request.set(worker.submit(() -> {
 						try {
-							return connect(simulator, "observer");
+							return performRequest(simulator, "observer");
 						} finally {
 							callerInterrupted.set(Thread.interrupted());
 						}
@@ -403,14 +402,13 @@ class SimulatorSseTerminationTests {
 				release.countDown();
 			}
 			if (cancelBeforeEstablishment) {
-				assertAcceptedAndClosed(request.get().get(2, SECONDS));
+				assertAcceptedAndClosed(assertInstanceOf(SseRequestResult.HandshakeAccepted.class, request.get().get(2, SECONDS)));
 				assertCancellation(nextTermination(probe).outcome());
 			} else {
-				Throwable failure = assertThrows(ExecutionException.class,
-						() -> request.get().get(2, SECONDS)).getCause();
-				assertEquals("The simulated SSE connection terminated during establishment",
-						assertInstanceOf(IllegalStateException.class, failure).getMessage());
-				assertEquals(StreamTerminationReason.SERVER_STOPPING, nextTermination(probe).outcome().getReason());
+				var ended = assertInstanceOf(SseRequestResult.TerminatedDuringEstablishment.class, request.get().get(2, SECONDS));
+				assertEquals(200, ended.getHttpRequestResult().getMarshaledResponse().getStatusCode());
+				assertEquals(StreamTerminationReason.SERVER_STOPPING, ended.getStreamTermination().getReason());
+				assertSame(nextTermination(probe).outcome(), ended.getStreamTermination());
 			}
 			assertTrue(callerInterrupted.get(), "The default metrics callback leaves the forced interrupt on the caller");
 			assertEquals(List.of("willEstablish", "didEstablish", "willTerminate", "didTerminate"), probe.callbacks);
@@ -554,8 +552,12 @@ class SimulatorSseTerminationTests {
 	}
 
 	private static SseRequestResult.HandshakeAccepted connect(Simulator simulator, String client) {
+		return assertInstanceOf(SseRequestResult.HandshakeAccepted.class, performRequest(simulator, client));
+	}
+
+	private static SseRequestResult performRequest(Simulator simulator, String client) {
 		Request request = Request.withPath(HttpMethod.GET, PATH).queryParameters(Map.of("client", List.of(client))).build();
-		return assertInstanceOf(SseRequestResult.HandshakeAccepted.class, simulator.performSseRequest(request));
+		return simulator.performSseRequest(request);
 	}
 
 	private static SseBroadcaster broadcaster(SseServer server) {

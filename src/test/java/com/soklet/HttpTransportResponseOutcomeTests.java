@@ -25,6 +25,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.lang.reflect.Field;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -33,9 +37,11 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -240,7 +246,46 @@ class HttpTransportResponseOutcomeTests {
 
 	@Test
 	void nonJoinedHttpDecoratorReportsTimeoutReplacement() throws Exception {
-		assertNonJoinedReplacement(true, true);
+		for (HttpMethod method : List.of(HttpMethod.GET, HttpMethod.HEAD))
+			assertNonJoinedReplacement(true, true, null, method);
+	}
+
+	@Test
+	void finiteHandoffUsesTheWireHeadMethodWhenADecoratorDispatchesGet() throws Exception {
+		HttpServer delegate = HttpServer.withPort(0).host("127.0.0.1").responseCompressor((request, response) -> {
+			if (request.getPath().equals("/nested"))
+				throw new IllegalStateException("Cannot prepare this representation");
+			return ResponseCompressionPlan.none();
+		}).build();
+		HttpServer decorator = new HttpServer() {
+			@Override public TransportIdentity getTransportIdentity() { return delegate.getTransportIdentity(); }
+			@Override public TransportRuntime attach(HttpTransportAttachmentContext context, StartupContext startup) {
+				RequestHandler upstream = context.getAdmissionFencedRequestHandler();
+				return context.attachTransparentDelegate(delegate, (request, consumer) ->
+						upstream.handleRequest(request.copy().httpMethod(HttpMethod.GET).finish(), consumer));
+			}
+		};
+		record Handoff(HttpMethod dispatchMethod, long bodySize) {}
+		LinkedBlockingQueue<Handoff> handoffs = new LinkedBlockingQueue<>();
+		MetricsCollector collector = new MetricsCollector() {
+			@Override public void didFinishFiniteHttpRequestHandling(Request request, ResourceMethod method,
+					MarshaledResponse response, Duration duration, List<Throwable> failures, Long bodySize) {
+				handoffs.add(new Handoff(request.getHttpMethod(), bodySize));
+			}
+		};
+		Soklet.run(config(decorator, new Observation(), new Resource()).metricsCollector(collector).build(), () -> {
+			try (HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()) {
+				URI base = URI.create("http://127.0.0.1:" + delegate.getBoundAddress().orElseThrow().getPort());
+				for (var route : Map.of("/outcome", 200, "/nested", 500).entrySet()) {
+					var response = client.send(HttpRequest.newBuilder(base.resolve(route.getKey()))
+							.method("HEAD", HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofByteArray());
+					assertEquals(route.getValue(), response.statusCode());
+					assertTrue(response.headers().firstValueAsLong("Content-Length").orElseThrow() > 0);
+					assertEquals(0, response.body().length);
+					assertEquals(new Handoff(HttpMethod.GET, 0), handoffs.poll(5, TimeUnit.SECONDS));
+				}
+			}
+		});
 	}
 
 	@Test
@@ -255,7 +300,7 @@ class HttpTransportResponseOutcomeTests {
 			java.nio.file.Files.writeString(path, "discarded");
 			try (var channel = java.nio.channels.FileChannel.open(path, java.nio.file.StandardOpenOption.READ)) {
 				MarshaledResponse late = MarshaledResponse.withStatusCode(200).body(channel, 0L, 9L, owned).build();
-				assertNonJoinedReplacement(true, true, late);
+				assertNonJoinedReplacement(true, true, late, HttpMethod.GET);
 				assertEquals(!owned, channel.isOpen(), "Only an owned suppressed channel must close");
 			}
 		} finally {
@@ -264,10 +309,11 @@ class HttpTransportResponseOutcomeTests {
 	}
 
 	private static void assertNonJoinedReplacement(boolean claimBeforeReturn, boolean timeout) throws Exception {
-		assertNonJoinedReplacement(claimBeforeReturn, timeout, null);
+		assertNonJoinedReplacement(claimBeforeReturn, timeout, null, HttpMethod.GET);
 	}
 
-	private static void assertNonJoinedReplacement(boolean claimBeforeReturn, boolean timeout, MarshaledResponse lateResponse) throws Exception {
+	private static void assertNonJoinedReplacement(boolean claimBeforeReturn, boolean timeout,
+			MarshaledResponse lateResponse, HttpMethod httpMethod) throws Exception {
 		CountDownLatch dispatchFinished = new CountDownLatch(1);
 		CountDownLatch resourceEntered = new CountDownLatch(1);
 		CountDownLatch releaseResource = new CountDownLatch(1);
@@ -287,7 +333,7 @@ class HttpTransportResponseOutcomeTests {
 					return context.attachTransparentDelegate(delegate, (request, consumer) -> {
 						decoratorExecutor.execute(() -> {
 							if (!claimBeforeReturn) await(dispatchFinished);
-							upstream.handleRequest(request, consumer);
+							upstream.handleRequest(request.copy().httpMethod(HttpMethod.GET).finish(), consumer);
 						});
 						if (claimBeforeReturn) await(resourceEntered);
 					});
@@ -298,6 +344,7 @@ class HttpTransportResponseOutcomeTests {
 			resource.beforeResponse = () -> { resourceEntered.countDown(); await(releaseResource); };
 			AtomicInteger statusOnWire = new AtomicInteger();
 			AtomicInteger statusInMetrics = new AtomicInteger();
+			AtomicLong encodedSize = new AtomicLong(-1L);
 			String path = timeout ? "/outcome" : "/stream";
 			int expected = timeout ? 503 : 505;
 			try {
@@ -311,8 +358,12 @@ class HttpTransportResponseOutcomeTests {
 					}).metricsCollector(new MetricsCollector() {
 				@Override public void didWriteResponse(ServerType type, Request request, ResourceMethod method,
 						MarshaledResponse response, Duration duration) { statusInMetrics.set(response.getStatusCode()); }
+				@Override public void didFinishFiniteHttpRequestHandling(Request request, ResourceMethod method,
+						MarshaledResponse response, Duration duration, List<Throwable> failures, Long bodySize) {
+					encodedSize.set(bodySize);
+				}
 			}).build(), () -> {
-					handler(delegate).handle(new MicrohttpRequest("GET", path, timeout ? "HTTP/1.1" : "HTTP/1.0",
+					handler(delegate).handle(new MicrohttpRequest(httpMethod.name(), path, timeout ? "HTTP/1.1" : "HTTP/1.0",
 							List.of(new Header("Host", "localhost")), new byte[0], false, null), wire -> {
 						statusOnWire.set(wire.status());
 						wireWritten.countDown();
@@ -328,6 +379,11 @@ class HttpTransportResponseOutcomeTests {
 					assertEquals(expected, observation.finished.get(path).getStatusCode());
 					assertFalse(observation.finished.get(path).isStreaming());
 					assertEquals(expected, statusInMetrics.get());
+					if (timeout) {
+						long replacementLength = observation.finished.get(path).getBodyLength();
+						assertTrue(replacementLength > 0);
+						assertEquals(httpMethod == HttpMethod.HEAD ? 0L : replacementLength, encodedSize.get());
+					}
 					assertTrue(observation.failures.get(path).isEmpty());
 					assertEquals(0, resource.producerCalls.get());
 			});

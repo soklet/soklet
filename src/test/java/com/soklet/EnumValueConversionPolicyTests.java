@@ -17,7 +17,7 @@ package com.soklet;
 
 import com.soklet.annotation.GET;
 import com.soklet.annotation.QueryParameter;
-import com.soklet.converter.ValueConversionException;
+import com.soklet.converter.ValueConversionResult;
 import com.soklet.converter.ValueConverter;
 import com.soklet.converter.ValueConverterRegistry;
 import com.soklet.converter.TypeReference;
@@ -43,21 +43,21 @@ class EnumValueConversionPolicyTests {
 		ValueConverter<String, State> converter = ValueConverterRegistry.fromDefaults()
 				.get(new TypeReference<String>() {}, new TypeReference<State>() {}).orElseThrow();
 		for (String value : List.of("ACTIVE", " ACTIVE ", "\u2002ACTIVE\u2002"))
-			assertEquals(Optional.of(State.ACTIVE), converter.convert(value), value);
+			assertEquals(ValueConversionResult.converted(State.ACTIVE), converter.convert(value), value);
 		for (String value : List.of("", "   ", "\u2002"))
-			assertEquals(Optional.empty(), converter.convert(value));
-		assertEquals(Optional.empty(), converter.convert(null));
+			assertEquals(ValueConversionResult.empty(), converter.convert(value));
+		assertEquals(ValueConversionResult.empty(), converter.convert(null));
 		for (String value : List.of("active", " ACTIVE PAUSED ", "\tACTIVE\r\n", " \t\r\n"))
-			assertThrows(ValueConversionException.class, () -> converter.convert(value), value);
+			assertInstanceOf(ValueConversionResult.Invalid.class, converter.convert(value), value);
 	}
 
 	@Test
 	void explicitEnumConverterRetainsCompleteControlOverItsInput() throws Exception {
 		AtomicReference<String> received = new AtomicReference<>();
 		ValueConverter<String, State> custom = new ValueConverter<>() {
-			@Override public Optional<State> convert(String from) {
+			@Override public ValueConversionResult<State> convert(String from) {
 				received.set(from);
-				return Optional.of(State.PAUSED);
+				return ValueConversionResult.converted(State.PAUSED);
 			}
 			@Override public Type getFromType() { return String.class; }
 			@Override public Type getToType() { return State.class; }
@@ -65,9 +65,9 @@ class EnumValueConversionPolicyTests {
 		ValueConverter<String, State> selected = ValueConverterRegistry.fromDefaultsSupplementedBy(Set.of(custom))
 				.get(new TypeReference<String>() {}, new TypeReference<State>() {}).orElseThrow();
 		assertSame(custom, selected);
-		assertEquals(Optional.of(State.PAUSED), selected.convert(" ACTIVE "));
+		assertEquals(ValueConversionResult.converted(State.PAUSED), selected.convert(" ACTIVE "));
 		assertEquals(" ACTIVE ", received.get());
-		assertEquals(Optional.of(State.PAUSED), selected.convert(""));
+		assertEquals(ValueConversionResult.converted(State.PAUSED), selected.convert(""));
 		assertEquals("", received.get());
 		assertTrue(ValueConverterRegistry.fromBlankSlate().get(String.class, State.class).isEmpty());
 	}
@@ -77,12 +77,12 @@ class EnumValueConversionPolicyTests {
 		ValueConverterRegistry registry = ValueConverterRegistry.fromDefaults();
 		ValueConverter<String, Double> doubles = registry
 				.get(new TypeReference<String>() {}, new TypeReference<Double>() {}).orElseThrow();
-		assertTrue(doubles.convert("NaN").orElseThrow().isNaN());
-		assertEquals(Double.POSITIVE_INFINITY, doubles.convert("Infinity").orElseThrow());
-		assertEquals(Double.NEGATIVE_INFINITY, doubles.convert("-Infinity").orElseThrow());
-		assertEquals(Optional.of(123), registry.get(String.class, Integer.class).orElseThrow().convert("\u0661\u0662\u0663"));
+		assertTrue(Double.isNaN(((ValueConversionResult.Converted<Double>) doubles.convert("NaN")).getValue()));
+		assertEquals(Double.POSITIVE_INFINITY, ((ValueConversionResult.Converted<Double>) doubles.convert("Infinity")).getValue());
+		assertEquals(Double.NEGATIVE_INFINITY, ((ValueConversionResult.Converted<Double>) doubles.convert("-Infinity")).getValue());
+		assertEquals(ValueConversionResult.converted(123), registry.get(String.class, Integer.class).orElseThrow().convert("\u0661\u0662\u0663"));
 		assertEquals("00000001-0001-0001-0001-000000000001",
-				registry.get(String.class, UUID.class).orElseThrow().convert("1-1-1-1-1").orElseThrow().toString());
+				assertInstanceOf(ValueConversionResult.Converted.class, registry.get(String.class, UUID.class).orElseThrow().convert("1-1-1-1-1")).getValue().toString());
 	}
 
 	@Test

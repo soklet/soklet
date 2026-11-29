@@ -16,10 +16,10 @@
 
 package com.soklet.converter;
 
+import com.soklet.internal.util.GenericTypes;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
-import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.util.Objects;
 
@@ -50,13 +50,18 @@ public abstract class TypeReference<T> {
 	@NonNull
 	private final Type type;
 
+	/**
+	 * Captures the type supplied to {@code TypeReference<T>} through the subclass hierarchy.
+	 *
+	 * @throws IllegalStateException if the captured type contains an unbound type variable
+	 *                               or the subclass omits the type parameter
+	 */
 	protected TypeReference() {
-		Type superclass = getClass().getGenericSuperclass();
-
-		if (superclass instanceof Class)
-			throw new IllegalStateException("Missing type parameter.");
-
-		this.type = ((ParameterizedType) superclass).getActualTypeArguments()[0];
+		var bindings = GenericTypes.bindingsFor(getClass(), TypeReference.class);
+		Type captured = GenericTypes.resolve(TypeReference.class.getTypeParameters()[0], bindings);
+		if (GenericTypes.containsUnresolvedTypeVariable(captured))
+			throw new IllegalStateException("Missing concrete type parameter for " + getClass().getName());
+		this.type = captured;
 	}
 
 	@Override

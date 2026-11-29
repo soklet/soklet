@@ -25,6 +25,7 @@ import com.soklet.McpEndpoint;
 import com.soklet.McpEndpointRegistry;
 import com.soklet.McpImplementation;
 import com.soklet.McpJsonObject;
+import com.soklet.McpJsonRpcError;
 import com.soklet.McpRateLimitDecision;
 import com.soklet.McpRequestContext;
 import com.soklet.McpServer;
@@ -40,6 +41,7 @@ import com.soklet.McpTaskNotFoundException;
 import com.soklet.McpTaskRequestContext;
 import com.soklet.McpTaskStatus;
 import com.soklet.McpTaskUpdateContext;
+import com.soklet.McpTaskValidationResult;
 import com.soklet.McpToolRegistration;
 import com.soklet.Request;
 import com.soklet.ResourceMethodResolver;
@@ -376,18 +378,20 @@ public class McpTasksApplicationPatternsTests {
 				@NonNull GeneratedReport report) {
 			TaskRow row = Optional.ofNullable(this.rows.get(taskId)).orElseThrow();
 			McpTask current = row.task();
-			McpTask completed = McpTask.withTaskId(taskId,
-					current.getTaskOrigin(), McpTaskStatus.COMPLETED,
-					current.getCreatedAt(), Instant.now())
+			if (current.getTaskStatus() != McpTaskStatus.WORKING)
+				return;
+			McpCompleteResult result = McpCompleteResult.fromToolStructuredContent(
+					McpJsonObject.builder().put("downloadUrl", report.downloadUrl()).build());
+			boolean valid = current.getTaskOrigin().checkCompletedResult(result) instanceof McpTaskValidationResult.Valid;
+			McpTask.Builder terminal = McpTask.withTaskId(taskId, current.getTaskOrigin(),
+							valid ? McpTaskStatus.COMPLETED : McpTaskStatus.FAILED, current.getCreatedAt(), Instant.now())
 					.pollInterval(current.getPollInterval().orElse(null))
-					.timeToLive(current.getTimeToLive().orElse(null))
-					.completedResult(McpCompleteResult.fromToolStructuredContent(
-							McpJsonObject.builder()
-									.put("downloadUrl", report.downloadUrl())
-									.build()))
-					.build();
-			this.rows.put(taskId,
-					new TaskRow(completed, row.binding(), row.cancelationRequested()));
+					.timeToLive(current.getTimeToLive().orElse(null));
+			if (valid)
+				terminal.completedResult(result);
+			else
+				terminal.failure(McpJsonRpcError.fromApplication(1001, "Report unavailable"));
+			this.rows.put(taskId, new TaskRow(terminal.build(), row.binding(), row.cancelationRequested()));
 		}
 
 		@NonNull

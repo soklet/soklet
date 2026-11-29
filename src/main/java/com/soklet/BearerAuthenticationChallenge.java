@@ -215,7 +215,7 @@ public final class BearerAuthenticationChallenge {
 		return value;
 	}
 
-	private static @NonNull List<@NonNull String> validatedScopes(
+	static @NonNull List<@NonNull String> validatedScopes(
 			@NonNull List<@NonNull String> requiredScopes) {
 		requireNonNull(requiredScopes);
 		LinkedHashSet<String> distinct = new LinkedHashSet<>();

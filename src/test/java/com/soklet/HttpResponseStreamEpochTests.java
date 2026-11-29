@@ -10,7 +10,6 @@ import com.soklet.annotation.GET;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -64,15 +63,14 @@ class HttpResponseStreamEpochTests {
 
 	@Test
 	void liveDelayedSourceSubmissionKeepsPreparedEpochAndActualTerminalInstantPaired() throws Exception {
-		int port;
-		try (ServerSocket reserved = new ServerSocket(0)) { port = reserved.getLocalPort(); }
 		GatedSubmissionExecutor producerExecutor = new GatedSubmissionExecutor();
 		Observation observation = new Observation(false);
 		Resource resource = new Resource(observation);
-		HttpServer server = HttpServer.withPort(port).host("127.0.0.1")
+		HttpServer server = HttpServer.withPort(0).host("127.0.0.1")
 				.streamingExecutorServiceSupplier(() -> producerExecutor).build();
 		try {
 			Soklet.run(config(server, observation, resource), () -> {
+				int port = server.getBoundAddress().orElseThrow().getPort();
 				try (Socket socket = new Socket("127.0.0.1", port)) {
 					socket.setSoTimeout(5000);
 					long preDispatchNanos = System.nanoTime();

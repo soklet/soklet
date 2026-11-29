@@ -49,6 +49,7 @@ import com.soklet.McpPromptArgumentDeclaration;
 import com.soklet.McpPromptMessage;
 import com.soklet.McpPromptOutput;
 import com.soklet.McpPromptRegistration;
+import com.soklet.McpProtocolErrorResult;
 import com.soklet.McpProtocolVersion;
 import com.soklet.McpProgressReporter;
 import com.soklet.McpProgressUpdate;
@@ -168,6 +169,7 @@ public final class McpConformanceFixture {
 			"server-stateless",
 			"completion-complete",
 			"tools-list",
+			"sdk-interoperability",
 			"tools-call-simple-text",
 			"tools-call-image",
 			"tools-call-audio",
@@ -467,6 +469,13 @@ public final class McpConformanceFixture {
 					() -> McpCompleteResult.fromToolText(
 							"No log notification was emitted.")));
 		}
+		if ("sdk-interoperability".equals(scenario))
+			tools.add(McpToolRegistration.withName("test_returned_protocol_error", MODERN_PROTOCOL_VERSIONS)
+					.jsonObjectArguments()
+					.handler((request, arguments, features) -> McpProtocolErrorResult.fromError(
+							McpJsonRpcError.fromApplication(3001, "Roundtrip rejected",
+									McpJsonObject.builder().put("kind", "expected").build())))
+					.build());
 		addPhase5Tools(tools, scenario);
 		if (TASK_SCENARIOS.contains(scenario))
 			addTaskTools(tools);

@@ -29,6 +29,11 @@ import javax.annotation.concurrent.NotThreadSafe;
  * enters the remaining validation and handler chain. A second or later
  * invocation fails synchronously without re-entering downstream code.
  * <p>
+ * If the handler returns {@link McpProtocolErrorResult}, an interceptor may
+ * forward that exact object to preserve its client-visible error, or return a
+ * method-compatible recovery. A copied or independently created error result
+ * fails as an unexpected interceptor error.
+ * <p>
  * If the downstream handler throws an {@link McpJsonRpcException},
  * {@link #proceed()} throws that same exception instance. The interceptor may
  * inspect it and rethrow it unchanged to preserve its intentional client-visible

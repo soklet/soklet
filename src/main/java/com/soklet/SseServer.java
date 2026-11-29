@@ -69,7 +69,7 @@ import static java.util.Objects.requireNonNull;
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  */
 @ThreadSafe
-public interface SseServer {
+public interface SseServer extends ServerListener {
 	/**
 	 * Acquires the stable identity for this server's complete lifecycle graph.
 	 * A decorator must return its delegate's exact identity object unchanged.
@@ -130,6 +130,18 @@ public interface SseServer {
 			@Nullable ResourcePath resourcePath);
 
 	/**
+	 * Whether this transport subscribes before running a replay initializer and enforces the bounded
+	 * replay-to-live ordering specified by {@link SseHandshakeResult.Accepted.Builder#replayInitializer}.
+	 * Decorators can forward this capability to their delegate. Soklet rejects requests for replay
+	 * initialization before acceptance on transports that return false.
+	 *
+	 * @return true when this transport implements replay initialization
+	 */
+	default @NonNull Boolean supportsReplayInitialization() {
+		return false;
+	}
+
+	/**
 	 * Terminates selected connections across this server's SSE endpoints. A decorator
 	 * must forward the operation to its delegate.
 	 * <p>
@@ -183,9 +195,12 @@ public interface SseServer {
 	 * @param connectionPredicate selects the connections to terminate
 	 * @return the number of terminations this call elected during its scan, excluding
 	 *         deferred handshake decisions. Returns zero before startup or after termination
+	 * @throws UnsupportedOperationException if this transport lacks selective connection termination
 	 */
 	@NonNull
-	Long terminateConnections(@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate);
+	default Long terminateConnections(@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate) {
+		throw new UnsupportedOperationException("This SSE server does not support selective connection termination");
+	}
 
 	/**
 	 * Request/response processing contract for {@link SseServer} implementations.
@@ -213,9 +228,9 @@ public interface SseServer {
 		 * The {@link com.soklet.Soklet} instance hands an {@link HttpRequestResult} to the
 		 * response consumer. Use {@link HttpRequestResult#getMarshaledResponse()} for the
 		 * offered HTTP response and {@link HttpRequestResult#getSseHandshakeResult()} for
-		 * the logical handshake decision. The public result does not expose a handling-failure
-		 * cause when that optional is absent, so a custom transport cannot reproduce every
-		 * built-in failure cause from the result alone. An absent or rejected handshake must not be
+		 * the logical handshake decision. When that decision is absent, use
+		 * {@link HttpRequestResult#getSseRequestHandlingFailure()} to report any original
+		 * handling exception to failed-handshake observers. An absent or rejected handshake must not be
 		 * inferred to be accepted from an HTTP status code alone. The transport owns
 		 * terminal cleanup of the delivered handshake response: invoke
 		 * {@link MarshaledResponse#close()} after response delivery or abandonment,
@@ -223,15 +238,22 @@ public interface SseServer {
 		 * response predecessors while preserving borrowed channels. Custom transports
 		 * must perform that terminal close themselves.
 		 * <p>
-		 * For an actually accepted connection, the transport preserves the
-		 * {@link SseHandshakeResult.Accepted#getClientContext() client context}. After writing
+		 * For an accepted connection, the transport preserves the
+		 * {@link HttpRequestResult#getResourceMethod() routed resource method} and
+		 * {@link SseHandshakeResult.Accepted#getClientContext() client context}. Decorators that
+		 * retain the accepted decision must retain its resource method. After writing
 		 * the accepted response and checking deferred termination predicates, it invokes any
 		 * {@link SseHandshakeResult.Accepted#getClientInitializer() initializer} once if the stream
-		 * is still open. Initialization is bounded; queued catch-up
-		 * writes and broadcaster activation wait for successful return. Initializer failure,
+		 * is still open. Ordinary initialization finishes before broadcaster activation. When
+		 * {@link SseHandshakeResult.Accepted#isReplayEnabled()} is true, subscribe first,
+		 * retain selected broadcasts within the same capacity as replay writes, then deliver
+		 * replay followed by retained broadcasts on success. Initializer failure,
 		 * admission failure or prior termination prevents activation. The transport owns
 		 * connection lifetime, queue bounds, shutdown and honest termination proof.
-		 * Accepted responses use status 200. The transport validates headers and EventSource
+		 * Before reserving a stream, the transport checks the original HTTP method and the final
+		 * marshaled response, including changes made by transport decorators. An accepted GET
+		 * uses status 200, a single UTF-8 event-stream media type, and no finite or streaming body.
+		 * A finite replacement such as a 503 is delivered and its initializer is skipped. The transport validates headers and EventSource
 		 * framing and delivers establishment, failed-handshake and termination notifications
 		 * to its lifecycle observer and metrics collector, containing callback failures.
 		 * Establishment observation must precede termination observation even if
@@ -635,7 +657,8 @@ public interface SseServer {
 		/**
 		 * Sets each connection's pending application-write queue capacity. The same
 		 * hard bound applies while client-initializer catch-up writes are buffered
-		 * before connection activation. An initializer may fill the capacity exactly;
+		 * before connection activation. With replay initialization, held live broadcasts and
+		 * replay writes together count toward this bound. An initializer may fill the capacity exactly;
 		 * Soklet's optional one-time connection-verification heartbeat does not
 		 * consume an application slot. Passing {@code null} restores the built-in
 		 * default of 128 pending application writes per connection.

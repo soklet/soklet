@@ -94,6 +94,7 @@ public class McpPublicApiReflectionContractTests {
 							"com.soklet.McpJsonObject",
 							"com.soklet.McpJsonString"),
 					"com.soklet.McpOperationResult", Set.of(
+							"com.soklet.McpProtocolErrorResult",
 							"com.soklet.McpCompleteResult",
 							"com.soklet.McpInputRequiredResult",
 							"com.soklet.McpTaskCreatedResult",

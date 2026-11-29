@@ -183,6 +183,33 @@ class SimulatorSseDeliveryContractTests {
 	}
 
 	@Test
+	void jointConsumersSerializeReentrantDeliveryAndRequireTheFirstRegistration() {
+		SokletSimulator.run(config(2, client -> {
+			client.unicastComment(SseComment.fromComment("first"));
+			client.unicastEvent(SseEvent.withData("second").build());
+		}), simulator -> {
+			var broadcaster = broadcaster(simulator);
+			try (var accepted = accepted(simulator)) {
+				List<String> deliveries = new ArrayList<>();
+				accepted.registerConsumers(event -> deliveries.add(event.getData().orElseThrow()), comment -> {
+					deliveries.add(comment.getComment().orElseThrow());
+					broadcaster.broadcastEvent(SseEvent.withData("last").build());
+				});
+				assertEquals(List.of("first", "second", "last"), deliveries);
+				assertThrows(IllegalStateException.class, () -> accepted.registerEventConsumer(ignored -> {}));
+				assertThrows(IllegalStateException.class, () -> accepted.registerCommentConsumer(ignored -> {}));
+			}
+			try (var accepted = accepted(simulator)) {
+				accepted.registerEventConsumer(ignored -> {});
+				assertThrows(IllegalStateException.class, () -> accepted.registerConsumers(ignored -> {}, ignored -> {}));
+				List<String> comments = new ArrayList<>();
+				accepted.registerCommentConsumer(comment -> comments.add(comment.getComment().orElseThrow()));
+				assertEquals(List.of("first"), comments);
+			}
+		});
+	}
+
+	@Test
 	void twoRegisteredTypesShareOneLiveDeliveryLimit() throws Exception {
 		CountDownLatch entered = new CountDownLatch(2), release = new CountDownLatch(1);
 		List<Thread> workers = new ArrayList<>();

@@ -76,8 +76,9 @@ import static com.soklet.internal.ObjectIdentity.sameInstance;
  * A valid explicit length supplied by final HEAD marshaling is preserved when its status allows it.
  * The default HEAD marshaler derives length from a supplied GET body, preserves an explicit length
  * on an already bodyless HEAD response, and omits length when unknown. It does not invent a length
- * for {@code 304} responses. A validated {@code 426}
- * response may advertise {@code Upgrade}. For the JDK's standard file-channel implementation,
+ * for {@code 304} responses. A {@code 426} response must advertise valid protocols in
+ * {@code Upgrade}. A missing or malformed advertisement produces a failsafe response.
+ * For the JDK's standard file-channel implementation,
  * file-backed delivery passes the real socket to
  * {@link FileChannel#transferTo(long, long, java.nio.channels.WritableByteChannel)}, allowing
  * native transfer when supported. Custom and other provider file channels instead write through
@@ -94,6 +95,8 @@ public final class MarshaledResponse {
 	private final Integer statusCode;
 	@NonNull
 	private final Map<@NonNull String, @NonNull List<@NonNull String>> headers;
+	@Nullable
+	private volatile Headers headerFields;
 	@NonNull
 	private final List<@NonNull ResponseCookie> cookies;
 	@Nullable
@@ -261,12 +264,31 @@ public final class MarshaledResponse {
 	 * Soklet writes one header line per value, preserving list order and repeated values.
 	 * <p>
 	 * The returned map and its value lists are immutable snapshots.
+	 * Lookup ignores field-name case. The map exposes the stored spelling in its entries and hash code.
+	 * For case-independent comparisons and hash keys, use {@link #getHeaderFields()}.
+	 * A differently cased ordinary map can compare equal to this map in only one direction.
 	 *
 	 * @return the headers to write
 	 */
 	@NonNull
 	public Map<@NonNull String, @NonNull List<@NonNull String>> getHeaders() {
 		return this.headers;
+	}
+
+	/**
+	 * Returns immutable header fields for case-insensitive lookup and comparison.
+	 * {@link Headers#asMap()} exposes the same occurrences under lowercase names.
+	 *
+	 * @return the header fields
+	 */
+	@NonNull
+	public Headers getHeaderFields() {
+		Headers result = this.headerFields;
+		if (result == null) {
+			result = Headers.fromMap(getHeaders());
+			this.headerFields = result;
+		}
+		return result;
 	}
 
 	/**
@@ -761,6 +783,22 @@ public final class MarshaledResponse {
 		@NonNull
 		public FileBuilder lastModified(@Nullable Instant lastModified) {
 			this.builder.lastModified(lastModified);
+			return this;
+		}
+
+		/**
+		 * Allows a matching HTTP date in {@code If-Range} to select a partial response.
+		 * Enable this only when distinct versions of this representation always have distinct
+		 * whole-second last-modified times. A timestamp capped because it lies in the future
+		 * is treated as weak. Strong ETag matching is always available independently.
+		 *
+		 * @param strongLastModified {@code true} to declare that guarantee, or {@code false} or
+		 *                           {@code null} to use the default weak date
+		 * @return this builder
+		 */
+		@NonNull
+		public FileBuilder strongLastModified(@Nullable Boolean strongLastModified) {
+			this.builder.strongLastModified(strongLastModified);
 			return this;
 		}
 

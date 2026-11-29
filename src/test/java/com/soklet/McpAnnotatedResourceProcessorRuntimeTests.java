@@ -112,7 +112,7 @@ public class McpAnnotatedResourceProcessorRuntimeTests {
 				"exactResource(resourceReadContext, invocationFeatures.getCancelationToken(), invocationFeatures.getProgressReporter(), invocationFeatures)"),
 				generatedSource);
 		Assertions.assertTrue(generatedSource.contains(
-				"templateResource(requestContext, java.util.Objects.requireNonNull(resourceReadContext.getUriTemplateVariables().get(\"identifier\")), resourceReadContext, java.util.Objects.requireNonNull(resourceReadContext.getUriTemplateVariables().get(\"section\")), invocationFeatures.getCancelationToken(), invocationFeatures.getProgressReporter(), invocationFeatures)"),
+				"templateResource(requestContext, java.util.Objects.requireNonNull(resourceReadContext.getUriTemplateVariables().get(\"identifier\")), resourceReadContext, java.util.Objects.requireNonNull(resourceReadContext.getUriTemplateVariables().get(\"section\")), java.util.Optional.ofNullable(resourceReadContext.getUriTemplateVariables().get(\"view\")), invocationFeatures.getCancelationToken(), invocationFeatures.getProgressReporter(), invocationFeatures)"),
 				generatedSource);
 		Assertions.assertTrue(generatedSource.contains(
 				"resources(invocationFeatures, invocationFeatures.getCancelationToken(), resourceListContext, invocationFeatures.getProgressReporter(), requestContext)"),
@@ -131,8 +131,8 @@ public class McpAnnotatedResourceProcessorRuntimeTests {
 					Assertions.assertSame(endpointClass, instanceClass);
 					providedInstances.incrementAndGet();
 					try {
-						return instanceClass.cast(instanceClass.getConstructor()
-								.newInstance());
+						return instanceClass.cast(instanceClass.getConstructor(String.class)
+								.newInstance("injected"));
 					} catch (ReflectiveOperationException exception) {
 						throw new IllegalStateException(exception);
 					}
@@ -172,12 +172,23 @@ public class McpAnnotatedResourceProcessorRuntimeTests {
 							== McpResourceAddressType.URI_TEMPLATE)
 					.findFirst().orElseThrow();
 			Assertions.assertEquals(
-					"test://catalog/item/{identifier}/{section}",
+					"test://catalog/item/{identifier}/{section}{?view}",
 					template.getUriTemplate().orElseThrow());
 			Assertions.assertTrue(template.getSizeInBytes().isEmpty());
 			Assertions.assertEquals(Duration.ofMillis(250),
 					template.getCachePolicy().getTimeToLive());
 
+			McpEndpoint copiedResources = McpEndpoint.withPath("/copy/resources", endpoint.getServerInfo(), endpoint.getProtocolVersions())
+					.resourceRegistrations(endpoint.getResourceRegistrations()).build();
+			McpEndpoint copiedList = McpEndpoint.withPath("/copy/list", endpoint.getServerInfo(), endpoint.getProtocolVersions())
+					.resourceListHandler(endpoint.getResourceListHandler().orElseThrow(),
+							endpoint.getResourceListHandlerProtocolVersions()).build();
+			for (McpEndpoint copied : List.of(copiedResources, copiedList)) {
+				SokletStartupException failure = Assertions.assertThrows(SokletStartupException.class,
+						() -> SokletSimulator.run(simulatorConfig(McpEndpointRegistry.fromEndpoints(List.of(copied)),
+								InstanceProvider.defaultInstance()), simulator -> Assertions.fail("Invalid receiver reached callback")));
+				Assertions.assertTrue(failure.getCause().getMessage().contains(endpointClass.getName()));
+			}
 			SimulatorConfig simulatorConfig = simulatorConfig(registry,
 					instanceProvider);
 			SokletSimulator.run(simulatorConfig, simulator -> {
@@ -192,8 +203,13 @@ public class McpAnnotatedResourceProcessorRuntimeTests {
 						"resources/read", "test://catalog/item/42/summary",
 						",\"uri\":\"test://catalog/item/42/summary\"");
 				Assertions.assertTrue(templateBody.contains(
-						"\"text\":\"42|summary|test://catalog/item/42/summary|true|true\""),
+						"\"text\":\"42|summary|(omitted)|test://catalog/item/42/summary|true|true\""),
 						templateBody);
+
+				String queryUri = "test://catalog/item/42/summary?view=";
+				String queryBody = responseBody(simulator, "resource-query", "resources/read", queryUri,
+						",\"uri\":\"" + queryUri + "\"");
+				Assertions.assertTrue(queryBody.contains("42|summary||" + queryUri), queryBody);
 
 				String listBody = responseBody(simulator, "resource-list",
 						"resources/list", null, ",\"cursor\":\"cursor-1\"");
@@ -220,7 +236,7 @@ public class McpAnnotatedResourceProcessorRuntimeTests {
 					Assertions.assertTrue(body.contains("test://catalog/static"), body);
 				}
 			});
-			Assertions.assertEquals(9, providedInstances.get());
+			Assertions.assertEquals(10, providedInstances.get());
 		}
 	}
 
@@ -550,7 +566,7 @@ public class McpAnnotatedResourceProcessorRuntimeTests {
 				    resourceListCacheScope = McpCacheScope.PUBLIC,
 				    resourceTemplateListCacheTimeToLiveInMilliseconds = 450)
 				public final class ResourceEndpoint {
-				  public ResourceEndpoint() {}
+				  public ResourceEndpoint(String dependency) {}
 
 				  @McpResource(protocolVersions = {com.soklet.McpProtocolVersion.V2025_06_18, com.soklet.McpProtocolVersion.V2025_11_25, com.soklet.McpProtocolVersion.V2026_07_28},
 				      uri = "test://catalog/static",
@@ -578,7 +594,7 @@ public class McpAnnotatedResourceProcessorRuntimeTests {
 				  }
 
 				  @McpResource(protocolVersions = {com.soklet.McpProtocolVersion.V2025_06_18, com.soklet.McpProtocolVersion.V2025_11_25, com.soklet.McpProtocolVersion.V2026_07_28},
-				      uri = "test://catalog/item/{identifier}/{section}",
+				      uri = "test://catalog/item/{identifier}/{section}{?view}",
 				      name = "catalog-item",
 				      cacheTimeToLiveInMilliseconds = 250)
 				  public McpCompleteResult templateResource(
@@ -586,12 +602,13 @@ public class McpAnnotatedResourceProcessorRuntimeTests {
 				      @McpResourceUriParameter String identifier,
 				      McpResourceReadContext resource,
 				      @McpResourceUriParameter(name = "section") String part,
+				      @McpResourceUriParameter java.util.Optional<String> view,
 				      CancelationToken cancelationToken,
 				      java.util.Optional<McpProgressReporter> progressReporter,
 				      McpInvocationFeatures features) {
 				    McpResourceOutput output = McpResourceOutput.withContent(
 				        McpTextResourceContents.withUriAndText(
-				            resource.getUri(), identifier + "|" + part + "|"
+				            resource.getUri(), identifier + "|" + part + "|" + view.orElse("(omitted)") + "|"
 				                + resource.getUri() + "|" + (request != null) + "|"
 				                + (features != null
 				                    && cancelationToken

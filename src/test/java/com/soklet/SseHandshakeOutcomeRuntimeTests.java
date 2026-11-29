@@ -17,13 +17,18 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.net.Socket;
+import java.nio.channels.FileChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -78,6 +83,168 @@ class SseHandshakeOutcomeRuntimeTests {
 			assertFalse(failed.getHttpRequestResult().getMarshaledResponse().getBody().isPresent());
 			assertEquals(0, f.resource.calls.get());
 			assertEquals(0, f.resource.initializers.get());
+		});
+	}
+
+	@Test
+	void rewritingHeadToGetCannotInvokeAnEventSourceOrOpenAStream() throws Exception {
+		RequestInterceptor rewrite = new RequestInterceptor() {
+			@Override public void wrapRequest(ServerType type, Request request, java.util.function.Consumer<Request> processor) {
+				processor.accept(request.copy().httpMethod(HttpMethod.GET).finish());
+			}
+		};
+		for (boolean live : List.of(false, true)) {
+			Fixture fixture = new Fixture(1, 1, ResponseMarshaler.defaultInstance(), Duration.ofSeconds(10), rewrite);
+			if (live) {
+				fixture.verifyShutdown(Soklet.run(fixture.config, () -> {
+					try (Socket socket = fixture.request(HttpMethod.HEAD, "ok")) {
+						String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+						assertTrue(response.startsWith("HTTP/1.1 405"), response);
+						assertEquals(Set.of("GET", "OPTIONS"), allow(response));
+						assertTrue(response.endsWith("\r\n\r\n"), response);
+					}
+				}));
+			} else {
+				SokletSimulator.run(SimulatorConfig.fromSokletConfig(fixture.config), simulator -> {
+					var rejected = assertInstanceOf(SseRequestResult.RequestFailed.class,
+							simulator.performSseRequest(Request.fromPath(HttpMethod.HEAD, "/events/ok")));
+					MarshaledResponse response = rejected.getHttpRequestResult().getMarshaledResponse();
+					assertEquals(405, response.getStatusCode());
+					assertTrue(response.getBody().isEmpty());
+				});
+			}
+			assertEquals(0, fixture.resource.calls.get());
+			assertEquals(0, fixture.resource.initializers.get());
+			assertTrue(fixture.streamEvents.isEmpty());
+			assertEquals(List.of(new Failure("HANDSHAKE_REJECTED", null)), fixture.handshakeFailures);
+		}
+	}
+
+	@Test
+	void transportChecksTheWireMethodAndDecoratedResponseBeforeAdmittingAStream() throws Exception {
+		for (boolean live : List.of(false, true)) {
+			Fixture fixture = new Fixture(1, 1, ResponseMarshaler.defaultInstance());
+			AtomicInteger acknowledged = new AtomicInteger();
+			if (live) {
+				SseServer decorator = new SseServer() {
+					@Override public TransportIdentity getTransportIdentity() { return fixture.server.getTransportIdentity(); }
+					@Override public TransportRuntime attach(SseTransportAttachmentContext context, StartupContext startup) {
+						return context.attachTransparentDelegate(fixture.server, decorateHandshake(context.getAdmissionFencedRequestHandler(), acknowledged));
+					}
+					@Override public Optional<? extends SseBroadcaster> acquireBroadcaster(ResourcePath path) {
+						return fixture.server.acquireBroadcaster(path);
+					}
+				};
+				SokletConfig config = SokletConfig.withSseServer(decorator)
+						.resourceMethodResolver(fixture.config.getResourceMethodResolver()).instanceProvider(fixture.config.getInstanceProvider())
+						.lifecycleObservers(fixture.config.getLifecycleObservers()).lifecyclePolicy(fixture.config.getLifecyclePolicy()).build();
+				fixture.verifyShutdown(Soklet.run(config, () -> {
+					try (Socket socket = fixture.request(HttpMethod.HEAD, "ok")) {
+						String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+						assertTrue(response.startsWith("HTTP/1.1 405"), response);
+						assertTrue(response.endsWith("\r\n\r\n"), response);
+					}
+					await(() -> fixture.handshakeFailures.size() == 1);
+					try (Socket socket = fixture.request(HttpMethod.GET, "paused")) {
+						String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+						assertTrue(response.startsWith("HTTP/1.1 503"), response);
+						assertTrue(response.endsWith("\r\n\r\npaused"), response);
+						assertFalse(response.contains("Set-Cookie:"), response);
+						assertTrue(response.contains("\r\nDate: "), response);
+					}
+					await(() -> fixture.handshakeFailures.size() == 2);
+					try (Socket socket = fixture.request(HttpMethod.GET, "bad-charset")) {
+						assertTrue(readHead(socket).startsWith("HTTP/1.1 500"));
+					}
+					await(() -> fixture.handshakeFailures.size() == 3);
+					try (Socket socket = fixture.request(HttpMethod.GET, "missing-method")) {
+						assertTrue(readHead(socket).startsWith("HTTP/1.1 500"));
+					}
+					await(() -> fixture.handshakeFailures.size() == 4);
+					assertTrue(fixture.streamEvents.isEmpty());
+					try (Socket socket = fixture.request(HttpMethod.GET, "decorated")) {
+						String head = readHead(socket);
+						assertTrue(head.startsWith("HTTP/1.1 200"), head);
+						assertTrue(head.lines().anyMatch(line -> line.equalsIgnoreCase("Connection: close")), head);
+						assertFalse(head.lines().anyMatch(line -> line.toLowerCase(java.util.Locale.ROOT).startsWith("keep-alive:")), head);
+						assertTrue(head.contains("X-Decorated: yes"), head);
+						assertTrue(head.contains("\r\nDate: "), head);
+						await(() -> fixture.resource.initializers.get() == 1);
+					}
+				}));
+			} else {
+				SimulatorConfig config = SimulatorConfig.fromSokletConfig(fixture.config);
+				SokletSimulator.run(config, simulator -> {
+					Soklet.MockSseServer server = config.simulatedSseServer();
+					server.initialize(server.getSokletConfig().orElseThrow(), decorateHandshake(server.getRequestHandler().orElseThrow(), acknowledged));
+					var rejected = assertInstanceOf(SseRequestResult.RequestFailed.class,
+							simulator.performSseRequest(Request.fromPath(HttpMethod.HEAD, "/events/ok")));
+					MarshaledResponse response = rejected.getHttpRequestResult().getMarshaledResponse();
+					assertEquals(405, response.getStatusCode());
+					assertTrue(response.getBody().isEmpty());
+					await(() -> fixture.handshakeFailures.size() == 1);
+					var paused = assertInstanceOf(SseRequestResult.RequestFailed.class,
+							simulator.performSseRequest(Request.fromPath(HttpMethod.GET, "/events/paused"))).getHttpRequestResult();
+					assertTrue(paused.getSseHandshakeResult().isEmpty());
+					assertEquals(503, paused.getMarshaledResponse().getStatusCode());
+					assertEquals("paused", new String(paused.getMarshaledResponse().bodyBytesOrEmpty(), StandardCharsets.UTF_8));
+					assertFalse(paused.getMarshaledResponse().getHeaders().containsKey("Set-Cookie"));
+					assertTrue(paused.getMarshaledResponse().getCookies().isEmpty());
+					assertTrue(HttpDate.fromHeaderValue(paused.getMarshaledResponse().getHeaders().get("Date").getFirst()).isPresent());
+					await(() -> fixture.handshakeFailures.size() == 2);
+					var failed = assertInstanceOf(SseRequestResult.RequestFailed.class,
+							simulator.performSseRequest(Request.fromPath(HttpMethod.GET, "/events/bad-charset"))).getHttpRequestResult();
+					assertEquals(500, failed.getMarshaledResponse().getStatusCode());
+					await(() -> fixture.handshakeFailures.size() == 3);
+					var missingMethod = assertInstanceOf(SseRequestResult.RequestFailed.class,
+							simulator.performSseRequest(Request.fromPath(HttpMethod.GET, "/events/missing-method")));
+					assertEquals(500, missingMethod.getHttpRequestResult().getMarshaledResponse().getStatusCode());
+					await(() -> fixture.handshakeFailures.size() == 4);
+					assertTrue(fixture.streamEvents.isEmpty());
+					try (var accepted = assertInstanceOf(SseRequestResult.HandshakeAccepted.class,
+							simulator.performSseRequest(Request.fromPath(HttpMethod.GET, "/events/decorated")))) {
+						Map<String, List<String>> headers = accepted.getHttpRequestResult().getMarshaledResponse().getHeaders();
+						assertEquals(List.of("close"), headers.get("Connection"));
+						assertFalse(headers.containsKey("Keep-Alive"));
+						assertEquals(List.of("yes"), headers.get("X-Decorated"));
+						assertTrue(HttpDate.fromHeaderValue(headers.get("Date").getFirst()).isPresent());
+					}
+				});
+			}
+			assertEquals(5, fixture.resource.calls.get());
+			assertEquals(1, fixture.resource.initializers.get());
+			assertEquals(2, acknowledged.get(), "Successful accepted and finite writes must return normally to their decorator");
+			assertEquals(List.of("HANDSHAKE_REJECTED", "HANDSHAKE_REJECTED", "INTERNAL_ERROR", "INTERNAL_ERROR"),
+					fixture.handshakeFailures.stream().map(Failure::reason).toList());
+			assertInstanceOf(IllegalArgumentException.class, fixture.handshakeFailures.get(2).cause());
+			assertInstanceOf(IllegalStateException.class, fixture.handshakeFailures.getLast().cause());
+			assertEquals(List.of(405, 503, 500, 500, 200), fixture.writeStatuses);
+			assertEquals(List.of("close"), fixture.writtenHeaders.getLast().get("Connection"));
+			assertFalse(fixture.writtenHeaders.getLast().containsKey("Keep-Alive"));
+			assertEquals(List.of("yes"), fixture.writtenHeaders.getLast().get("X-Decorated"));
+		}
+	}
+
+	private static SseServer.RequestHandler decorateHandshake(SseServer.RequestHandler upstream, AtomicInteger acknowledged) {
+		return (request, consumer) -> upstream.handleRequest(request.copy().httpMethod(HttpMethod.GET).finish(), offered -> {
+			MarshaledResponse response = offered.getMarshaledResponse();
+			if (request.getPath().endsWith("/paused"))
+				response = MarshaledResponse.withStatusCode(503).body("paused".getBytes(StandardCharsets.UTF_8))
+						.headers(Map.of("Connection", List.of("sEt-CoOkIe"), "Set-Cookie", List.of("raw=value"), "Date", List.of()))
+						.cookies(List.of(ResponseCookie.with("structured", "value").build())).build();
+			else if (request.getPath().endsWith("/bad-charset"))
+				response = response.copy().headers(headers -> headers.put("Content-Type", List.of("text/event-stream; charset=latin1"))).finish();
+			else if (request.getPath().endsWith("/decorated"))
+				response = response.copy().headers(headers -> {
+					headers.put("Connection", List.of("keep-alive"));
+					headers.put("Keep-Alive", List.of("timeout=60"));
+					headers.put("X-Decorated", List.of("yes"));
+					headers.put("Date", List.of());
+				}).finish();
+			HttpRequestResult.Copier copy = offered.copy().marshaledResponse(response);
+			if (request.getPath().endsWith("/missing-method")) copy.resourceMethod(null);
+			consumer.accept(copy.finish());
+			if (request.getPath().endsWith("/decorated") || request.getPath().endsWith("/paused")) acknowledged.incrementAndGet();
 		});
 	}
 
@@ -251,6 +418,136 @@ class SseHandshakeOutcomeRuntimeTests {
 	}
 
 	@Test
+	void liveCapacityRejectionUsesEffectiveRequestAndReportsFinalWrite(@TempDir Path directory) throws Exception {
+		assertLateCapacityRejection(true, directory);
+	}
+
+	@Test
+	void simulatedCapacityRejectionUsesEffectiveRequestAndReportsFinalWrite(@TempDir Path directory) throws Exception {
+		assertLateCapacityRejection(false, directory);
+	}
+
+	private static void assertLateCapacityRejection(boolean live, Path directory) throws Exception {
+		List<String> capacityPaths = new CopyOnWriteArrayList<>();
+		RequestInterceptor interceptor = new RequestInterceptor() {
+			@Override public void wrapRequest(ServerType type, Request request, java.util.function.Consumer<Request> processor) {
+				processor.accept(request.copy().path(request.getPath().replace("alias", "routed")).finish());
+			}
+		};
+		ResponseMarshaler marshaler = ResponseMarshaler.builder().serviceUnavailableHandler((request, method) -> {
+			capacityPaths.add(request.getPath());
+			if (request.getPath().endsWith("gone"))
+				return MarshaledResponse.withStatusCode(503)
+						.body(new MarshaledResponseBody.File(directory.resolve("gone"), 0L, 3L)).build();
+			return MarshaledResponse.fromStatusCode(503);
+		}).build();
+		Fixture f = new Fixture(1, 0, marshaler, Duration.ofSeconds(10), interceptor);
+		if (live) {
+			f.verifyShutdown(Soklet.run(f.config, () -> {
+				try (Socket held = f.request(HttpMethod.GET, "ok")) {
+					assertTrue(readHead(held).startsWith("HTTP/1.1 200"));
+					await(() -> !f.streamEvents.isEmpty());
+					try (Socket rejected = f.request(HttpMethod.GET, "alias")) {
+						assertTrue(readHead(rejected).startsWith("HTTP/1.1 503"));
+					}
+					await(() -> f.handshakeFailures.size() == 1);
+					try (Socket rejected = f.request(HttpMethod.GET, "alias-gone")) {
+						assertTrue(readHead(rejected).startsWith("HTTP/1.1 500"));
+					}
+					await(() -> f.handshakeFailures.size() == 2);
+				}
+			}));
+		} else {
+			SokletSimulator.run(SimulatorConfig.fromSokletConfig(f.config), simulator -> {
+				try (var held = assertInstanceOf(SseRequestResult.HandshakeAccepted.class,
+						simulator.performSseRequest(Request.fromPath(HttpMethod.GET, "/events/ok")))) {
+					var rejected = assertInstanceOf(SseRequestResult.RequestFailed.class,
+							simulator.performSseRequest(Request.fromPath(HttpMethod.GET, "/events/alias")));
+					assertEquals(503, rejected.getHttpRequestResult().getMarshaledResponse().getStatusCode());
+					await(() -> f.handshakeFailures.size() == 1);
+					var failed = assertInstanceOf(SseRequestResult.RequestFailed.class,
+							simulator.performSseRequest(Request.fromPath(HttpMethod.GET, "/events/alias-gone")));
+					assertEquals(500, failed.getHttpRequestResult().getMarshaledResponse().getStatusCode());
+					await(() -> f.handshakeFailures.size() == 2);
+				}
+			});
+		}
+		assertEquals(List.of("/events/routed", "/events/routed-gone"), capacityPaths);
+		assertEquals(List.of(200, 503, 500), f.writeStatuses);
+		assertEquals(List.of("CAPACITY_EXCEEDED", "INTERNAL_ERROR"), f.handshakeFailures.stream().map(Failure::reason).toList());
+		assertInstanceOf(java.nio.file.NoSuchFileException.class,
+				assertInstanceOf(java.io.UncheckedIOException.class, f.handshakeFailures.get(1).cause()).getCause());
+	}
+
+	@Test
+	void connectionLimitReturns500WhenTheOverloadFileIsUnavailable(@TempDir Path directory) throws Exception {
+		ResponseMarshaler marshaler = ResponseMarshaler.builder().serviceUnavailableHandler((request, method) ->
+				MarshaledResponse.withStatusCode(503)
+						.body(new MarshaledResponseBody.File(directory.resolve("missing"), 0L, 3L)).build()).build();
+		Fixture fixture = new Fixture(8, 1, marshaler);
+		fixture.verifyShutdown(Soklet.run(fixture.config, () -> {
+			try (Socket held = fixture.request(HttpMethod.GET, "ok")) {
+				assertTrue(readHead(held).startsWith("HTTP/1.1 200"));
+				await(() -> fixture.server.getActiveConnectionCount() == 1 && !fixture.streamEvents.isEmpty());
+				try (Socket rejected = fixture.request(HttpMethod.GET, "ok")) {
+					assertTrue(readHead(rejected).startsWith("HTTP/1.1 500"));
+				}
+				await(() -> fixture.handshakeFailures.size() == 1);
+				Failure failure = fixture.handshakeFailures.get(0);
+				assertEquals("INTERNAL_ERROR", failure.reason());
+				assertInstanceOf(java.nio.file.NoSuchFileException.class,
+						assertInstanceOf(java.io.UncheckedIOException.class, failure.cause()).getCause());
+				assertEquals(1, fixture.resource.calls.get());
+				assertEquals(List.of(MetricsCollector.TransportFailureReason.RESPONSE_READY_ERROR), fixture.transportFailures);
+			}
+		}));
+	}
+
+	@Test
+	void checkedPostProcessorFailureReleasesOnlyOwnedOverloadFiles(@TempDir Path directory) throws Exception {
+		Path file = Files.writeString(directory.resolve("maintenance.txt"), "maintenance");
+		for (boolean live : List.of(false, true)) {
+			for (boolean owned : List.of(false, true)) {
+				try (FileChannel channel = FileChannel.open(file)) {
+					IOException failure = new IOException("post-processing the overload response failed");
+					ResponseMarshaler marshaler = ResponseMarshaler.builder().serviceUnavailableHandler((request, method) ->
+							MarshaledResponse.withStatusCode(503).body(channel, 0L, 11L, owned).build())
+							.postProcessor(response -> {
+								if (response.getStatusCode() == 503) throw unchecked(failure);
+									return response;
+								}).build();
+					Fixture fixture = new Fixture(1, 0, marshaler);
+					if (live) {
+							fixture.verifyShutdown(Soklet.run(fixture.config, () -> {
+								try (Socket held = fixture.request(HttpMethod.GET, "ok")) {
+									assertTrue(readHead(held).startsWith("HTTP/1.1 200"));
+									try (Socket rejected = fixture.request(HttpMethod.GET, "ok")) {
+										assertTrue(readHead(rejected).startsWith("HTTP/1.1 500"));
+									}
+							}
+							}));
+						} else {
+							SokletSimulator.run(SimulatorConfig.fromSokletConfig(fixture.config), simulator -> {
+								Request request = Request.fromPath(HttpMethod.GET, "/events/ok");
+								try (var held = assertInstanceOf(SseRequestResult.HandshakeAccepted.class, simulator.performSseRequest(request))) {
+									var rejected = assertInstanceOf(SseRequestResult.RequestFailed.class, simulator.performSseRequest(request));
+										assertEquals(500, rejected.getHttpRequestResult().getMarshaledResponse().getStatusCode());
+									}
+							});
+						}
+					assertEquals(List.of(new Failure("INTERNAL_ERROR", failure)), fixture.handshakeFailures);
+					assertEquals(!owned, channel.isOpen());
+				}
+			}
+		}
+	}
+
+	@SuppressWarnings("unchecked")
+	private static <T extends Throwable> RuntimeException unchecked(Throwable failure) throws T {
+		throw (T) failure;
+	}
+
+	@Test
 	void capacityMarshalerFailureWritesFailsafeAndPreservesItsCause() throws Exception {
 		IllegalStateException failure = new IllegalStateException("capacity response failed");
 		ResponseMarshaler marshaler = ResponseMarshaler.builder()
@@ -405,6 +702,8 @@ class SseHandshakeOutcomeRuntimeTests {
 		final List<String> metricEvents = new CopyOnWriteArrayList<>();
 		final List<String> connectionRejections = new CopyOnWriteArrayList<>();
 		final List<Failure> handshakeFailures = new CopyOnWriteArrayList<>();
+		final List<Integer> writeStatuses = new CopyOnWriteArrayList<>();
+		final List<Map<String, List<String>>> writtenHeaders = new CopyOnWriteArrayList<>();
 		final List<StreamTermination> terminations = new CopyOnWriteArrayList<>();
 		final AtomicReference<SseConnection> establishedConnection = new AtomicReference<>();
 		final List<LogEvent> logs = new CopyOnWriteArrayList<>();
@@ -460,6 +759,11 @@ class SseHandshakeOutcomeRuntimeTests {
 						@Override public void didFailToAcceptConnection(ServerType serverType, java.net.InetSocketAddress remoteAddress,
 								ConnectionRejectionReason reason, Throwable failure) {
 							connectionRejections.add(reason.name());
+						}
+						@Override public void didWriteResponse(ServerType serverType, Request request, ResourceMethod method,
+								MarshaledResponse response, Duration duration) {
+							writtenHeaders.add(response.getHeaders());
+							writeStatuses.add(response.getStatusCode());
 						}
 						@Override public void willWriteResponse(ServerType serverType, Request request,
 								ResourceMethod resourceMethod, MarshaledResponse response) {

@@ -115,6 +115,7 @@ import com.soklet.McpAdmissionDecision;
 import com.soklet.McpAdmissionIdentity;
 import com.soklet.McpAdmissionRejection;
 import com.soklet.McpJsonRpcError;
+import com.soklet.McpProtectedResourceMetadata;
 import com.soklet.Request;
 
 import java.net.URI;
@@ -124,9 +125,13 @@ import java.util.Optional;
 
 public final class OAuthAdmissionController
     implements McpAdmissionController {
-  private static final URI RESOURCE_METADATA_URI = URI.create(
-      "https://api.example.com/.well-known/"
-          + "oauth-protected-resource/catalog/mcp");
+  static final McpProtectedResourceMetadata METADATA =
+      McpProtectedResourceMetadata.withResourceUriAndAuthorizationServers(
+              URI.create("https://api.example.com/catalog/mcp"),
+              List.of(URI.create("https://id.example.com")))
+          .supportedScopes(List.of("mcp:discover", "mcp:tools:call:catalog.search",
+              "mcp:prompts:get", "mcp:resources:read", "mcp:subscriptions:listen"))
+          .build();
   private static final Map<String, String> TOOL_SCOPES = Map.of(
       "catalog.search", "mcp:tools:call:catalog.search");
 
@@ -212,8 +217,7 @@ public final class OAuthAdmissionController
   private static McpAdmissionDecision unauthorized(
       String scope, boolean invalidToken) {
     BearerAuthenticationChallenge.Builder challenge =
-        BearerAuthenticationChallenge
-            .withResourceMetadataUri(RESOURCE_METADATA_URI)
+        METADATA.bearerChallengeBuilder()
             .requiredScopes(List.of(scope));
     if (invalidToken) {
       challenge.error(BearerAuthenticationError.INVALID_TOKEN);
@@ -228,8 +232,7 @@ public final class OAuthAdmissionController
 
   private static McpAdmissionDecision forbidden(String scope) {
     BearerAuthenticationChallenge challenge =
-        BearerAuthenticationChallenge
-            .withResourceMetadataUri(RESOURCE_METADATA_URI)
+        METADATA.bearerChallengeBuilder()
             .error(BearerAuthenticationError.INSUFFICIENT_SCOPE)
             .requiredScopes(List.of(scope))
             .build();
@@ -291,33 +294,28 @@ whose partitioning and failure mode match the deployment.
 
 ## Protected resource metadata
 
-Serve metadata from application-owned ordinary HTTP infrastructure or a
-gateway, not from the dedicated MCP listener. For example, an HTTPS response at
-`https://api.example.com/.well-known/oauth-protected-resource/catalog/mcp`
-might be:
+Use the admission controller's metadata object for the public GET route in the same application package.
+A client can fetch the document before it has a token.
 
-```http
-HTTP/1.1 200 OK
-Content-Type: application/json
-Cache-Control: public, max-age=300
+```java
+package example.security;
 
-{
-  "resource": "https://api.example.com/catalog/mcp",
-  "authorization_servers": ["https://id.example.com"],
-  "scopes_supported": [
-    "mcp:discover",
-    "mcp:tools:call:catalog.search",
-    "mcp:prompts:get",
-    "mcp:resources:read",
-    "mcp:subscriptions:listen"
-  ]
+import com.soklet.MarshaledResponse;
+import com.soklet.annotation.GET;
+
+public class OAuthDiscoveryResource {
+  @GET("/.well-known/oauth-protected-resource/catalog/mcp")
+  public MarshaledResponse metadata() {
+    return OAuthAdmissionController.METADATA.toMarshaledResponse();
+  }
 }
 ```
 
-The application or gateway owns this response, its standards compliance, and
-its synchronization with the actual audience, issuer, and scope policy. The
-MCP listener itself is intentionally `POST`-only and does not become a general
-OAuth metadata server.
+Route this path to the ordinary HTTP listener. For a gateway or static host, publish
+`METADATA.getJson()` as `application/json` at `METADATA.getResourceMetadataUri()`.
+The helper uses the configured public HTTPS resource URI, including any path prefix.
+The same URI and issuers should be used for token verification. Select the scopes
+required for each operation when constructing its challenge.
 
 ## Expected failures
 

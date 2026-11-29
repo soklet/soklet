@@ -16,6 +16,7 @@
 
 package com.soklet;
 
+import com.soklet.internal.util.GenericTypes;
 import com.soklet.annotation.FormParameter;
 import com.soklet.annotation.Multipart;
 import com.soklet.annotation.PathParameter;
@@ -23,7 +24,7 @@ import com.soklet.annotation.QueryParameter;
 import com.soklet.annotation.RequestBody;
 import com.soklet.annotation.RequestCookie;
 import com.soklet.annotation.RequestHeader;
-import com.soklet.converter.ValueConversionException;
+import com.soklet.converter.ValueConversionResult;
 import com.soklet.converter.ValueConverter;
 import com.soklet.converter.ValueConverterRegistry;
 import com.soklet.exception.BadRequestException;
@@ -111,14 +112,14 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 	void warnAboutUnannotatedValueParameters(@NonNull ResourceMethod resourceMethod) {
 		if (!(this.sokletConfig.getInstanceProvider() instanceof DefaultInstanceProvider))
 			return;
-		Parameter[] parameters = requireNonNull(resourceMethod).getMethod().getParameters();
+		Parameter[] parameters = requireNonNull(resourceMethod).getBindingMethod().getParameters();
 		for (int index = 0; index < parameters.length; index++) {
 			Parameter parameter = parameters[index];
-			if (hasBasicTypeInjection(parameter.getType()) || hasRequestValueBinding(parameter))
+			Type bindingType = resourceMethod.getBindingParameterType(parameter);
+			if (ResourceMethodBindingValidation.hasBasicTypeInjection(GenericTypes.erasure(bindingType)) || hasRequestValueBinding(parameter))
 				continue;
-			ParameterType parameterType = new ParameterType(parameter);
-			if (MultipartField.class.equals(parameterType.getNormalizedType())
-					|| MultipartField.class.equals(parameterType.getListElementType().orElse(null)))
+			ParameterType parameterType = new ParameterType(bindingType);
+			if (parameterType.isMultipartField())
 				continue;
 			Type normalizedType = parameterType.getNormalizedType();
 			Class<?> rawType = null;
@@ -131,7 +132,7 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 				continue;
 			LogEvent event = LogEvent.with(LogEventType.RESOURCE_METHOD_UNANNOTATED_VALUE_PARAMETER,
 					format("Resource Method %s has an unannotated value parameter at index %d (%s). This parameter uses the default InstanceProvider rather than binding request data. Add a request-binding annotation if this is a request value, or configure a custom InstanceProvider for intentional injection.",
-							resourceMethod.getMethod(), index, parameter.getParameterizedType().getTypeName()))
+							resourceMethod.getMethod(), index, bindingType.getTypeName()))
 					.build();
 			try {
 				this.sokletConfig.getAggregateLifecycleObserver().didReceiveLogEvent(event);
@@ -157,22 +158,6 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 				|| parameter.isAnnotationPresent(RequestBody.class);
 	}
 
-	// Keep this aligned with extractBasicTypeInjection's dispatch precedence.
-	private static boolean hasBasicTypeInjection(@NonNull Class<?> type) {
-		return type == Request.class || type == ResourceMethod.class
-				|| InstanceProvider.class.isAssignableFrom(type)
-				|| RequestBodyMarshaler.class.isAssignableFrom(type)
-				|| ResponseMarshaler.class.isAssignableFrom(type)
-				|| ValueConverterRegistry.class.isAssignableFrom(type)
-				|| ResourceMethodResolver.class.isAssignableFrom(type)
-				|| ResourceMethodParameterProvider.class.isAssignableFrom(type)
-				|| LifecycleObserver.class.isAssignableFrom(type)
-				|| MetricsCollector.class.isAssignableFrom(type)
-				|| RequestInterceptor.class.isAssignableFrom(type)
-				|| CorsAuthorizer.class.isAssignableFrom(type)
-				|| SseServer.class.isAssignableFrom(type);
-	}
-
 	@NonNull
 	@Override
 	public List<@Nullable Object> parameterValuesForResourceMethod(@NonNull Request request,
@@ -182,7 +167,7 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 		requireNonNull(sokletConfig);
 		ResourceMethodBindingValidation.validate(resourceMethod);
 
-		Parameter[] parameters = resourceMethod.getMethod().getParameters();
+		Parameter[] parameters = resourceMethod.getBindingMethod().getParameters();
 		List<@Nullable Object> parametersToPass = new ArrayList<>(parameters.length);
 
 		for (int i = 0; i < parameters.length; ++i) {
@@ -216,7 +201,8 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 		SokletFrameworkSetup.validateNoRemovedHttpServerInjection(resourceMethod);
 
 		// First, support a few special injections based on type.
-		Class<?> basicParameterType = parameter.getType();
+		Type bindingType = resourceMethod.getBindingParameterType(parameter);
+		Class<?> basicParameterType = GenericTypes.erasure(bindingType);
 
 		Object basicTypeInjection = extractBasicTypeInjection(request, resourceMethod, basicParameterType);
 
@@ -226,7 +212,7 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 		// Ok, we're done with the basic by-type injections.
 		// Now, examine annotation data to determine special injections (e.g. query parameter value, request body, ...)
 
-		ParameterType parameterType = new ParameterType(parameter);
+		ParameterType parameterType = new ParameterType(bindingType);
 		PathParameter pathParameter = parameter.getAnnotation(PathParameter.class);
 
 		if (pathParameter != null) {
@@ -248,11 +234,11 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 			ResourcePathDeclaration.Component varargsComponent = resourceMethod.getResourcePathDeclaration().getVarargsComponent().orElse(null);
 			boolean varargsParameter = varargsComponent != null && Objects.equals(varargsComponent.getValue(), pathParameterName);
 
-			if (varargsParameter && !parameter.getType().equals(String.class))
+			if (varargsParameter && !basicParameterType.equals(String.class))
 				throw new IllegalStateException(format("Path parameter '%s' for resource method %s is defined as supporting varargs. Its type was declared as %s, but varargs path parameters must be of type %s.",
-						pathParameterName, resourceMethod, parameter.getType(), String.class));
+						pathParameterName, resourceMethod, bindingType, String.class));
 
-			ValueConverter<Object, Object> valueConverter = valueConverterFor(parameter, String.class, parameter.getType(), resourceMethod);
+			ValueConverter<Object, Object> valueConverter = pathValueConverterFor(parameter, resourceMethod);
 
 			// Zero matched suffix components is a present empty value, not a
 			// missing path parameter. Preserve it only for built-in conversion.
@@ -262,23 +248,15 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 			if (defaultEmptyVarargs)
 				return pathParameterValue;
 
-			Object result;
-
-			try {
-				Optional<Object> valueConverterResult = valueConverter.convert(pathParameterValue);
-				result = requireNonNullElse(valueConverterResult, Optional.empty()).orElse(null);
-			} catch (ValueConversionException ignored) {
-				throw new IllegalPathParameterException(
-						"A path parameter could not be converted to the resource method parameter type.",
-						pathParameterName, pathParameterValue);
-			}
-
-			if (result == null)
-				throw new IllegalPathParameterException(
+			return switch (valueConverter.convert(pathParameterValue)) {
+				case ValueConversionResult.Converted<Object> converted -> converted.getValue();
+				case ValueConversionResult.Empty<Object> ignored -> throw new IllegalPathParameterException(
 						"A path parameter did not produce a value for the resource method parameter.",
 						pathParameterName, pathParameterValue);
-
-			return result;
+				case ValueConversionResult.Invalid<Object> ignored -> throw new IllegalPathParameterException(
+						"A path parameter could not be converted to the resource method parameter type.",
+						pathParameterName, pathParameterValue);
+			};
 		}
 
 		QueryParameter queryParameter = parameter.getAnnotation(QueryParameter.class);
@@ -303,13 +281,8 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 
 		Multipart multipart = parameter.getAnnotation(Multipart.class);
 
-		String multipartFieldTypeName = MultipartField.class.getTypeName();
-		boolean isMultipartScalarType = multipartFieldTypeName.equals(parameterType.getNormalizedType().getTypeName());
-		boolean isMultipartListType = parameterType.getListElementType().isPresent()
-				&& multipartFieldTypeName.equals(parameterType.getListElementType().get().getTypeName());
-
 		// Multipart is either indicated by @Multipart annotation or the parameter is of type MultipartField
-		if (multipart != null || (isMultipartScalarType || isMultipartListType))
+		if (multipart != null || parameterType.isMultipartField())
 			return extractRequestMultipartValue(request, resourceMethod, parameter, multipart, parameterType);
 
 		RequestBody requestBody = parameter.getAnnotation(RequestBody.class);
@@ -374,10 +347,9 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 		}
 
 		// Don't recognize what's being asked for? Have the InstanceProvider try to vend something
-		if (parameterType.isWrappedInOptional())
-			return Optional.ofNullable(getSokletConfig().getInstanceProvider().provide(parameter));
-		else
-			return getSokletConfig().getInstanceProvider().provide(parameter);
+		InstanceProvider provider = getSokletConfig().getInstanceProvider();
+		Object value = provider.provide(parameter, parameterType.getNormalizedType());
+		return parameterType.isWrappedInOptional() ? Optional.ofNullable(value) : value;
 	}
 
 	@Nullable
@@ -502,7 +474,7 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 	}
 
 	@NonNull
-	protected String extractParameterName(@NonNull ResourceMethod resourceMethod,
+	private static String extractParameterName(@NonNull ResourceMethod resourceMethod,
 																				@NonNull Parameter parameter,
 																				@Nullable Annotation annotation,
 																				@Nullable String annotationValue) {
@@ -515,24 +487,42 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 			parameterName = parameter.getName();
 
 		if (parameterName == null) {
-			String message;
-
-			if (annotation == null)
-				message = format(
-						"Unable to automatically detect resource method parameter name. "
-								+ "You must compile with javac flag \"-parameters\" to preserve parameter names for reflection. Offending resource method was %s",
-						resourceMethod);
-			else
-				message = format(
-						"Unable to automatically detect resource method parameter name. "
-								+ "You must either explicitly specify a @%s name for parameter %s - for example, @%s(name=\"name-goes-here\") - "
-								+ "or compile with javac flag \"-parameters\" to preserve parameter names for reflection. Offending resource method was %s",
-						annotation.annotationType().getSimpleName(), parameter, annotation.annotationType().getSimpleName(), resourceMethod);
-
-			throw new IllegalArgumentException(message);
+			String binding = annotation == null ? Multipart.class.getSimpleName() : annotation.annotationType().getSimpleName();
+			throw new IllegalArgumentException(format(
+					"Unable to automatically detect resource method parameter name. "
+							+ "Specify @%s(name=\"...\") on parameter %s or compile with javac flag \"-parameters\". "
+							+ "Offending resource method was %s", binding, parameter, resourceMethod));
 		}
 
 		return parameterName;
+	}
+
+	static void validateParameterName(@NonNull ResourceMethod method, @NonNull Parameter parameter) {
+		Type bindingType = method.getBindingParameterType(parameter);
+		if (ResourceMethodBindingValidation.hasBasicTypeInjection(GenericTypes.erasure(bindingType)))
+			return;
+		for (Annotation annotation : parameter.getAnnotations()) {
+			String name = switch (annotation) {
+				case PathParameter binding -> binding.name();
+				case QueryParameter binding -> binding.name();
+				case FormParameter binding -> binding.name();
+				case RequestHeader binding -> binding.name();
+				case RequestCookie binding -> binding.name();
+				case Multipart binding -> binding.name();
+				default -> null;
+			};
+			if (name != null) {
+				String bindingName = extractParameterName(method, parameter, annotation, name);
+				if (annotation instanceof PathParameter && method.getResourcePathDeclaration().getComponents().stream()
+						.noneMatch(component -> component.getType() != ResourcePathDeclaration.ComponentType.LITERAL
+								&& component.getValue().equals(bindingName)))
+					throw new IllegalArgumentException(format("Resource Method %s has no placeholder matching its @PathParameter binding",
+							method.getMethod().toGenericString()));
+				return;
+			}
+		}
+		if (new ParameterType(bindingType).isMultipartField())
+			extractParameterName(method, parameter, null, null);
 	}
 
 	@Nullable
@@ -559,7 +549,7 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 				.optional(queryParameter.optional())
 				.values(new ArrayList<>(values))
 				.missingExceptionProvider((message, name) -> new MissingQueryParameterException(message, parameterName))
-				.illegalExceptionProvider((message, ignored, name, value, valueMetadatum) -> new IllegalQueryParameterException(message, parameterName, value))
+				.illegalExceptionProvider((message, value, valueMetadatum) -> new IllegalQueryParameterException(message, parameterName, value))
 				.build();
 
 		return extractRequestValue(requestValueExtractionConfig);
@@ -589,7 +579,7 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 				.optional(formParameter.optional())
 				.values(new ArrayList<>(values))
 				.missingExceptionProvider((message, name) -> new MissingFormParameterException(message, parameterName))
-				.illegalExceptionProvider((message, ignored, name, value, valueMetadatum) -> new IllegalFormParameterException(message, parameterName, value))
+				.illegalExceptionProvider((message, value, valueMetadatum) -> new IllegalFormParameterException(message, parameterName, value))
 				.build();
 
 		return extractRequestValue(requestValueExtractionConfig);
@@ -619,7 +609,7 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 				.optional(requestHeader.optional())
 				.values(new ArrayList<>(values))
 				.missingExceptionProvider((message, name) -> new MissingRequestHeaderException(message, parameterName))
-				.illegalExceptionProvider((message, ignored, name, value, valueMetadatum) -> new IllegalRequestHeaderException(message, parameterName, value))
+				.illegalExceptionProvider((message, value, valueMetadatum) -> new IllegalRequestHeaderException(message, parameterName, value))
 				.build();
 
 		return extractRequestValue(requestValueExtractionConfig);
@@ -646,7 +636,7 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 				.optional(requestCookie.optional())
 				.values(new ArrayList<>(values))
 				.missingExceptionProvider((message, name) -> new MissingRequestCookieException(message, parameterName))
-				.illegalExceptionProvider((message, ignored, name, value, valueMetadatum) -> new IllegalRequestCookieException(message, parameterName, value))
+				.illegalExceptionProvider((message, value, valueMetadatum) -> new IllegalRequestCookieException(message, parameterName, value))
 				.build();
 
 		return extractRequestValue(requestValueExtractionConfig);
@@ -686,17 +676,17 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 
 		ValueMetadatumConverter<MultipartField> valueMetadatumConverter = (MultipartField multipartField, Type toType, @Nullable ValueConverter<Object, Object> valueConverter) -> {
 			if (toType.equals(MultipartField.class))
-				return multipartField;
+				return ValueConversionResult.converted(multipartField);
 
 			if (toType.equals(String.class))
-				return multipartField.getDataAsString().orElse(null);
+				return multipartField.getDataAsString().<ValueConversionResult<?>>map(ValueConversionResult::converted)
+						.orElseGet(ValueConversionResult::empty);
 
 			if (toType.equals(byte[].class))
-				return multipartField.getData().orElse(null);
+				return multipartField.getData().<ValueConversionResult<?>>map(ValueConversionResult::converted)
+						.orElseGet(ValueConversionResult::empty);
 
-			ValueConverter<Object, Object> activeValueConverter = requireNonNull(valueConverter);
-			Optional<Object> valueConverterResult = activeValueConverter.convert(multipartField.getDataAsString().orElse(null));
-			return requireNonNullElse(valueConverterResult, Optional.empty()).orElse(null);
+			return requireNonNull(valueConverter).convert(multipartField.getDataAsString().orElse(null));
 		};
 
 		RequestValueExtractionConfig<MultipartField> requestValueExtractionConfig = new RequestValueExtractionConfig.Builder<MultipartField>(resourceMethod, parameter, parameterType, parameterName, parameterDescription)
@@ -705,7 +695,7 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 				.valuesMetadata(valuesMetadata)
 				.valueMetadatumConverter(valueMetadatumConverter)
 				.missingExceptionProvider((message, name) -> new MissingMultipartFieldException(message, parameterName))
-				.illegalExceptionProvider((message, ignored, name, value, valueMetadatum) -> new IllegalMultipartFieldException(message, requireNonNull(valueMetadatum)))
+				.illegalExceptionProvider((message, value, valueMetadatum) -> new IllegalMultipartFieldException(message, requireNonNull(valueMetadatum)))
 				.build();
 
 		return extractRequestValue(requestValueExtractionConfig);
@@ -735,127 +725,85 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 				? getSokletConfig().getValueConverterRegistry().get(String.class, toType).orElse(null)
 				: valueConverterFor(parameter, String.class, toType, resourceMethod);
 
-		// Special handling for Lists (support for multiple query parameters/headers/cookies with the same name)
+		boolean required = !parameterType.isWrappedInOptional() && !optional;
+		int count = returnMetadataInsteadOfValues ? valuesMetadata.size() : values.size();
 		if (parameterType.isList()) {
-			List<@Nullable Object> results = new ArrayList<>(values.size());
-
-			if (returnMetadataInsteadOfValues) {
-				ValueMetadatumConverter<T> activeValueMetadatumConverter = requireNonNull(valueMetadatumConverter);
-				for (int i = 0; i < valuesMetadata.size(); ++i) {
-					T valueMetadatum = valuesMetadata.get(i);
-
-					try {
-						Object converted = activeValueMetadatumConverter.convert(valueMetadatum, toType, valueConverter);
-						if (converted != null)
-							results.add(converted);
-					} catch (ValueConversionException e) {
-						throw illegalExceptionProvider.provide(
-								format("A %s could not be converted to the resource method parameter type.",
-										parameterDescription), e, parameterName, null,
-								valueMetadatum);
-					}
-				}
-			} else {
-				ValueConverter<Object, Object> activeValueConverter = requireNonNull(valueConverter);
-				for (int i = 0; i < values.size(); ++i) {
-					String value = values.get(i);
-
-					if (value != null && trimAggressivelyToNull(value) != null)
-						try {
-							Optional<Object> valueConverterResult = activeValueConverter.convert(value);
-							requireNonNullElse(valueConverterResult, Optional.empty()).ifPresent(results::add);
-						} catch (ValueConversionException e) {
-							throw illegalExceptionProvider.provide(
-									format("A %s could not be converted to the resource method parameter type.",
-											parameterDescription), e, parameterName, value,
-									valuesMetadata.size() > i ? valuesMetadata.get(i) : null);
-						}
-				}
+			List<Object> results = new ArrayList<>(count);
+			for (int i = 0; i < count; ++i) {
+				String value = returnMetadataInsteadOfValues ? null : values.get(i);
+				T metadata = i < valuesMetadata.size() ? valuesMetadata.get(i) : null;
+				if (!returnMetadataInsteadOfValues && trimAggressivelyToNull(value) == null)
+					continue;
+				ValueConversionResult<?> conversion = valueMetadatumConverter == null
+						? requireNonNull(valueConverter).convert(value)
+						: valueMetadatumConverter.convert(requireNonNull(metadata), toType, valueConverter);
+				Object converted = convertedValue(conversion, requestValueExtractionConfig, value, metadata);
+				if (converted != null)
+					results.add(converted);
 			}
 
-			boolean required = !parameterType.isWrappedInOptional() && !optional;
-
-			if (required && results.size() == 0)
+			if (required && results.isEmpty())
 				throw missingExceptionProvider.provide(
-						format("A required %s was not specified.", parameterDescription),
-						parameterName);
+						format("A required %s was not specified.", parameterDescription), parameterName);
 
-			return parameterType.isWrappedInOptional() ? (results.size() == 0 ? Optional.empty() : Optional.of(results)) : results;
+			return parameterType.isWrappedInOptional() ? (results.isEmpty() ? Optional.empty() : Optional.of(results)) : results;
 		}
 
-		// Non-list support
-		Object result;
+		T metadata = valuesMetadata.isEmpty() ? null : valuesMetadata.get(0);
+		if (count > 1) {
+			String duplicates = returnMetadataInsteadOfValues ? null : format("[%s]", String.join(", ", values));
+			throw illegalExceptionProvider.provide(
+					format("Multiple values were specified for a %s that requires a single value.", parameterDescription),
+					duplicates, metadata);
+		}
 
-		if (returnMetadataInsteadOfValues) {
-			// Check for multiple values when parameter is not a List and fail-fast instead of just picking the first value
-			if (valuesMetadata.size() > 1) {
-				throw illegalExceptionProvider.provide(
-						format("Multiple values were specified for a %s that requires a single value.",
-								parameterDescription),
-						new IllegalArgumentException("Multiple values provided for single-value parameter"),
-						parameterName, null, valuesMetadata.get(0));
-			}
-
-			result = valuesMetadata.size() > 0 ? valuesMetadata.get(0) : null;
-
-			if (result != null) {
-				ValueMetadatumConverter<T> activeValueMetadatumConverter = requireNonNull(valueMetadatumConverter);
-				try {
-					result = activeValueMetadatumConverter.convert((T) result, toType, valueConverter);
-				} catch (ValueConversionException e) {
-					throw illegalExceptionProvider.provide(
-							format("A %s could not be converted to the resource method parameter type.",
-									parameterDescription), e, parameterName, null,
-							valuesMetadata.size() > 0 ? valuesMetadata.get(0) : null);
-				}
-			}
-
-			boolean required = !parameterType.isWrappedInOptional() && !optional;
-
-			if (required && result == null)
-				throw missingExceptionProvider.provide(
-						format("A required %s was not specified.", parameterDescription),
-						parameterName);
+		Object result = null;
+		if (valueMetadatumConverter != null) {
+			if (metadata != null)
+				result = convertedValue(valueMetadatumConverter.convert(metadata, toType, valueConverter),
+						requestValueExtractionConfig, null, metadata);
 		} else {
-			// Check for multiple values when parameter is not a List and fail-fast instead of just picking the first value
-			if (values.size() > 1) {
-				String valuesAsString = format("[%s]", String.join(", ", values));
-
-				throw illegalExceptionProvider.provide(
-						format("Multiple values were specified for a %s that requires a single value.",
-								parameterDescription),
-						new IllegalArgumentException("Multiple values provided for single-value parameter"),
-						parameterName, valuesAsString, null);
-			}
-
-			String value = values.size() > 0 ? values.get(0) : null;
-
-			if (value != null && trimAggressivelyToNull(value) == null) value = null;
-
-			boolean required = !parameterType.isWrappedInOptional() && !optional;
-
+			String raw = values.isEmpty() ? null : values.get(0);
+			String value = trimAggressivelyToNull(raw) == null ? null : raw;
 			if (required && value == null)
 				throw missingExceptionProvider.provide(
-						format("A required %s was not specified.", parameterDescription),
-						parameterName);
+						format("A required %s was not specified.", parameterDescription), parameterName);
 
-			ValueConverter<Object, Object> activeValueConverter = requireNonNull(valueConverter);
-			try {
-				Optional<Object> valueConverterResult = activeValueConverter.convert(value);
-				result = requireNonNullElse(valueConverterResult, Optional.empty()).orElse(null);
-			} catch (ValueConversionException e) {
-				throw illegalExceptionProvider.provide(
-						format("A %s could not be converted to the resource method parameter type.",
-								parameterDescription), e, parameterName, value,
-						valuesMetadata.size() > 0 ? valuesMetadata.get(0) : null);
-			}
-			if (required && result == null)
-				throw missingExceptionProvider.provide(
-						format("A required %s did not produce a value.", parameterDescription),
-						parameterName);
+			result = convertedValue(requireNonNull(valueConverter).convert(value),
+					requestValueExtractionConfig, value, metadata);
 		}
 
+		if (required && result == null)
+			throw missingExceptionProvider.provide(valueMetadatumConverter == null
+					? format("A required %s did not produce a value.", parameterDescription)
+					: format("A required %s was not specified.", parameterDescription), parameterName);
+
 		return parameterType.isWrappedInOptional() ? Optional.ofNullable(result) : result;
+	}
+
+	@Nullable
+	private static <T> Object convertedValue(@NonNull ValueConversionResult<?> result,
+			@NonNull RequestValueExtractionConfig<T> config, @Nullable String value, @Nullable T metadata) {
+		return switch (result) {
+			case ValueConversionResult.Converted<?> converted -> converted.getValue();
+			case ValueConversionResult.Empty<?> ignored -> null;
+			case ValueConversionResult.Invalid<?> ignored -> throw config.getIllegalExceptionProvider().provide(
+					format("A %s could not be converted to the resource method parameter type.", config.getParameterDescription()),
+					value, metadata);
+		};
+	}
+
+	@NonNull
+	private ValueConverter<@NonNull Object, @NonNull Object> pathValueConverterFor(@NonNull Parameter parameter,
+			@NonNull ResourceMethod resourceMethod) {
+		Type target = resourceMethod.getBindingParameterType(parameter);
+		Class<?> rawTarget = GenericTypes.erasure(target);
+		ValueConverterRegistry registry = getSokletConfig().getValueConverterRegistry();
+		Optional<ValueConverter<Object, Object>> converter = registry.get(String.class, target);
+		// Older path bindings looked up the erased class. Keep an explicitly registered raw converter as a fallback.
+		if (converter.isEmpty() && !target.equals(rawTarget))
+			converter = registry.get(String.class, rawTarget);
+		return converter.orElseThrow(() -> valueConverterMissingException(parameter, String.class, target, resourceMethod));
 	}
 
 	@NonNull
@@ -905,18 +853,16 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 	protected interface IllegalExceptionProvider<T> {
 		@NonNull
 		RuntimeException provide(@NonNull String message,
-														 @NonNull Exception cause,
-														 @NonNull String name,
 														 @Nullable String value,
 														 @Nullable T valueMetadatum);
 	}
 
 	@FunctionalInterface
 	protected interface ValueMetadatumConverter<T> {
-		@Nullable
-		Object convert(@NonNull T valueMetadatum,
+		@NonNull
+		ValueConversionResult<?> convert(@NonNull T valueMetadatum,
 									 @NonNull Type toType,
-									 @Nullable ValueConverter<@NonNull Object, @NonNull Object> valueConverter) throws ValueConversionException;
+									 @Nullable ValueConverter<@NonNull Object, @NonNull Object> valueConverter);
 	}
 
 	@NotThreadSafe
@@ -1118,27 +1064,20 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 		@NonNull
 		private final Boolean wrappedInOptional;
 
-		public ParameterType(@NonNull Parameter parameter) {
-			requireNonNull(parameter);
-
-			Type normalizedType = parameter.getParameterizedType();
+		public ParameterType(@NonNull Type bindingType) {
+			Type normalizedType = requireNonNull(bindingType);
 			Type listElementType = null;
 			boolean wrappedInOptional = false;
 
-			if (Optional.class.equals(parameter.getType())) {
-				Type parameterizedType = parameter.getParameterizedType();
-				if (parameterizedType instanceof ParameterizedType parameterizedOptionalType)
+			if (Optional.class.equals(GenericTypes.erasure(bindingType))) {
+				if (bindingType instanceof ParameterizedType parameterizedOptionalType)
 					normalizedType = parameterizedOptionalType.getActualTypeArguments()[0];
 				wrappedInOptional = true;
 			}
 
 			// Special handling: determine if this property is a generic List
-			if (ParameterizedType.class.isAssignableFrom(normalizedType.getClass())) {
-				ParameterizedType parameterizedNormalizedType = (ParameterizedType) normalizedType;
-
-				if (parameterizedNormalizedType.getRawType().equals(List.class))
-					listElementType = parameterizedNormalizedType.getActualTypeArguments()[0];
-			}
+			if (normalizedType instanceof ParameterizedType list && list.getRawType().equals(List.class))
+				listElementType = list.getActualTypeArguments()[0];
 
 			this.normalizedType = normalizedType;
 			this.listElementType = listElementType;
@@ -1158,6 +1097,12 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 		@NonNull
 		public Boolean isList() {
 			return getListElementType().isPresent();
+		}
+
+		private boolean isMultipartField() {
+			String fieldType = MultipartField.class.getTypeName();
+			return fieldType.equals(this.normalizedType.getTypeName())
+					|| (this.listElementType != null && fieldType.equals(this.listElementType.getTypeName()));
 		}
 
 		@NonNull

@@ -71,7 +71,7 @@ public class McpResourcePublicRuntimeTests {
 		AtomicInteger reads = new AtomicInteger();
 		AtomicReference<Map<String, String>> captured = new AtomicReference<>();
 		McpResourceRegistration registration = McpResourceRegistration
-				.withUriTemplateAndName("http://[FE80::1]/{name}", "IPv6 resource", Set.of(McpProtocolVersion.V2026_07_28))
+				.withUriTemplateAndName("http://[FE80::{node}]/{name}", "IPv6 resource", Set.of(McpProtocolVersion.V2026_07_28))
 				.handler((request, resource, features) -> {
 					reads.incrementAndGet();
 					captured.set(resource.getUriTemplateVariables());
@@ -88,7 +88,7 @@ public class McpResourcePublicRuntimeTests {
 				.resourceMethodResolver(ResourceMethodResolver.fromMethods(Set.of())).build();
 		SokletSimulator.run(config, simulator -> {
 			for (String uri : List.of("http://[fe80::1%25ETH0]/resource", "http://[fe80::1%25eth0]/resource",
-					"HTTP://[fe80::1]/Report%20ABC")) {
+					"HTTP://[fe80::aB]/Report%20ABC")) {
 				Request request = Request.withPath(HttpMethod.POST, MCP_PATH).headers(Map.of(
 						"Host", List.of(LOOPBACK + ":0"), "Content-Type", List.of(JSON_MEDIA_TYPE),
 						"Accept", List.of(JSON_MEDIA_TYPE + ", text/event-stream"),
@@ -105,7 +105,7 @@ public class McpResourcePublicRuntimeTests {
 						Assertions.assertEquals(0, reads.get());
 					} else {
 						Assertions.assertEquals(200, response.getStatusCode(), body);
-						Assertions.assertEquals(Map.of("name", "Report ABC"), captured.get());
+						Assertions.assertEquals(Map.of("node", "aB", "name", "Report ABC"), captured.get());
 						Assertions.assertEquals(1, reads.get());
 						assertContains(body, uri);
 					}
@@ -678,7 +678,7 @@ public class McpResourcePublicRuntimeTests {
 	@Test
 	public void invalidResourceRoutingFailsDuringPublicServerBuild() {
 		for (String invalidTemplate : List.of(
-				"test://items/{+id}",
+				"test://items/{+id}/details",
 				"items/{id}",
 				"test://items/{id}/{id}",
 				"test://items/{first}{second}")) {
@@ -1352,13 +1352,72 @@ public class McpResourcePublicRuntimeTests {
 			Assertions.assertEquals(15, templateReads.get());
 			Assertions.assertEquals(3, exactReads.get());
 		});
-		for (String unsupported : List.of("file:///{+path}", "file:///{path*}", "file:///{path:5}")) {
+		for (String unsupported : List.of("file:///{+path}/tail", "file:///{path*}", "file:///{path:5}")) {
 			McpEndpoint unsupportedEndpoint = McpEndpoint.withPath(MCP_PATH,
 					McpImplementation.withNameAndVersion("unsupported-template", "1").build(), versions)
 					.resourceRegistrations(List.of(McpResourceRegistration.withUriTemplateAndName(unsupported, "Unsupported", versions)
 							.handler(resourceHandler()).build())).build();
 			Assertions.assertThrows(IllegalArgumentException.class, () -> serverBuilder(unsupportedEndpoint).build());
 		}
+	}
+
+	@Test
+	public void reservedPathAndQueryResourcesCanBeReadAndCompletedOnEveryRevision() throws Exception {
+		Set<McpProtocolVersion> versions = Set.of(McpProtocolVersion.V2025_06_18,
+				McpProtocolVersion.V2025_11_25, McpProtocolVersion.V2026_07_28);
+		String tree = "repo://tree/{+path}";
+		String classpath = "classpath:templates/{+entry}";
+		String tenants = "https://{tenant}.example.com/items/{item}";
+		String query = "catalog://items{?q,limit}";
+		AtomicReference<Map<String, String>> captures = new AtomicReference<>();
+		McpResourceReadHandler handler = (request, context, features) -> {
+			captures.set(context.getUriTemplateVariables());
+			return completeText(context.getUri(), "ok", "text/plain");
+		};
+		McpEndpoint endpoint = McpEndpoint.withPath(MCP_PATH,
+				McpImplementation.withNameAndVersion("templates", "1").build(), versions)
+				.resourceRegistrations(List.of(
+						McpResourceRegistration.withUriTemplateAndName(tree, "Tree", versions)
+								.handler(handler).build(),
+						McpResourceRegistration.withUriTemplateAndName(classpath, "Classpath", versions)
+								.handler(handler).build(),
+						McpResourceRegistration.withUriTemplateAndName(tenants, "Tenant items", versions)
+								.handler(handler).build(),
+						McpResourceRegistration.withUriTemplateAndName(query, "Search", versions).handler(handler)
+								.completionHandler((request, context, features) -> McpArgumentCompletionResult.fromValues(
+										List.of(context.getArgumentName() + "-complete")), versions).build())).build();
+		McpServer server = serverBuilder(endpoint).requestRateLimiter(context -> McpRateLimitDecision.allowed()).build();
+		Soklet.run(managedSokletConfig(server), () -> {
+			int port = server.getDiagnostics().getBoundAddress().orElseThrow().getPort();
+			for (McpProtocolVersion version : versions) {
+				String listMethod = "resources/templates/list";
+				HttpResponse<String> templates = version == McpProtocolVersion.V2026_07_28
+						? send(port, request("templates", listMethod, ""), listMethod)
+						: sendLegacy(port, version.getWireValue(), listMethod, "", null);
+				assertContains(templates.body(), "\"uriTemplate\":\"" + tree + "\"");
+				assertContains(templates.body(), "\"uriTemplate\":\"" + classpath + "\"");
+				assertContains(templates.body(), "\"uriTemplate\":\"" + tenants + "\"");
+				assertContains(templates.body(), "\"uriTemplate\":\"" + query + "\"");
+				for (Map.Entry<String, Map<String, String>> example : Map.of(
+						"repo://tree/src/main/App.java", Map.of("path", "src/main/App.java"),
+						"classpath:templates/mail/Welcome%20Page", Map.of("entry", "mail/Welcome Page"),
+						"HTTPS://Acme.EXAMPLE.com/items/Blue", Map.of("tenant", "Acme", "item", "Blue"),
+						"catalog://items?q=red%20shoe&limit=5", Map.of("q", "red shoe", "limit", "5"),
+						"catalog://items?limit=", Map.of("limit", ""),
+						"catalog://items", Map.<String, String>of()).entrySet()) {
+					HttpResponse<String> read = fileRead(port, version, example.getKey());
+					assertContains(read.body(), "\"text\":\"ok\"");
+					Assertions.assertEquals(example.getValue(), captures.get());
+				}
+				String method = "completion/complete";
+				String params = "\"ref\":{\"type\":\"ref/resource\",\"uri\":\"" + query
+						+ "\"},\"argument\":{\"name\":\"limit\",\"value\":\"1\"}";
+				HttpResponse<String> completion = version == McpProtocolVersion.V2026_07_28
+						? send(port, request("complete", method, "," + params), method)
+						: sendLegacy(port, version.getWireValue(), method, params, null);
+				assertContains(completion.body(), "\"values\":[\"limit-complete\"]");
+			}
+		});
 	}
 
 	private static HttpResponse<String> fileRead(int port, McpProtocolVersion protocolVersion, String uri) throws Exception {

@@ -531,6 +531,48 @@ public class McpHandlerInterceptionPublicRuntimeTests {
 		}
 	}
 
+	@Test
+	@Timeout(180)
+	public void returnedProtocolErrorsKeepTheHandlerOutcomeAndRevision() throws Exception {
+		for (McpProtocolVersion version : List.of(McpProtocolVersion.V2025_06_18,
+				McpProtocolVersion.V2025_11_25, McpProtocolVersion.V2026_07_28)) {
+			var error = McpProtocolErrorResult.fromError(intentionalFailure().getError());
+			var handlerResult = new AtomicReference<>(error);
+			var mode = new AtomicReference<>("forward");
+			McpServer server = errorServer(version, new AtomicReference<>(), handlerResult)
+					.handlerInterceptor((request, features, next) -> {
+						if (mode.get().equals("before"))
+							return error;
+						McpOperationResult result = next.proceed();
+						return switch (mode.get()) {
+							case "copy" -> McpProtocolErrorResult.fromError(handlerResult.get().getError());
+							case "earlier" -> error;
+							case "recover" -> McpCompleteResult.fromToolText("recovered");
+							default -> result;
+						};
+					}).build();
+			Soklet.run(managedSokletConfig(server), () -> {
+				int port = server.getDiagnostics().getBoundAddress().orElseThrow().getPort();
+				List<ErrorOperation> operations = errorOperations(version);
+				for (ErrorOperation operation : operations.subList(0, 3)) {
+					var response = sendErrorOperation(port, version, operation);
+					Assertions.assertEquals(version == McpProtocolVersion.V2026_07_28 ? 400 : 200,
+							response.statusCode(), response.body());
+					assertContains(response.body(), "\"code\":3001");
+				}
+				handlerResult.set(McpProtocolErrorResult.fromError(McpJsonRpcError.fromResourceNotFound(RESOURCE_URI)));
+				var missing = sendErrorOperation(port, version, operations.get(2));
+				assertContains(missing.body(), "\"code\":" + (version == McpProtocolVersion.V2026_07_28 ? -32602 : -32002));
+				for (String action : List.of("before", "copy", "earlier")) {
+					mode.set(action);
+					assertPrivateError(sendErrorOperation(port, version, operations.get(0)), version);
+				}
+				mode.set("recover");
+				assertContains(sendErrorOperation(port, version, operations.get(0)).body(), "recovered");
+			});
+		}
+	}
+
 	private static McpJsonRpcException intentionalFailure() {
 		return new McpJsonRpcException(McpJsonRpcError.fromApplication(3001, "Visible handler error",
 				McpJsonObject.builder().put("kind", "intentional").build()));
@@ -538,6 +580,11 @@ public class McpHandlerInterceptionPublicRuntimeTests {
 
 	private static McpServer.Builder errorServer(McpProtocolVersion protocolVersion,
 			AtomicReference<McpJsonRpcException> handlerFailure) {
+		return errorServer(protocolVersion, handlerFailure, new AtomicReference<>());
+	}
+
+	private static McpServer.Builder errorServer(McpProtocolVersion protocolVersion,
+			AtomicReference<McpJsonRpcException> handlerFailure, AtomicReference<McpProtocolErrorResult> handlerResult) {
 		Set<McpProtocolVersion> versions = Set.of(protocolVersion);
 		McpCompletionHandler completionHandler = (requestContext, completionContext, invocationFeatures) -> {
 			throwHandlerFailure(handlerFailure);
@@ -548,11 +595,15 @@ public class McpHandlerInterceptionPublicRuntimeTests {
 				.toolRegistrations(List.of(McpToolRegistration.withName(TOOL_NAME, versions).jsonObjectArguments()
 						.handler((requestContext, arguments, invocationFeatures) -> {
 							throwHandlerFailure(handlerFailure);
+							if (handlerResult.get() != null)
+								return handlerResult.get();
 							return McpCompleteResult.fromToolText("recovery");
 						}).build()))
 				.promptRegistrations(List.of(McpPromptRegistration.withName(PROMPT_NAME, versions)
 						.handler((requestContext, promptGetContext, invocationFeatures) -> {
 							throwHandlerFailure(handlerFailure);
+							if (handlerResult.get() != null)
+								return handlerResult.get();
 							return promptRecovery();
 						}).arguments(List.of(McpPromptArgumentDeclaration.withName("subject").build()))
 						.completionHandler(completionHandler, versions).build()))
@@ -560,6 +611,8 @@ public class McpHandlerInterceptionPublicRuntimeTests {
 						"test://interception/{subject}", "Resource", versions)
 						.handler((requestContext, resourceReadContext, invocationFeatures) -> {
 							throwHandlerFailure(handlerFailure);
+							if (handlerResult.get() != null)
+								return handlerResult.get();
 							return completeText(resourceReadContext.getUri(), "recovery");
 						}).completionHandler(completionHandler, versions).build()))
 				.resourceListHandler((requestContext, resourceListContext, invocationFeatures) -> {

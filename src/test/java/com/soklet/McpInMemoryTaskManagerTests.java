@@ -32,7 +32,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -48,6 +47,14 @@ import java.util.function.LongSupplier;
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  */
 public class McpInMemoryTaskManagerTests {
+	static McpTask assertApplied(McpTaskTransitionResult result) {
+		return Assertions.assertInstanceOf(McpTaskTransitionResult.Applied.class, result).getTask();
+	}
+
+	static McpTask assertInputAccepted(McpTaskInputRequestResult result) {
+		return Assertions.assertInstanceOf(McpTaskInputRequestResult.Accepted.class, result).getTask();
+	}
+
 	@Test
 	public void defaultsAndBuilderResetsAreFiniteAndValidated() {
 		McpInMemoryTaskManager defaults =
@@ -110,12 +117,12 @@ public class McpInMemoryTaskManagerTests {
 
 		try {
 			McpTask task = manager.createTask(control);
-			manager.markTaskWorking(task.getTaskId(), "Running");
+			assertApplied(manager.markTaskWorking(task.getTaskId(), "Running"));
 			McpInputRequest inputRequest = inputRequest("answer");
-			McpTask waiting = manager.requestTaskInput(task.getTaskId(),
-					Map.of("answer", inputRequest), "Waiting");
-			Assertions.assertSame(waiting, manager.requestTaskInput(
-					task.getTaskId(), Map.of("answer", inputRequest), "Waiting"));
+			McpTask waiting = assertInputAccepted(manager.requestTaskInput(task.getTaskId(),
+					Map.of("answer", inputRequest), "Waiting"));
+			Assertions.assertSame(waiting, assertInputAccepted(manager.requestTaskInput(
+					task.getTaskId(), Map.of("answer", inputRequest), "Waiting")));
 
 			manager.updateTask(updateContext(control.getRequestContext(),
 					task.getTaskId(), Map.of("answer", McpJsonObject.builder()
@@ -124,10 +131,14 @@ public class McpInMemoryTaskManagerTests {
 					task.getTaskId(), Map.of("answer", inputResponse("accepted"))));
 			manager.requestTaskCancelation(requestContext(
 					control.getRequestContext(), task.getTaskId()));
-			manager.completeTask(task.getTaskId(),
-					McpCompleteResult.fromToolText("done"), null);
-			Assertions.assertThrows(IllegalStateException.class, () ->
+			assertApplied(manager.completeTask(task.getTaskId(),
+					McpCompleteResult.fromToolText("done"), null));
+			Assertions.assertInstanceOf(McpTaskTransitionResult.AlreadyTerminal.class,
 					manager.cancelTask(task.getTaskId(), null));
+			McpTaskInputRequestResult.AlreadyTerminal terminal = Assertions.assertInstanceOf(
+					McpTaskInputRequestResult.AlreadyTerminal.class,
+					manager.requestTaskInput(task.getTaskId(), Map.of("answer", inputRequest), null));
+			Assertions.assertSame(manager.findTask(task.getTaskId()).orElseThrow(), terminal.getTask());
 
 			Assertions.assertEquals(List.of(
 					McpTaskStatus.WORKING,
@@ -240,8 +251,8 @@ public class McpInMemoryTaskManagerTests {
 		Assertions.assertFalse(manager.isTaskCancelationRequested(
 				task.getTaskId()));
 
-		manager.requestTaskInput(task.getTaskId(),
-				Map.of("answer", inputRequest("answer")), null);
+		assertInputAccepted(manager.requestTaskInput(task.getTaskId(),
+				Map.of("answer", inputRequest("answer")), null));
 		McpTaskNotFoundException unauthorizedUpdateFailure =
 				Assertions.assertThrows(McpTaskNotFoundException.class, () ->
 						manager.updateTask(updateContext(
@@ -274,26 +285,23 @@ public class McpInMemoryTaskManagerTests {
 		McpInputRequest firstRequest = inputRequest("first");
 		McpInputRequest secondRequest = inputRequest("second");
 
-		McpTask waiting = manager.requestTaskInput(task.getTaskId(), Map.of(
-				"first", firstRequest, "second", secondRequest), "Waiting");
+		McpTask waiting = assertInputAccepted(manager.requestTaskInput(task.getTaskId(), Map.of(
+				"first", firstRequest, "second", secondRequest), "Waiting"));
 		Assertions.assertEquals(McpTaskStatus.INPUT_REQUIRED,
 				waiting.getTaskStatus());
 		Assertions.assertEquals("Waiting",
 				waiting.getTaskStatusMessage().orElseThrow());
 		Assertions.assertEquals(2, waiting.getInputRequests().size());
 
-		McpTask idempotent = manager.requestTaskInput(task.getTaskId(),
-				Map.of("first", firstRequest), "Waiting");
+		McpTask idempotent = assertInputAccepted(manager.requestTaskInput(task.getTaskId(),
+				Map.of("first", firstRequest), "Waiting"));
 		Assertions.assertSame(waiting, idempotent);
 		Assertions.assertEquals(waiting.getInputRequests(),
 				idempotent.getInputRequests());
-		IllegalArgumentException reusedKeyFailure = Assertions.assertThrows(
-				IllegalArgumentException.class, () ->
-				manager.requestTaskInput(task.getTaskId(),
+		McpTaskInputRequestResult.KeyConflict conflict = Assertions.assertInstanceOf(
+				McpTaskInputRequestResult.KeyConflict.class, manager.requestTaskInput(task.getTaskId(),
 						Map.of("first", inputRequest("different")), null));
-		Assertions.assertFalse(reusedKeyFailure.getMessage().contains("first"));
-		Assertions.assertFalse(reusedKeyFailure.getMessage().contains(
-				task.getTaskId()));
+		Assertions.assertEquals("first", conflict.getKey());
 
 		manager.updateTask(updateContext(control.getRequestContext(),
 				task.getTaskId(), Map.of("first", McpJsonObject.builder()
@@ -313,7 +321,15 @@ public class McpInMemoryTaskManagerTests {
 				partiallyAnswered.getTaskStatus());
 		Assertions.assertEquals(List.of("second"),
 				List.copyOf(partiallyAnswered.getInputRequests().keySet()));
-		Assertions.assertThrows(IllegalStateException.class, () ->
+		List<String> retryEvents = new ArrayList<>();
+		try (var registration = manager.getTaskEventPublisher().orElseThrow().subscribe(retryEvents::add)) {
+			Assertions.assertSame(partiallyAnswered, assertInputAccepted(manager.requestTaskInput(
+					task.getTaskId(), Map.of("second", secondRequest), "Waiting")));
+			Assertions.assertInstanceOf(McpTaskInputRequestResult.PendingInputResponses.class,
+					manager.requestTaskInput(task.getTaskId(), Map.of("second", secondRequest), "New message"));
+		}
+		Assertions.assertTrue(retryEvents.isEmpty());
+		Assertions.assertInstanceOf(McpTaskInputRequestResult.PendingInputResponses.class,
 				manager.requestTaskInput(task.getTaskId(),
 						Map.of("third", inputRequest("third")), null));
 
@@ -335,30 +351,30 @@ public class McpInMemoryTaskManagerTests {
 		Assertions.assertEquals(inputResponse("answer-two"),
 				manager.takeTaskInputResponses(task.getTaskId())
 						.find("second").orElseThrow());
-		Assertions.assertThrows(IllegalArgumentException.class, () ->
+		Assertions.assertInstanceOf(McpTaskInputRequestResult.KeyConflict.class,
 				manager.requestTaskInput(task.getTaskId(),
 						Map.of("first", firstRequest), null));
 
 		McpTask arbitraryKeyTask = manager.createTask(
 				control("/one", "owner", "arbitrary-keys"));
-		McpTask arbitraryKeys = manager.requestTaskInput(
+		McpTask arbitraryKeys = assertInputAccepted(manager.requestTaskInput(
 				arbitraryKeyTask.getTaskId(),
 				Map.of("", inputRequest("empty"),
-						"   ", inputRequest("whitespace")), null);
+						"   ", inputRequest("whitespace")), null));
 		Assertions.assertTrue(arbitraryKeys.getInputRequests().containsKey(""));
 		Assertions.assertTrue(arbitraryKeys.getInputRequests().containsKey("   "));
 
 		McpTask supersededTask = manager.createTask(
 				control("/one", "owner", "superseded"));
-		manager.requestTaskInput(supersededTask.getTaskId(),
-				Map.of("superseded", inputRequest("superseded")), null);
-		manager.markTaskWorking(supersededTask.getTaskId(), null);
+		assertInputAccepted(manager.requestTaskInput(supersededTask.getTaskId(),
+				Map.of("superseded", inputRequest("superseded")), null));
+		assertApplied(manager.markTaskWorking(supersededTask.getTaskId(), null));
 		manager.updateTask(updateContext(control.getRequestContext(),
 				supersededTask.getTaskId(), Map.of("superseded",
 						inputResponse("ignored"))));
 		Assertions.assertTrue(manager.takeTaskInputResponses(
 				supersededTask.getTaskId()).asMap().isEmpty());
-		Assertions.assertThrows(IllegalArgumentException.class, () ->
+		Assertions.assertInstanceOf(McpTaskInputRequestResult.KeyConflict.class,
 				manager.requestTaskInput(supersededTask.getTaskId(),
 						Map.of("superseded", inputRequest("new")), null));
 	}
@@ -370,8 +386,8 @@ public class McpInMemoryTaskManagerTests {
 		McpInMemoryTaskManager manager = manager(2, Duration.ofMinutes(1), time);
 		McpTaskCreationContext control = control("/one", "owner", "origin");
 		McpTask task = manager.createTask(control);
-		manager.requestTaskInput(task.getTaskId(),
-				Map.of("answer", inputRequest("answer")), "Waiting");
+		assertInputAccepted(manager.requestTaskInput(task.getTaskId(),
+				Map.of("answer", inputRequest("answer")), "Waiting"));
 
 		time.failNextInstant();
 		Assertions.assertThrows(IllegalStateException.class, () ->
@@ -402,7 +418,7 @@ public class McpInMemoryTaskManagerTests {
 		McpTask task = manager.createTask(control);
 
 		time.advance(Duration.ofMillis(5));
-		McpTask working = manager.markTaskWorking(task.getTaskId(), "Running");
+		McpTask working = assertApplied(manager.markTaskWorking(task.getTaskId(), "Running"));
 		Assertions.assertEquals("Running",
 				working.getTaskStatusMessage().orElseThrow());
 		Assertions.assertEquals(task.getTaskOrigin(), working.getTaskOrigin());
@@ -411,32 +427,32 @@ public class McpInMemoryTaskManagerTests {
 				working.getLastUpdatedAt());
 
 		McpCompleteResult result = McpCompleteResult.fromToolText("done");
-		McpTask completed = manager.completeTask(task.getTaskId(), result,
-				"Complete");
+		McpTask completed = assertApplied(manager.completeTask(task.getTaskId(), result,
+				"Complete"));
 		Assertions.assertEquals(McpTaskStatus.COMPLETED,
 				completed.getTaskStatus());
 		Assertions.assertSame(result,
 				completed.getCompletedResult().orElseThrow());
-		Assertions.assertThrows(IllegalStateException.class, () ->
+		Assertions.assertInstanceOf(McpTaskTransitionResult.AlreadyTerminal.class,
 				manager.failTask(task.getTaskId(),
 						McpJsonRpcError.fromApplication(1, "late"), null));
-		Assertions.assertThrows(IllegalStateException.class,
-				() -> manager.cancelTask(task.getTaskId(), null));
-		Assertions.assertThrows(IllegalStateException.class,
-				() -> manager.markTaskWorking(task.getTaskId(), null));
+		Assertions.assertInstanceOf(McpTaskTransitionResult.AlreadyTerminal.class,
+				manager.cancelTask(task.getTaskId(), null));
+		Assertions.assertInstanceOf(McpTaskTransitionResult.AlreadyTerminal.class,
+				manager.markTaskWorking(task.getTaskId(), null));
 
 		McpTask failedSource = manager.createTask(
 				control("/one", "owner", "failure"));
 		McpJsonRpcError failure = McpJsonRpcError.fromApplication(2, "failed");
-		McpTask failed = manager.failTask(failedSource.getTaskId(), failure,
-				"Could not finish");
+		McpTask failed = assertApplied(manager.failTask(failedSource.getTaskId(), failure,
+				"Could not finish"));
 		Assertions.assertEquals(McpTaskStatus.FAILED, failed.getTaskStatus());
 		Assertions.assertSame(failure, failed.getFailure().orElseThrow());
 
 		McpTask canceledSource = manager.createTask(
 				control("/one", "owner", "cancel"));
-		McpTask canceled = manager.cancelTask(canceledSource.getTaskId(),
-				"Canceled by worker");
+		McpTask canceled = assertApplied(manager.cancelTask(canceledSource.getTaskId(),
+				"Canceled by worker"));
 		Assertions.assertEquals(McpTaskStatus.CANCELED,
 				canceled.getTaskStatus());
 	}
@@ -457,8 +473,8 @@ public class McpInMemoryTaskManagerTests {
 		Assertions.assertEquals(McpTaskStatus.WORKING,
 				manager.findTask(task.getTaskId()).orElseThrow().getTaskStatus());
 
-		manager.completeTask(task.getTaskId(),
-				McpCompleteResult.fromToolText("won the race"), null);
+		assertApplied(manager.completeTask(task.getTaskId(),
+				McpCompleteResult.fromToolText("won the race"), null));
 		Assertions.assertTrue(manager.isTaskCancelationRequested(task.getTaskId()));
 		manager.requestTaskCancelation(requestContext);
 		Assertions.assertEquals(McpTaskStatus.COMPLETED,
@@ -472,43 +488,37 @@ public class McpInMemoryTaskManagerTests {
 				McpInMemoryTaskManager.builder().build();
 		McpTask task = manager.createTask(control("/one", "owner", "origin"));
 		CountDownLatch start = new CountDownLatch(1);
+		AtomicLong changes = new AtomicLong();
 		ExecutorService executor = Executors.newFixedThreadPool(12);
-		try {
-			List<Callable<Boolean>> transitions = new ArrayList<>();
+		try (McpSubscriptionEventRegistration registration = manager.getTaskEventPublisher().orElseThrow()
+				.subscribe(taskId -> changes.incrementAndGet())) {
+			List<Future<McpTaskTransitionResult>> futures = new ArrayList<>();
 			for (int index = 0; index < 12; index++) {
 				int selected = index % 3;
-				transitions.add(() -> {
+				futures.add(executor.submit(() -> {
 					start.await();
-					try {
-						if (selected == 0)
-							manager.completeTask(task.getTaskId(),
-									McpCompleteResult.fromToolText("done"), null);
-						else if (selected == 1)
-							manager.failTask(task.getTaskId(),
-									McpJsonRpcError.fromApplication(5, "failed"),
-									null);
-						else
-							manager.cancelTask(task.getTaskId(), null);
-						return true;
-					} catch (IllegalStateException exception) {
-						return false;
-					}
-				});
+					return switch (selected) {
+						case 0 -> manager.completeTask(task.getTaskId(), McpCompleteResult.fromToolText("done"), null);
+						case 1 -> manager.failTask(task.getTaskId(), McpJsonRpcError.fromApplication(5, "failed"), null);
+						default -> manager.cancelTask(task.getTaskId(), null);
+					};
+				}));
 			}
-			List<Future<Boolean>> futures = new ArrayList<>();
-			for (Callable<Boolean> transition : transitions)
-				futures.add(executor.submit(transition));
 			start.countDown();
-			long winners = 0;
-			for (Future<Boolean> future : futures)
-				if (future.get())
+			int winners = 0;
+			for (Future<McpTaskTransitionResult> future : futures) {
+				McpTaskTransitionResult result = future.get();
+				McpTask winner = manager.findTask(task.getTaskId()).orElseThrow();
+				if (result instanceof McpTaskTransitionResult.Applied applied) {
+					Assertions.assertSame(winner, applied.getTask());
 					winners++;
-			Assertions.assertEquals(1L, winners);
-			Assertions.assertTrue(switch (manager.findTask(task.getTaskId())
-					.orElseThrow().getTaskStatus()) {
-				case COMPLETED, FAILED, CANCELED -> true;
-				case WORKING, INPUT_REQUIRED -> false;
-			});
+				} else {
+					Assertions.assertSame(winner, Assertions.assertInstanceOf(
+							McpTaskTransitionResult.AlreadyTerminal.class, result).getTask());
+				}
+			}
+			Assertions.assertEquals(1, winners);
+			Assertions.assertEquals(1, changes.get());
 		} finally {
 			executor.shutdownNow();
 		}
@@ -525,8 +535,10 @@ public class McpInMemoryTaskManagerTests {
 		Assertions.assertTrue(manager.findTask(task.getTaskId()).isPresent());
 		time.advance(Duration.ofNanos(1L));
 		Assertions.assertTrue(manager.findTask(task.getTaskId()).isEmpty());
-		Assertions.assertThrows(McpTaskNotFoundException.class,
-				() -> manager.markTaskWorking(task.getTaskId(), null));
+		Assertions.assertInstanceOf(McpTaskTransitionResult.NotFound.class,
+				manager.markTaskWorking(task.getTaskId(), null));
+		Assertions.assertInstanceOf(McpTaskInputRequestResult.NotFound.class,
+				manager.requestTaskInput(task.getTaskId(), Map.of("answer", inputRequest("answer")), null));
 	}
 
 	@NonNull
@@ -540,7 +552,7 @@ public class McpInMemoryTaskManagerTests {
 	}
 
 	@NonNull
-	private static McpTaskCreationContext control(@NonNull String endpointPath,
+	static McpTaskCreationContext control(@NonNull String endpointPath,
 			@Nullable String authorizationPartitionKey,
 			@NonNull String originValue) {
 		McpRequestContext requestContext = requestContext(endpointPath,

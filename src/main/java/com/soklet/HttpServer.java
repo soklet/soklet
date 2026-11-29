@@ -51,7 +51,7 @@ import static java.util.Objects.requireNonNull;
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  */
 @ThreadSafe
-public interface HttpServer {
+public interface HttpServer extends ServerListener {
 	/**
 	 * Acquires the stable identity for this server's complete lifecycle graph.
 	 * A decorator must return its delegate's exact identity object unchanged.

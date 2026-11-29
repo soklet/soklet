@@ -37,10 +37,13 @@ import static java.util.Objects.requireNonNull;
 final class Mcp2025ProtocolProfile implements McpProtocolProfile {
 	@NonNull
 	static final Mcp2025ProtocolProfile JUNE_18 =
-			new Mcp2025ProtocolProfile("2025-06-18");
+			new Mcp2025ProtocolProfile("2025-06-18", false);
 	@NonNull
 	static final Mcp2025ProtocolProfile NOVEMBER_25 =
-			new Mcp2025ProtocolProfile("2025-11-25");
+			new Mcp2025ProtocolProfile("2025-11-25", false);
+	@NonNull
+	static final Mcp2025ProtocolProfile NOVEMBER_25_APPS =
+			new Mcp2025ProtocolProfile("2025-11-25", true);
 	@NonNull
 	private static final Set<@NonNull String> LEGACY_TOOL_FIELDS = Set.of(
 			"name", "title", "description", "inputSchema", "outputSchema",
@@ -66,10 +69,13 @@ final class Mcp2025ProtocolProfile implements McpProtocolProfile {
 	@NonNull
 	private final String revision;
 
-	private Mcp2025ProtocolProfile(@NonNull String revision) {
+	private final boolean appsEnabled;
+
+	private Mcp2025ProtocolProfile(@NonNull String revision, boolean appsEnabled) {
 		if (!McpLegacyHttpWire.isLegacyRevision(requireNonNull(revision)))
 			throw new IllegalArgumentException("Unsupported 2025 MCP revision.");
 		this.revision = revision;
+		this.appsEnabled = appsEnabled;
 	}
 
 	@Override
@@ -146,7 +152,7 @@ final class Mcp2025ProtocolProfile implements McpProtocolProfile {
 			@NonNull McpJsonValue rawResource, boolean template) {
 		if (!(requireNonNull(rawResource) instanceof McpJsonObject resource))
 			throw new IllegalArgumentException("A resource descriptor is not an object.");
-		requireOrdinaryResource(resource);
+		validateResourceMetadata(resource);
 		Set<String> allowed = template ? LEGACY_RESOURCE_TEMPLATE_FIELDS : LEGACY_RESOURCE_FIELDS;
 		Map<String, McpJsonValue> fields = new LinkedHashMap<>();
 		for (Map.Entry<String, McpJsonValue> entry : resource.members().entrySet())
@@ -156,14 +162,14 @@ final class Mcp2025ProtocolProfile implements McpProtocolProfile {
 		return new McpJsonObject(fields);
 	}
 
-	private void requireOrdinaryResource(@NonNull McpJsonObject resource) {
+	private void validateResourceMetadata(@NonNull McpJsonObject resource) {
 		McpJsonValue mimeType = resource.members().get("mimeType");
-		if (mimeType instanceof McpJsonString string && McpAppMimeType.isAppsProfile(string.value()))
-			throw new IllegalArgumentException("The 2025 resource adapter cannot serve Apps resources.");
+		if (mimeType instanceof McpJsonString string && McpAppMimeType.isAppsProfile(string.value()) && !appsEnabled)
+			throw new IllegalArgumentException("This 2025 endpoint cannot serve Apps resources.");
 		McpJsonValue metadata = resource.members().get("_meta");
 		if (metadata != null && (!(metadata instanceof McpJsonObject object)
-				|| object.members().containsKey("ui")))
-			throw new IllegalArgumentException("The 2025 resource adapter cannot serve Apps metadata.");
+				|| !appsEnabled && object.members().containsKey("ui")))
+			throw new IllegalArgumentException("Invalid resource metadata for this 2025 revision.");
 	}
 
 	private @NonNull McpJsonValue projectPromptDescriptor(
@@ -187,11 +193,11 @@ final class Mcp2025ProtocolProfile implements McpProtocolProfile {
 		if (metadata != null) {
 			if (!(metadata instanceof McpJsonObject object))
 				throw new IllegalArgumentException("Tool metadata is not an object.");
-			if (object.members().get("ui") instanceof McpJsonObject ui
+			if (!appsEnabled && object.members().get("ui") instanceof McpJsonObject ui
 					&& (ui.members().containsKey("resourceUri")
 							|| ui.members().containsKey("visibility")))
 				throw new IllegalArgumentException(
-						"The 2025 tool adapter cannot advertise Apps metadata.");
+						"This 2025 endpoint cannot advertise Apps metadata.");
 		}
 		McpJsonValue execution = tool.members().get("execution");
 		if (execution != null) {
@@ -243,7 +249,7 @@ final class Mcp2025ProtocolProfile implements McpProtocolProfile {
 						|| content.members().get("text") instanceof McpJsonString
 								== content.members().get("blob") instanceof McpJsonString)
 					throw new IllegalArgumentException("The resource result contains unsupported 2025 contents.");
-				requireOrdinaryResource(content);
+				validateResourceMetadata(content);
 			}
 			return McpWireResult.complete(new McpJsonObject(Map.of("contents", contents)), canonicalResult.metadata());
 		}

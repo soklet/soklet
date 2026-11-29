@@ -70,11 +70,17 @@ public final class ManagedSseLifecycle {
 				if (!terminate(StreamTerminationReason.PRODUCER_FAILED, throwable)) {
 					// Queue overflow can elect its own failure before throwing it. A failed
 					// initializer can also be unwinding an interruption or a closed unicaster.
-					Throwable competing = throwable instanceof VirtualMachineError ? throwable
-							: StreamProducerFailures.competingFailure(throwable,
-									this.reservation.cause().orElse(null), ConnectionClosedException.class);
-					if (competing != null)
-						this.reservation.reportProducerFailure(competing);
+					StreamProducerFailures.Evidence evidence = StreamProducerFailures.inspect(throwable,
+							this.reservation.cause().orElse(null), ConnectionClosedException.class);
+					Throwable independentFailure = evidence.independentFailure();
+					if (independentFailure != null) {
+						this.reservation.reportProducerFailure(independentFailure);
+					} else if (evidence.routineExit()) {
+						// Only proven unwinding of an ordinary terminal outcome can replace a thrown failure.
+						StreamTerminationReason reason = this.reservation.reason().orElse(null);
+						if (reason == StreamTerminationReason.BACKPRESSURE || reason == StreamTerminationReason.SERVER_STOPPING)
+							failure[0] = null;
+					}
 				}
 			}
 		});

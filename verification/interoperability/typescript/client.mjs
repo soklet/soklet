@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   Client,
+  ProtocolError,
   StreamableHTTPClientTransport,
 } from '@modelcontextprotocol/client';
 
@@ -15,6 +16,7 @@ const expectedTools = [
   'test_error_handling',
   'test_image_content',
   'test_multiple_content_types',
+  'test_returned_protocol_error',
   'test_simple_text',
   'test_tool_with_progress',
 ];
@@ -44,6 +46,16 @@ try {
   assert.equal(
     result.content[0].text,
     'This is a simple text response for testing.',
+  );
+  await assert.rejects(
+    client.callTool({ name: 'test_returned_protocol_error', arguments: {} }),
+    (error) => {
+      assert.ok(error instanceof ProtocolError);
+      assert.equal(error.code, 3001);
+      assert.equal(error.message, 'Roundtrip rejected');
+      assert.deepEqual(error.data, { kind: 'expected' });
+      return true;
+    },
   );
   console.log(`SOKLET_INTEROP_PASS ${protocolVersion} typescript`);
 } finally {

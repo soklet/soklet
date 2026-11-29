@@ -23,7 +23,8 @@ import javax.annotation.concurrent.ThreadSafe;
  *
  * <p>The framework-owned result family includes {@link McpCompleteResult},
  * {@link McpInputRequiredResult}, {@link McpTaskCreatedResult},
- * {@link McpResourcePage}, {@link McpSkillPage}, and {@link McpArgumentCompletionResult}.
+ * {@link McpResourcePage}, {@link McpSkillPage}, {@link McpArgumentCompletionResult},
+ * and {@link McpProtocolErrorResult}.
  * Applications cannot implement this interface directly. Each MCP method
  * accepts only its corresponding result implementation; sealing does not make
  * every permitted result valid for every operation. Future operations
@@ -38,5 +39,5 @@ import javax.annotation.concurrent.ThreadSafe;
 @ThreadSafe
 public sealed interface McpOperationResult permits McpCompleteResult,
 		McpInputRequiredResult, McpTaskCreatedResult, McpResourcePage,
-		McpArgumentCompletionResult, McpSkillPage {
+		McpArgumentCompletionResult, McpSkillPage, McpProtocolErrorResult {
 }

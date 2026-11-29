@@ -102,9 +102,9 @@ class HttpDateTests {
 	void obsoleteIfUnmodifiedSinceStillRejectsAStaleMutation() {
 		Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
 		Request request = Request.withPath(HttpMethod.PUT, "/resource")
-				.headers(java.util.Map.of("If-Unmodified-Since", List.of(RFC_850.format(now))))
+				.headers(java.util.Map.of("If-Unmodified-Since", List.of(RFC_850.format(now.minusSeconds(1)))))
 				.build();
-		assertEquals(412, ConditionalRequests.responseFor(request, null, now.plusSeconds(1))
+		assertEquals(412, ConditionalRequests.responseFor(request, null, now)
 				.orElseThrow().getStatusCode());
 	}
 }

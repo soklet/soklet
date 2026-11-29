@@ -118,6 +118,8 @@ public final class Request {
 	@NonNull
 	private final RequestHeaders headers;
 	@Nullable
+	private volatile Headers headerFields;
+	@Nullable
 	private final TraceContext traceContext;
 	@Nullable
 	private final InetSocketAddress remoteAddress;
@@ -353,7 +355,7 @@ public final class Request {
 
 				// ...then, retain raw query parameters for lazy decoding.
 				rawBuilderRawQuery = rawUrl.contains("?") ? Utilities.extractRawQueryFromUrlStrict(rawUrl).orElse(null) : null;
-				if (rawBuilderRawQuery != null) {
+				if (rawBuilderRawQuery != null && !rawBuilderRawQuery.isEmpty()) {
 					// We always assume RFC_3986_STRICT for query parameters because Soklet is for modern systems - HTML Form "GET" submissions are rare/legacy.
 					// This means we leave "+" as "+" (not decode to " ") and then apply any percent-decoding rules.
 					// Query parameters are decoded as UTF-8 regardless of Content-Type.
@@ -494,7 +496,7 @@ public final class Request {
 				&& Objects.equals(getHttpMethod(), request.getHttpMethod())
 				&& Objects.equals(getPath(), request.getPath())
 				&& Objects.equals(getQueryParameters(), request.getQueryParameters())
-				&& Objects.equals(getHeaders(), request.getHeaders())
+				&& Utilities.headersEqual(getHeaders(), request.getHeaders())
 				&& Objects.equals(getTraceContext(), request.getTraceContext())
 				&& Arrays.equals(this.body, request.body)
 				&& Objects.equals(isContentTooLarge(), request.isContentTooLarge());
@@ -707,7 +709,8 @@ public final class Request {
 	/**
 	 * The raw (un-decoded) query component of this request exactly as the client specified.
 	 * <p>
-	 * For example, {@code "a=b&c=d+e"} (never decoded).
+	 * For example, {@code "a=b&c=d+e"} (never decoded). A target ending in {@code ?}
+	 * yields a present empty string. An absent query yields {@link Optional#empty()}.
 	 * <p>
 	 * This is useful for special cases like HMAC signature verification, which relies on the exact client format.
 	 * <p>
@@ -758,7 +761,9 @@ public final class Request {
 	 * and empty field values are retained. Surrounding HTTP optional whitespace (SP/HTAB) is removed
 	 * for both physical and map-backed requests.
 	 * <p>
-	 * <em>Note that request headers have case-insensitive names per the HTTP spec.</em>
+	 * {@code get} and {@code containsKey} ignore field-name case. The key set, entries and hash code use the stored spelling.
+	 * For case-independent comparisons and hash keys, use {@link #getHeaderFields()}.
+	 * A differently cased ordinary map can compare equal to this map in only one direction.
 	 * <p>
 	 * Use {@link #getHeader(String)} for a convenience method to access header values when only one is expected.
 	 *
@@ -767,6 +772,22 @@ public final class Request {
 	@NonNull
 	public Map<@NonNull String, @NonNull List<@NonNull String>> getHeaders() {
 		return this.headers.asMap();
+	}
+
+	/**
+	 * Returns immutable header fields for case-insensitive lookup and comparison.
+	 * {@link Headers#asMap()} exposes the same occurrences under lowercase names.
+	 *
+	 * @return the header fields
+	 */
+	@NonNull
+	public Headers getHeaderFields() {
+		Headers result = this.headerFields;
+		if (result == null) {
+			result = Headers.fromMap(getHeaders());
+			this.headerFields = result;
+		}
+		return result;
 	}
 
 	/**
@@ -1203,7 +1224,7 @@ public final class Request {
 	 * If this method is invoked for a header {@code name} with multiple values, Soklet will throw {@link IllegalRequestHeaderException}.
 	 * Comma-separated components of a single field remain one string. An empty field value returns {@code Optional.of("")}.
 	 * <p>
-	 * <em>Note that request headers have case-insensitive names per the HTTP spec.</em>
+	 * Header lookup ignores field-name case.
 	 *
 	 * @param name the name of the header
 	 * @return the value for the header, or {@link Optional#empty()} if none is present

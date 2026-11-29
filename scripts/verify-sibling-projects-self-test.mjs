@@ -60,6 +60,12 @@ try {
     assert.equal(existsSync(join(checkout, '.git')), false);
     assert.equal(existsSync(join(checkout, 'target')), false);
   };
+  const bundle = join(scratch, 'barebones-app', 'soklet-4.1.0-SNAPSHOT.jar');
+  const sampleOnly = { ...options, projects: ['barebones-app'] };
+  await assert.rejects(verifySiblingProjects(sampleOnly, { run, environmentForJava, smoke }));
+  writeFileSync(bundle, fixtureMainJar('4.0.0'));
+  await assert.rejects(verifySiblingProjects(sampleOnly, { run, environmentForJava, smoke }), /SHA-256/i);
+  copyFileSync(candidateJar, bundle);
   await verifySiblingProjects(options, { run, environmentForJava, smoke });
   assert.equal(calls.length, 3);
   assert.ok(calls.every(call => call.args.includes('-o')));

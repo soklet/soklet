@@ -40,6 +40,7 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -99,13 +100,16 @@ final class DefaultResourceMethodResolver implements ResourceMethodResolver {
 	@NonNull
 	public static DefaultResourceMethodResolver fromClasses(@NonNull Set<@NonNull Class<?>> resourceClasses) {
 		requireNonNull(resourceClasses);
-		return new DefaultResourceMethodResolver(resourceClasses, null);
+		return new DefaultResourceMethodResolver(discoverReceivers(resourceClasses));
 	}
 
 	@NonNull
 	public static DefaultResourceMethodResolver fromMethods(@NonNull Set<@NonNull Method> methods) {
 		requireNonNull(methods);
-		return new DefaultResourceMethodResolver(null, methods);
+		Map<Method, Class<?>> receivers = new HashMap<>();
+		for (Method method : methods)
+			receivers.put(method, method.getDeclaringClass());
+		return new DefaultResourceMethodResolver(receivers);
 	}
 
 	@NonNull
@@ -165,6 +169,7 @@ final class DefaultResourceMethodResolver implements ResourceMethodResolver {
 			Method method = resolveMethod(resourceMethodDeclaration.className(),
 					resourceMethodDeclaration.methodName(),
 					resourceMethodDeclaration.parameterTypes(), classLoader);
+			validateHandlerModifiers(method);
 			allMethods.add(method);
 
 			// Declarations for this method
@@ -648,17 +653,8 @@ final class DefaultResourceMethodResolver implements ResourceMethodResolver {
 		return Class.forName(paramTypeName, true, classLoader);
 	}
 
-	private DefaultResourceMethodResolver(@Nullable Set<@NonNull Class<?>> resourceClasses,
-																				@Nullable Set<@NonNull Method> methods) {
-		Set<Method> allMethods = new HashSet<>();
-
-		if (resourceClasses != null)
-			allMethods.addAll(extractMethods(resourceClasses));
-
-		if (methods != null)
-			allMethods.addAll(methods);
-
-		this.methods = Collections.unmodifiableSet(allMethods);
+	private DefaultResourceMethodResolver(@NonNull Map<@NonNull Method, @NonNull Class<?>> receivers) {
+		this.methods = Set.copyOf(receivers.keySet());
 		this.methodsByHttpMethod = Collections.unmodifiableMap(createMethodsByHttpMethod(getMethods()));
 		this.httpMethodResourcePathDeclarationsByMethod = Collections.unmodifiableMap(createHttpMethodResourcePathDeclarationsByMethod(getMethods()));
 
@@ -689,7 +685,8 @@ final class DefaultResourceMethodResolver implements ResourceMethodResolver {
 						throw new IllegalStateException(format("Resource Methods annotated with @%s must be declared to return an instance of %s (e.g. %s.accept()). Incorrect Resource Method was %s",
 								SseEventSource.class.getSimpleName(), SseHandshakeResult.class.getSimpleName(), SseHandshakeResult.class.getSimpleName(), method));
 
-					ResourceMethod resourceMethod = ResourceMethod.fromComponents(httpMethod, resourcePathDeclaration, method, sseEventSource);
+					ResourceMethod resourceMethod = new ResourceMethod(httpMethod, resourcePathDeclaration, method,
+							sseEventSource, requireNonNull(receivers.get(method)));
 					resourceMethods.add(resourceMethod);
 				}
 			}
@@ -1147,27 +1144,10 @@ final class DefaultResourceMethodResolver implements ResourceMethodResolver {
 
 		for (Method method : methods) {
 			for (Annotation annotation : method.getAnnotations()) {
-				HttpMethod httpMethod = null;
-
-				if (annotation instanceof GET || annotation instanceof GETs)
-					httpMethod = HttpMethod.GET;
-				else if (annotation instanceof POST || annotation instanceof POSTs)
-					httpMethod = HttpMethod.POST;
-				else if (annotation instanceof PUT || annotation instanceof PUTs)
-					httpMethod = HttpMethod.PUT;
-				else if (annotation instanceof PATCH || annotation instanceof PATCHes)
-					httpMethod = HttpMethod.PATCH;
-				else if (annotation instanceof DELETE || annotation instanceof DELETEs)
-					httpMethod = HttpMethod.DELETE;
-				else if (annotation instanceof OPTIONS || annotation instanceof OPTIONSes)
-					httpMethod = HttpMethod.OPTIONS;
-				else if (annotation instanceof HEAD || annotation instanceof HEADs)
-					httpMethod = HttpMethod.HEAD;
-				else if (annotation instanceof SseEventSource || annotation instanceof SseEventSources)
-					httpMethod = HttpMethod.GET;
-
+				HttpMethod httpMethod = httpMethodForAnnotation(annotation);
 				if (httpMethod == null)
 					continue;
+				validateHandlerModifiers(method);
 
 				Set<Method> httpMethodMethods = methodsByMethod.computeIfAbsent(httpMethod, k -> new HashSet<>());
 				httpMethodMethods.add(method);
@@ -1178,64 +1158,70 @@ final class DefaultResourceMethodResolver implements ResourceMethodResolver {
 	}
 
 	@NonNull
-	protected Set<@NonNull Method> extractMethods(@NonNull Set<@NonNull Class<?>> resourceClasses) {
+	private static Map<@NonNull Method, @NonNull Class<?>> discoverReceivers(@NonNull Set<@NonNull Class<?>> resourceClasses) {
 		requireNonNull(resourceClasses);
 
-		Set<Method> methods = new HashSet<>();
+		Map<Method, Class<?>> receivers = new HashMap<>();
 
-		for (Class<?> resourceClass : resourceClasses)
+		for (Class<?> resourceClass : resourceClasses) {
+			// getMethods() omits non-public handlers, including inherited ones.
+			for (Class<?> type = resourceClass; type != null && type != Object.class; type = type.getSuperclass())
+				for (Method method : type.getDeclaredMethods())
+					if (!Modifier.isPublic(method.getModifiers()) && hasRouteAnnotation(method)
+							&& isDeclaredOrInheritedBy(method, resourceClass))
+						validateHandlerModifiers(method);
+
 			for (Method method : resourceClass.getMethods()) {
-				// Generic/covariant bridges repeat an annotated real declaration. Visibility
-				// bridges expose an inherited method from a non-public base and must remain.
-				if (isTypeAdaptationBridge(method))
+				if (!hasRouteAnnotation(method) || ResourceMethod.isTypeAdaptationBridge(method))
 					continue;
-				for (Annotation annotation : method.getAnnotations())
-					if (annotation instanceof GET
-							|| annotation instanceof POST
-							|| annotation instanceof PUT
-							|| annotation instanceof PATCH
-							|| annotation instanceof DELETE
-							|| annotation instanceof OPTIONS
-							|| annotation instanceof HEAD
-							|| annotation instanceof SseEventSource
-							|| annotation instanceof GETs
-							|| annotation instanceof POSTs
-							|| annotation instanceof PUTs
-							|| annotation instanceof PATCHes
-							|| annotation instanceof DELETEs
-							|| annotation instanceof OPTIONSes
-							|| annotation instanceof HEADs
-							|| annotation instanceof SseEventSources)
-						methods.add(method);
+				Class<?> previous = receivers.putIfAbsent(method, resourceClass);
+				if (previous != null)
+					throw new IllegalStateException(format("Ambiguous resource method %s inherited or declared by both registered classes %s and %s",
+							method, previous.getName(), resourceClass.getName()));
 			}
+		}
 
-		return methods;
+		return receivers;
 	}
 
-	private static boolean isTypeAdaptationBridge(@NonNull Method method) {
-		if (!method.isBridge()) return false;
-		// javac places an interface bridge in the class that adds the interface, even when
-		// the implementing declaration is inherited from a superclass.
-		for (Class<?> type = method.getDeclaringClass(); type != null; type = type.getSuperclass())
-			for (Method candidate : type.getDeclaredMethods()) {
-				if (candidate.isBridge() || !candidate.getName().equals(method.getName())
-						|| candidate.getParameterCount() != method.getParameterCount()
-						|| !method.getReturnType().isAssignableFrom(candidate.getReturnType())
-						|| !Set.of(method.getAnnotations()).equals(Set.of(candidate.getAnnotations())))
-					continue;
-				Class<?>[] bridgeParameters = method.getParameterTypes();
-				Class<?>[] candidateParameters = candidate.getParameterTypes();
-				boolean compatible = true;
-				for (int index = 0; index < bridgeParameters.length; index++)
-					if (!bridgeParameters[index].isAssignableFrom(candidateParameters[index])) {
-						compatible = false;
-						break;
-					}
-				if (compatible && (method.getReturnType() != candidate.getReturnType()
-						|| !Arrays.equals(bridgeParameters, candidateParameters)))
-					return true;
-			}
+	private static boolean isDeclaredOrInheritedBy(@NonNull Method method, @NonNull Class<?> resourceClass) {
+		Class<?> declaringClass = method.getDeclaringClass();
+		int modifiers = method.getModifiers();
+		for (Class<?> type = resourceClass; type != declaringClass; type = type.getSuperclass()) {
+			if (Modifier.isPrivate(modifiers) || (!Modifier.isProtected(modifiers)
+					&& !sameInstance(type.getPackage(), declaringClass.getPackage())))
+				return false;
+			for (Method declared : type.getDeclaredMethods())
+				if (declared.getName().equals(method.getName())
+						&& Arrays.equals(declared.getParameterTypes(), method.getParameterTypes()))
+					return false;
+		}
+		return true;
+	}
+
+	private static boolean hasRouteAnnotation(@NonNull Method method) {
+		for (Annotation annotation : method.getAnnotations())
+			if (httpMethodForAnnotation(annotation) != null)
+				return true;
 		return false;
+	}
+
+	private static @Nullable HttpMethod httpMethodForAnnotation(@NonNull Annotation annotation) {
+		if (annotation instanceof GET || annotation instanceof GETs
+				|| annotation instanceof SseEventSource || annotation instanceof SseEventSources)
+			return HttpMethod.GET;
+		if (annotation instanceof POST || annotation instanceof POSTs) return HttpMethod.POST;
+		if (annotation instanceof PUT || annotation instanceof PUTs) return HttpMethod.PUT;
+		if (annotation instanceof PATCH || annotation instanceof PATCHes) return HttpMethod.PATCH;
+		if (annotation instanceof DELETE || annotation instanceof DELETEs) return HttpMethod.DELETE;
+		if (annotation instanceof OPTIONS || annotation instanceof OPTIONSes) return HttpMethod.OPTIONS;
+		if (annotation instanceof HEAD || annotation instanceof HEADs) return HttpMethod.HEAD;
+		return null;
+	}
+
+	private static void validateHandlerModifiers(@NonNull Method method) {
+		if (!Modifier.isPublic(method.getModifiers()) || Modifier.isStatic(method.getModifiers()))
+			throw new IllegalArgumentException(format("Annotated Resource Method must be a public instance method: %s", method));
 	}
 
 	@NonNull

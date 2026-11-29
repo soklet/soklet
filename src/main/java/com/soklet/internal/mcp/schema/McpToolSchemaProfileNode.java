@@ -56,6 +56,8 @@ record McpToolSchemaProfileNode(@NonNull McpSchemaNodeId id,
 		@NonNull Optional<@NonNull McpSchemaNodeId> elseSchema,
 		@NonNull Optional<@NonNull BigDecimal> minimum,
 		@NonNull Optional<@NonNull BigDecimal> maximum,
+		@NonNull SizeBounds stringLength,
+		@NonNull SizeBounds arraySize,
 		@NonNull Optional<@NonNull McpSchemaNodeId> referenceTarget) {
 	McpToolSchemaProfileNode {
 		requireNonNull(id);
@@ -86,6 +88,8 @@ record McpToolSchemaProfileNode(@NonNull McpSchemaNodeId id,
 		requireNonNull(elseSchema);
 		requireNonNull(minimum);
 		requireNonNull(maximum);
+		requireNonNull(stringLength);
+		requireNonNull(arraySize);
 		requireNonNull(referenceTarget);
 
 		if (booleanSchema.isPresent()
@@ -98,8 +102,19 @@ record McpToolSchemaProfileNode(@NonNull McpSchemaNodeId id,
 				|| !anyOfSchemas.isEmpty() || ifSchema.isPresent()
 				|| thenSchema.isPresent() || elseSchema.isPresent()
 				|| minimum.isPresent() || maximum.isPresent()
+				|| !stringLength.isUnrestricted() || !arraySize.isUnrestricted()
 				|| referenceTarget.isPresent()))
 			throw new IllegalArgumentException(
 					"A boolean schema cannot carry object-schema assertions.");
+	}
+
+	/** Bounds larger than every Java string or array have identical runtime behavior. */
+	record SizeBounds(long minimum, long maximum) {
+		static final long ABOVE_MAXIMUM_SIZE = (long) Integer.MAX_VALUE + 1;
+		static final @NonNull SizeBounds UNRESTRICTED = new SizeBounds(0, ABOVE_MAXIMUM_SIZE);
+
+		boolean isUnrestricted() {
+			return minimum == 0 && maximum == ABOVE_MAXIMUM_SIZE;
+		}
 	}
 }

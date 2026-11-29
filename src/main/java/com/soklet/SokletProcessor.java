@@ -147,7 +147,7 @@ import static java.util.Objects.requireNonNull;
  *     </configuration>
  * </plugin>}</pre>
  * Using <a href="https://gradle.org" target="_blank">Gradle</a>:
- * <pre>{@code def sokletVersion = "4.0.0" // (use your actual version)
+ * <pre>{@code def sokletVersion = "4.1.0" // (use your actual version)
  *
  * dependencies {
  *   // Soklet used by your code at compile/run time
@@ -209,9 +209,6 @@ public final class SokletProcessor extends AbstractProcessor {
 			65_534;
 	private static final int MAXIMUM_MCP_RESOURCE_URI_TEMPLATES = 256;
 	private static final int MAXIMUM_MCP_RESOURCE_URI_TEMPLATE_UTF_8_BYTES = 8_192;
-	private static final int MAXIMUM_MCP_RESOURCE_URI_TEMPLATE_VARIABLES = 32;
-	private static final int MAXIMUM_MCP_RESOURCE_URI_TEMPLATE_VARIABLE_NAME_UTF_8_BYTES =
-			128;
 	private static final @NonNull String MCP_ABSENT_OUTPUT_SCHEMA_DIGEST =
 			"NO_OUTPUT_SCHEMA";
 
@@ -244,6 +241,7 @@ public final class SokletProcessor extends AbstractProcessor {
 	// Cached mirrors resolved in init()
 	private @Nullable TypeMirror sseHandshakeResultType;   // com.soklet.SseHandshakeResult
 	private @Nullable TypeElement pathParameterElement;    // com.soklet.annotation.PathParameter
+	private final @NonNull List<@NonNull TypeMirror> injectedParameterTypes = new ArrayList<>();
 	private @Nullable TypeMirror mcpRequestContextType;
 	private @Nullable TypeMirror mcpInvocationFeaturesType;
 	private @Nullable TypeMirror cancelationTokenType;
@@ -314,6 +312,11 @@ public final class SokletProcessor extends AbstractProcessor {
 		TypeElement hr = elements.getTypeElement("com.soklet.SseHandshakeResult");
 		this.sseHandshakeResultType = (hr == null ? null : hr.asType());
 		this.pathParameterElement = elements.getTypeElement("com.soklet.annotation.PathParameter");
+		for (Class<?> injectedType : ResourceMethodBindingValidation.INJECTED_TYPES) {
+			TypeElement element = elements.getTypeElement(injectedType.getCanonicalName());
+			if (element != null)
+				this.injectedParameterTypes.add(element.asType());
+		}
 		TypeElement mcpRequestContext =
 				elements.getTypeElement("com.soklet.McpRequestContext");
 		this.mcpRequestContextType = mcpRequestContext == null
@@ -551,15 +554,7 @@ public final class SokletProcessor extends AbstractProcessor {
 
 				boolean bindingTypesValid = validatePathParameterTypes(method, vr);
 
-				// a) placeholders must be bound
-				for (String placeholder : vr.placeholders) {
-					if (!pb.paramNames.contains(placeholder)) {
-						String shown = vr.original.getOrDefault(placeholder, placeholder);
-						error(method, "Resource Method path parameter {%s} not bound to a @PathParameter argument", shown);
-					}
-				}
-
-				// b) annotated params must exist in template
+				// A handler may ignore captures, but each requested binding must exist.
 				for (String annotated : pb.paramNames) {
 					if (!vr.placeholders.contains(annotated)) {
 						error(method, "No placeholder {%s} present in resource path declaration", annotated);
@@ -1281,6 +1276,12 @@ public final class SokletProcessor extends AbstractProcessor {
 		Set<URI> exactResourceUris = new LinkedHashSet<>();
 		Set<String> resourceTemplateAddresses = new LinkedHashSet<>();
 		for (McpResourceModel resource : resources) {
+			if (isAppsMimeProfile(resource.mimeType())) {
+				validateMcpAppVersions(resource.method(), resource.protocolVersions(), sessionProtocolVersions);
+				if (resource.protocolVersions().contains("V2025_11_25")
+						&& (resource.template() || !McpAppMetadataValidation.isUiResourceUri(URI.create(resource.address()))))
+					mcpError(resource.method(), "Soklet: November MCP Apps requires an exact ui:// resource with the Apps MIME profile.");
+			}
 			validateMcpVersionSubset(resource.method(),
 					"@McpResource protocolVersions",
 					resource.protocolVersions(), protocolVersions,
@@ -1328,6 +1329,7 @@ public final class SokletProcessor extends AbstractProcessor {
 				continue;
 			List<String> appVersions = metadata.getProtocolVersions().stream()
 					.map(Enum::name).toList();
+			validateMcpAppVersions(tool.method(), appVersions, sessionProtocolVersions);
 			validateMcpVersionSubset(tool.method(), "@McpAppTool protocolVersions",
 					appVersions, tool.protocolVersions(),
 					"@McpTool protocolVersions");
@@ -1356,7 +1358,7 @@ public final class SokletProcessor extends AbstractProcessor {
 					MAXIMUM_MCP_RESOURCE_URI_TEMPLATES);
 		} else {
 			List<McpResourceTemplateValidation.Template> parsedTemplates = templates.stream()
-					.map(template -> parseLevelOneResourceTemplate(
+					.map(template -> McpResourceTemplateValidation.parse(
 							template.address()))
 					.toList();
 			McpResourceTemplateValidation.OverlapBudget overlapBudget =
@@ -1607,10 +1609,12 @@ public final class SokletProcessor extends AbstractProcessor {
 			mcpError(method,
 					"Soklet: A 2025 @McpTool must not declare input requests or request state (tool '%s', revisions %s).",
 					name, protocolVersions);
-		if (legacySelected && appToolMetadata != null
-				&& !appToolMetadata.getVisibility().contains(McpAppToolMetadata.Visibility.MODEL))
+		if (appToolMetadata != null
+				&& !appToolMetadata.getVisibility().contains(McpAppToolMetadata.Visibility.MODEL)
+				&& protocolVersions.stream().map(McpProtocolVersion::valueOf)
+						.anyMatch(version -> !appToolMetadata.getProtocolVersions().contains(version)))
 			mcpError(method,
-					"Soklet: App-only tools cannot be exposed by a 2025 @McpTool (tool '%s', revisions %s).",
+					"Soklet: App-only tools must enable Apps on every @McpTool revision (tool '%s', revisions %s).",
 					name, protocolVersions);
 		if (multiRoundTripMetadata && !operationResultReturn)
 			mcpError(method,
@@ -1809,6 +1813,14 @@ public final class SokletProcessor extends AbstractProcessor {
 						: sha256Hex(outputSchemaBytes), protocolVersions);
 	}
 
+	private void validateMcpAppVersions(@NonNull Element element, @NonNull List<@NonNull String> versions,
+			@NonNull List<@NonNull String> sessionVersions) {
+		if (versions.contains("V2025_06_18"))
+			mcpError(element, "Soklet: MCP Apps cannot use 2025-06-18.");
+		if (versions.contains("V2025_11_25") && !sessionVersions.contains("V2025_11_25"))
+			mcpError(element, "Soklet: MCP Apps requires sessions on 2025-11-25.");
+	}
+
 	@Nullable
 	private McpAppToolMetadata validateMcpAppToolMetadata(
 			@NonNull ExecutableElement method) {
@@ -1818,8 +1830,6 @@ public final class SokletProcessor extends AbstractProcessor {
 			return null;
 		List<String> protocolVersions = validateMcpProtocolVersions(method,
 				annotation, "@McpAppTool", "protocolVersions", true);
-		validateMcpModernOnlyVersions(method, "@McpAppTool",
-				protocolVersions);
 		Set<McpProtocolVersion> versionSet = new LinkedHashSet<>();
 		for (String version : protocolVersions)
 			versionSet.add(McpProtocolVersion.valueOf(version));
@@ -2119,9 +2129,6 @@ public final class SokletProcessor extends AbstractProcessor {
 			if (multiRoundTripMetadata)
 				mcpError(method,
 						"Soklet: A 2025 @McpResource must not declare input requests or request state.");
-			if (isAppsMimeProfile(mimeType))
-				mcpError(method,
-						"Soklet: MCP Apps resources are not implemented by the 2025 adapter.");
 		}
 		if (multiRoundTripMetadata && !operationResultReturn)
 			mcpError(method,
@@ -2151,44 +2158,21 @@ public final class SokletProcessor extends AbstractProcessor {
 		boolean addressTooLong = addressUtf8Bytes > (template
 				? MAXIMUM_MCP_RESOURCE_URI_TEMPLATE_UTF_8_BYTES
 				: MAXIMUM_MCP_ANNOTATED_RESOURCE_URI_UTF_8_BYTES);
-		boolean tooManyTemplateVariables = template
-				&& resourceTemplateVariableExpressionCount(address)
-				> MAXIMUM_MCP_RESOURCE_URI_TEMPLATE_VARIABLES;
-		boolean templateVariableNameTooLong = template && !addressTooLong
-				&& !tooManyTemplateVariables
-				&& resourceTemplateVariableNameExceedsLimit(address);
-		boolean expandedTemplateWireTooLong = template && !addressTooLong
-				&& !tooManyTemplateVariables && !templateVariableNameTooLong
-				&& expandedResourceTemplateWireExceedsLimit(address);
-		List<String> templateVariables;
-		if (!template)
-			templateVariables = List.of();
-		else if (addressTooLong || tooManyTemplateVariables
-				|| templateVariableNameTooLong || expandedTemplateWireTooLong)
-			templateVariables = null;
-		else
-			templateVariables = parseLevelOneTemplateVariables(address);
+		McpResourceTemplateValidation.Template parsedTemplate = null;
+		if (template && !addressTooLong) {
+			try {
+				parsedTemplate = McpResourceTemplateValidation.parse(address);
+			} catch (IllegalArgumentException invalid) {
+				mcpError(method, "Soklet: @McpResource uri must be a supported absolute RFC 6570 URI template. %s",
+						invalid.getMessage());
+			}
+		}
 		if (addressTooLong)
 			mcpError(method, template
 					? "Soklet: An MCP resource URI template may contain at most %d UTF-8 bytes."
 					: "Soklet: An MCP exact-resource URI may contain at most %d UTF-8 bytes.",
 					template ? MAXIMUM_MCP_RESOURCE_URI_TEMPLATE_UTF_8_BYTES
 							: MAXIMUM_MCP_ANNOTATED_RESOURCE_URI_UTF_8_BYTES);
-		else if (tooManyTemplateVariables)
-			mcpError(method,
-					"Soklet: An MCP resource URI template may declare at most %d variable expressions.",
-					MAXIMUM_MCP_RESOURCE_URI_TEMPLATE_VARIABLES);
-		else if (templateVariableNameTooLong)
-			mcpError(method,
-					"Soklet: An MCP resource URI-template variable name may contain at most %d UTF-8 bytes.",
-					MAXIMUM_MCP_RESOURCE_URI_TEMPLATE_VARIABLE_NAME_UTF_8_BYTES);
-		else if (expandedTemplateWireTooLong)
-			mcpError(method,
-					"Soklet: An expanded MCP resource URI template may contain at most %d UTF-8 bytes.",
-					MAXIMUM_MCP_RESOURCE_URI_TEMPLATE_UTF_8_BYTES);
-		else if (template && templateVariables == null)
-			mcpError(method,
-					"Soklet: @McpResource uri must be a valid absolute RFC 6570 Level 1 URI template.");
 		if (!template) {
 			if (!addressTooLong && !validExactMcpResourceUri(address)) {
 				mcpError(method,
@@ -2287,24 +2271,28 @@ public final class SokletProcessor extends AbstractProcessor {
 						"Soklet: Every non-context @McpResource parameter must be annotated with @McpResourceUriParameter.");
 				continue;
 			}
-			if (stringType == null
-					|| !types.isSameType(parameter.asType(), stringType)) {
-				mcpError(parameter,
-						"Soklet: @McpResourceUriParameter parameters must be String.");
-				continue;
-			}
 			String explicitName = annotationString(uriParameter, "name");
 			String variableName = explicitName.isBlank()
 					? parameter.getSimpleName().toString() : explicitName;
+			boolean optional = parsedTemplate != null && parsedTemplate.queryVariableNames().contains(variableName);
+			if (optional && !isOptionalString(parameter.asType())) {
+				mcpError(parameter, "Soklet: URI-template query variables must be bound as Optional<String>.");
+				continue;
+			}
+			if (!optional && !isExactType(parameter.asType(), stringType)) {
+				mcpError(parameter, "Soklet: @McpResourceUriParameter parameters must be String for path and simple variables.");
+				continue;
+			}
 			if (!boundVariables.add(variableName))
 				mcpError(parameter,
 						"Soklet: Duplicate MCP resource URI-template variable binding.");
 			bindings.add(new McpResourceParameterBinding(
-					McpResourceParameterBindingKind.URI_PARAMETER, variableName));
+					optional ? McpResourceParameterBindingKind.OPTIONAL_URI_PARAMETER
+							: McpResourceParameterBindingKind.URI_PARAMETER, variableName));
 		}
 
-		if (templateVariables != null) {
-			Set<String> declaredVariables = new LinkedHashSet<>(templateVariables);
+		if (!template || parsedTemplate != null) {
+			Set<String> declaredVariables = parsedTemplate == null ? Set.of() : parsedTemplate.variableNames();
 			if (!template && !boundVariables.isEmpty())
 				mcpError(method,
 						"Soklet: An exact @McpResource method must not declare URI-template parameters.");
@@ -2523,110 +2511,6 @@ public final class SokletProcessor extends AbstractProcessor {
 						annotationName);
 	}
 
-	private static @Nullable List<@NonNull String> parseLevelOneTemplateVariables(
-			@NonNull String template) {
-		McpResourceTemplateValidation.Template parsed = parseLevelOneResourceTemplate(
-				template);
-		return parsed == null ? null : List.copyOf(parsed.variableNames());
-	}
-
-	private static McpResourceTemplateValidation.@Nullable Template parseLevelOneResourceTemplate(
-			@NonNull String template) {
-		// Validation and overlap decisions must use the same grammar, URI
-		// normalization, and finite budgets as runtime resource routing.
-		try {
-			return McpResourceTemplateValidation.parse(template);
-		} catch (IllegalArgumentException invalid) {
-			return null;
-		}
-	}
-
-	private static int resourceTemplateVariableExpressionCount(
-			@NonNull String template) {
-		int count = 0;
-		for (int index = 0; index < template.length(); ++index)
-			if (template.charAt(index) == '{')
-				++count;
-		return count;
-	}
-
-	private static boolean resourceTemplateVariableNameExceedsLimit(
-			@NonNull String template) {
-		Set<String> variables = new LinkedHashSet<>();
-		boolean previousWasVariable = false;
-		for (int index = 0; index < template.length();) {
-			char character = template.charAt(index);
-			if (character == '}')
-				return false;
-			if (character != '{') {
-				McpTemplateLiteralToken token = templateLiteralToken(template,
-						index);
-				if (token == null)
-					return false;
-				previousWasVariable = false;
-				index += token.sourceLength();
-				continue;
-			}
-			if (previousWasVariable)
-				return false;
-			int close = template.indexOf('}', index + 1);
-			int nestedOpen = template.indexOf('{', index + 1);
-			if (close < 0 || (nestedOpen >= 0 && nestedOpen < close))
-				return false;
-			String variable = template.substring(index + 1, close);
-			if (variable.getBytes(StandardCharsets.UTF_8).length
-					> MAXIMUM_MCP_RESOURCE_URI_TEMPLATE_VARIABLE_NAME_UTF_8_BYTES)
-				return true;
-			if (!validLevelOneVariableName(variable)
-					|| !variables.add(variable))
-				return false;
-			previousWasVariable = true;
-			index = close + 1;
-		}
-		return false;
-	}
-
-	private static boolean expandedResourceTemplateWireExceedsLimit(
-			@NonNull String template) {
-		Set<String> variables = new LinkedHashSet<>();
-		int expandedWireLength = 0;
-		boolean previousWasVariable = false;
-		for (int index = 0; index < template.length();) {
-			char character = template.charAt(index);
-			if (character == '}')
-				return false;
-			if (character != '{') {
-				McpTemplateLiteralToken token = templateLiteralToken(template,
-						index);
-				if (token == null)
-					return false;
-				expandedWireLength += token.value().length();
-				previousWasVariable = false;
-				index += token.sourceLength();
-				continue;
-			}
-			if (previousWasVariable)
-				return false;
-			int close = template.indexOf('}', index + 1);
-			int nestedOpen = template.indexOf('{', index + 1);
-			if (close < 0 || (nestedOpen >= 0 && nestedOpen < close))
-				return false;
-			String variable = template.substring(index + 1, close);
-			if (!validLevelOneVariableName(variable)
-					|| variable.getBytes(StandardCharsets.UTF_8).length
-					> MAXIMUM_MCP_RESOURCE_URI_TEMPLATE_VARIABLE_NAME_UTF_8_BYTES
-					|| !variables.add(variable)
-					|| variables.size()
-					> MAXIMUM_MCP_RESOURCE_URI_TEMPLATE_VARIABLES)
-				return false;
-			++expandedWireLength;
-			previousWasVariable = true;
-			index = close + 1;
-		}
-		return !variables.isEmpty() && expandedWireLength
-				> MAXIMUM_MCP_RESOURCE_URI_TEMPLATE_UTF_8_BYTES;
-	}
-
 	private static boolean validExactMcpResourceUri(@NonNull String address) {
 		if (address.isEmpty())
 			return false;
@@ -2661,171 +2545,6 @@ public final class SokletProcessor extends AbstractProcessor {
 	private static boolean rfc3986AsciiCharacter(char character) {
 		return asciiLetterOrDigit(character)
 				|| "-._~:/?#[]@!$&'()*+,;=".indexOf(character) >= 0;
-	}
-
-	private static @Nullable McpTemplateLiteralToken templateLiteralToken(
-			@NonNull String template, int index) {
-		char character = template.charAt(index);
-		if (character == '%')
-			return percentEncodedTemplateLiteralToken(template, index);
-		if (character < 128) {
-			if (!rfc6570LiteralAscii(character))
-				return null;
-			return new McpTemplateLiteralToken(String.valueOf(character),
-					levelOneUnreserved(character), 1);
-		}
-
-		int codePoint = template.codePointAt(index);
-		if (!rfc6570UnicodeLiteral(codePoint))
-			return null;
-		return new McpTemplateLiteralToken(percentEncodeCodePoint(codePoint),
-				true, Character.charCount(codePoint));
-	}
-
-	private static @Nullable McpTemplateLiteralToken percentEncodedTemplateLiteralToken(
-			@NonNull String template, int index) {
-		int firstByte = percentEncodedByte(template, index);
-		if (firstByte < 0)
-			return null;
-		int encodedByteCount = utf8EncodedByteCount(firstByte);
-		if (encodedByteCount > 1 && validUtf8PercentSequence(template, index,
-				encodedByteCount))
-			return new McpTemplateLiteralToken(uppercasePercentTriplets(template,
-					index, encodedByteCount), true, encodedByteCount * 3);
-
-		String value = uppercasePercentTriplets(template, index, 1);
-		boolean variableConsumable = firstByte <= 127
-				&& !levelOneUnreserved((char) firstByte);
-		return new McpTemplateLiteralToken(value, variableConsumable, 3);
-	}
-
-	private static int utf8EncodedByteCount(int firstByte) {
-		if (firstByte >= 0xC2 && firstByte <= 0xDF)
-			return 2;
-		if (firstByte >= 0xE0 && firstByte <= 0xEF)
-			return 3;
-		if (firstByte >= 0xF0 && firstByte <= 0xF4)
-			return 4;
-		return 1;
-	}
-
-	private static boolean validUtf8PercentSequence(@NonNull String value,
-			int index, int byteCount) {
-		if (index + byteCount * 3 > value.length())
-			return false;
-		int firstByte = percentEncodedByte(value, index);
-		int secondByte = percentEncodedByte(value, index + 3);
-		if (secondByte < 0x80 || secondByte > 0xBF)
-			return false;
-		if ((firstByte == 0xE0 && secondByte < 0xA0)
-				|| (firstByte == 0xED && secondByte > 0x9F)
-				|| (firstByte == 0xF0 && secondByte < 0x90)
-				|| (firstByte == 0xF4 && secondByte > 0x8F))
-			return false;
-		for (int byteIndex = 2; byteIndex < byteCount; ++byteIndex) {
-			int continuation = percentEncodedByte(value,
-					index + byteIndex * 3);
-			if (continuation < 0x80 || continuation > 0xBF)
-				return false;
-		}
-		return true;
-	}
-
-	private static int percentEncodedByte(@NonNull String value,
-			int percentIndex) {
-		if (percentIndex + 2 >= value.length()
-				|| value.charAt(percentIndex) != '%')
-			return -1;
-		int high = hexadecimal(value.charAt(percentIndex + 1));
-		int low = hexadecimal(value.charAt(percentIndex + 2));
-		return high < 0 || low < 0 ? -1 : high << 4 | low;
-	}
-
-	@NonNull
-	private static String uppercasePercentTriplets(@NonNull String value,
-			int index, int byteCount) {
-		StringBuilder normalized = new StringBuilder(byteCount * 3);
-		for (int byteIndex = 0; byteIndex < byteCount; ++byteIndex) {
-			int encodedByte = percentEncodedByte(value, index + byteIndex * 3);
-			normalized.append('%').append(uppercaseHexadecimal(encodedByte >> 4))
-					.append(uppercaseHexadecimal(encodedByte & 15));
-		}
-		return normalized.toString();
-	}
-
-	@NonNull
-	private static String percentEncodeCodePoint(int codePoint) {
-		byte[] bytes = new String(Character.toChars(codePoint))
-				.getBytes(StandardCharsets.UTF_8);
-		StringBuilder encoded = new StringBuilder(bytes.length * 3);
-		for (byte value : bytes) {
-			int unsigned = Byte.toUnsignedInt(value);
-			encoded.append('%').append(uppercaseHexadecimal(unsigned >> 4))
-					.append(uppercaseHexadecimal(unsigned & 15));
-		}
-		return encoded.toString();
-	}
-
-	private static char uppercaseHexadecimal(int value) {
-		return (char) (value < 10 ? '0' + value : 'A' + value - 10);
-	}
-
-	private static boolean rfc6570LiteralAscii(char character) {
-		return character == 0x21
-				|| (character >= 0x23 && character <= 0x24)
-				|| character == 0x26
-				|| (character >= 0x28 && character <= 0x3B)
-				|| character == 0x3D
-				|| (character >= 0x3F && character <= 0x5B)
-				|| character == 0x5D || character == 0x5F
-				|| (character >= 0x61 && character <= 0x7A)
-				|| character == 0x7E;
-	}
-
-	private static boolean rfc6570UnicodeLiteral(int codePoint) {
-		if ((codePoint >= 0xA0 && codePoint <= 0xD7FF)
-				|| (codePoint >= 0xE000 && codePoint <= 0xFDCF)
-				|| (codePoint >= 0xFDF0 && codePoint <= 0xFFEF))
-			return true;
-		return ((codePoint >= 0x10000 && codePoint <= 0xDFFFD)
-				|| (codePoint >= 0xE1000 && codePoint <= 0x10FFFD))
-				&& (codePoint & 0xFFFF) <= 0xFFFD;
-	}
-
-	private static boolean levelOneUnreserved(char character) {
-		return asciiLetterOrDigit(character) || character == '-'
-				|| character == '.' || character == '_'
-				|| character == '~';
-	}
-
-	private static boolean validLevelOneVariableName(@NonNull String name) {
-		if (name.isEmpty())
-			return false;
-		boolean segmentHasCharacter = false;
-		for (int index = 0; index < name.length();) {
-			char character = name.charAt(index);
-			if (character == '.') {
-				if (!segmentHasCharacter)
-					return false;
-				segmentHasCharacter = false;
-				++index;
-				continue;
-			}
-			if (asciiLetterOrDigit(character) || character == '_') {
-				segmentHasCharacter = true;
-				++index;
-				continue;
-			}
-			if (character == '%' && index + 2 < name.length()
-					&& hexadecimal(name.charAt(index + 1)) >= 0
-					&& hexadecimal(name.charAt(index + 2)) >= 0) {
-				segmentHasCharacter = true;
-				index += 3;
-				continue;
-			}
-			return false;
-		}
-		return segmentHasCharacter;
 	}
 
 	private static boolean asciiLetterOrDigit(char character) {
@@ -3361,6 +3080,9 @@ public final class SokletProcessor extends AbstractProcessor {
 				case PROGRESS_REPORTER ->
 						"invocationFeatures.getProgressReporter()";
 				case RESOURCE_READ_CONTEXT -> "resourceReadContext";
+				case OPTIONAL_URI_PARAMETER -> "java.util.Optional.ofNullable("
+						+ "resourceReadContext.getUriTemplateVariables().get("
+						+ javaStringLiteral(requireNonNull(binding.variableName())) + "))";
 				case URI_PARAMETER -> "java.util.Objects.requireNonNull("
 						+ "resourceReadContext.getUriTemplateVariables().get("
 						+ javaStringLiteral(requireNonNull(binding.variableName())) + "))";
@@ -3829,17 +3551,9 @@ public final class SokletProcessor extends AbstractProcessor {
 							&& !annotationName.equals("com.soklet.annotation.RequestBody")
 							&& Boolean.TRUE.equals(annotationMemberWithDefaults(am, "optional"));
 				}
-				if (isAnnotationType(am, pathParameterElement)) {
+				if (requiresPathBinding(method, p, am)) {
 					optionalPath = optionalType != null && types.isSameType(types.erasure(p.asType()), types.erasure(optionalType));
-					// 1) try explicit annotation member
-					String name = readAnnotationStringMember(am, "name");
-					// 2) default to the parameter's source name if missing/blank
-					if (name == null || name.isBlank()) {
-						name = p.getSimpleName().toString();
-					}
-					if (name != null && !name.isBlank()) {
-						names.add(name);
-					}
+					names.add(pathParameterName(p, am));
 				}
 			}
 			String failure = ResourceMethodBindingValidation.failure(bindingCount, optionalPrimitive, optionalPath, false);
@@ -3858,20 +3572,48 @@ public final class SokletProcessor extends AbstractProcessor {
 		boolean valid = true;
 		for (VariableElement parameter : method.getParameters())
 			for (AnnotationMirror annotation : parameter.getAnnotationMirrors()) {
-				if (!isAnnotationType(annotation, pathParameterElement))
+				if (!requiresPathBinding(method, parameter, annotation))
 					continue;
-				String name = readAnnotationStringMember(annotation, "name");
-				if (name == null || name.isBlank()) name = parameter.getSimpleName().toString();
+				String name = pathParameterName(parameter, annotation);
 				String token = validation.original.get(name);
 				boolean varargs = token != null && token.endsWith("*");
-				String failure = ResourceMethodBindingValidation.failure(1, false, false,
-						varargs && (stringType == null || !types.isSameType(types.erasure(parameter.asType()), stringType)));
+				// A registered subclass can specialize a class variable to String. The
+				// runtime validates the resolved type when it knows the actual receiver.
+				TypeMirror erased = types.erasure(parameter.asType());
+				boolean couldBindString = stringType != null && (types.isSameType(erased, stringType)
+						|| parameter.asType() instanceof TypeVariable variable
+						&& variable.asElement().getEnclosingElement() instanceof TypeElement
+						&& types.isAssignable(stringType, erased));
+				String failure = ResourceMethodBindingValidation.failure(1, false, false, varargs && !couldBindString);
 				if (failure != null) {
 					error(parameter, "Soklet: %s", failure);
 					valid = false;
 				}
 			}
 		return valid;
+	}
+
+	private boolean requiresPathBinding(@NonNull ExecutableElement method, @NonNull VariableElement parameter,
+			@NonNull AnnotationMirror annotation) {
+		if (pathParameterElement == null || !isAnnotationType(annotation, pathParameterElement))
+			return false;
+		TypeMirror type = parameter.asType();
+		if (injectedParameterTypes.stream().anyMatch(injected -> isSubtypeOf(type, injected)))
+			return false;
+		// A subclass of the handler's declaring class can specialize type variables of
+		// that class or its enclosing instance. Validate the resolved binding at startup.
+		if (type instanceof TypeVariable variable && variable.asElement().getEnclosingElement() instanceof TypeElement
+				&& method.getEnclosingElement() instanceof TypeElement receiver
+				&& !receiver.getModifiers().contains(Modifier.FINAL)
+				&& types.asElement(types.erasure(type)) instanceof TypeElement bound
+				&& !bound.getModifiers().contains(Modifier.FINAL))
+			return false;
+		return true;
+	}
+
+	private static @NonNull String pathParameterName(@NonNull VariableElement parameter, @NonNull AnnotationMirror annotation) {
+		String name = Utilities.trimAggressivelyToNull(readAnnotationStringMember(annotation, "name"));
+		return name == null ? parameter.getSimpleName().toString() : name;
 	}
 
 	private static boolean isAnnotationType(@NonNull AnnotationMirror am, @NonNull TypeElement type) {
@@ -5188,15 +4930,14 @@ public final class SokletProcessor extends AbstractProcessor {
 		CANCELATION_TOKEN,
 		PROGRESS_REPORTER,
 		RESOURCE_READ_CONTEXT,
-		URI_PARAMETER
+		URI_PARAMETER,
+		OPTIONAL_URI_PARAMETER
 	}
 
 	private record McpResourceListModel(@NonNull ExecutableElement method,
 			@NonNull List<@NonNull McpResourceListParameterBinding> bindings,
 			@NonNull List<@NonNull String> protocolVersions) {}
 
-	private record McpTemplateLiteralToken(@NonNull String value,
-			boolean variableConsumable, int sourceLength) {}
 
 	private enum McpResourceListParameterBinding {
 		REQUEST_CONTEXT,

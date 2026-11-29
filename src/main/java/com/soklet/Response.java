@@ -86,6 +86,8 @@ public final class Response {
 	@NonNull
 	private final Map<@NonNull String, @NonNull List<@NonNull String>> headers;
 	@Nullable
+	private volatile Headers headerFields;
+	@Nullable
 	private final Object body;
 
 	/**
@@ -186,7 +188,7 @@ public final class Response {
 
 		return Objects.equals(getStatusCode(), response.getStatusCode())
 				&& Objects.equals(getCookies(), response.getCookies())
-				&& Objects.equals(getHeaders(), response.getHeaders())
+				&& Utilities.headersEqual(getHeaders(), response.getHeaders())
 				&& Objects.equals(getBody(), response.getBody());
 	}
 
@@ -237,13 +239,31 @@ public final class Response {
 	 * The keys are the header names and the values are header values. Soklet writes one header line per value.
 	 * Header values are written in list order, including repeated values. The map and its lists are immutable snapshots.
 	 * <p>
-	 * <em>Note that response headers have case-insensitive names per the HTTP spec.</em>
+	 * Lookup ignores field-name case. The map exposes the stored spelling in its entries and hash code.
+	 * For case-independent comparisons and hash keys, use {@link #getHeaderFields()}.
+	 * A differently cased ordinary map can compare equal to this map in only one direction.
 	 *
 	 * @return the headers to write to the response
 	 */
 	@NonNull
 	public Map<@NonNull String, @NonNull List<@NonNull String>> getHeaders() {
 		return this.headers;
+	}
+
+	/**
+	 * Returns immutable header fields for case-insensitive lookup and comparison.
+	 * {@link Headers#asMap()} exposes the same occurrences under lowercase names.
+	 *
+	 * @return the header fields
+	 */
+	@NonNull
+	public Headers getHeaderFields() {
+		Headers result = this.headerFields;
+		if (result == null) {
+			result = Headers.fromMap(getHeaders());
+			this.headerFields = result;
+		}
+		return result;
 	}
 
 	/**

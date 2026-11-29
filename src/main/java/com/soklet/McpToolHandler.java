@@ -33,6 +33,9 @@ import javax.annotation.concurrent.ThreadSafe;
  * <p>Implementations must be safe for concurrent invocation.
  *
  * @param <A> bound argument type
+ * <p>A handler may return {@link McpProtocolErrorResult#fromError(McpJsonRpcError)}
+ * to report an intentional client-visible protocol error.
+ *
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  */
 @ThreadSafe

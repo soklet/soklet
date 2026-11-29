@@ -17,7 +17,7 @@
 package com.soklet;
 
 import com.soklet.annotation.RequestBody;
-import com.soklet.converter.ValueConversionException;
+import com.soklet.converter.ValueConversionResult;
 import com.soklet.converter.ValueConverter;
 import com.soklet.converter.ValueConverterRegistry;
 import com.soklet.exception.IllegalRequestBodyException;
@@ -30,7 +30,6 @@ import java.util.Optional;
 
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
-import static java.util.Objects.requireNonNullElse;
 
 /**
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
@@ -65,16 +64,15 @@ final class DefaultRequestBodyMarshaler implements RequestBodyMarshaler {
 
 		String requestBodyAsString = request.getBodyAsString().orElse(null);
 
-		try {
-			if (requestBodyAsString == null)
-				return Optional.empty();
+		if (requestBodyAsString == null)
+			return Optional.empty();
 
-			Optional<Object> valueConverterResult = valueConverter.convert(requestBodyAsString);
-			return requireNonNullElse(valueConverterResult, Optional.empty());
-		} catch (ValueConversionException ignored) {
-			throw new IllegalRequestBodyException(
+		return switch (valueConverter.convert(requestBodyAsString)) {
+			case ValueConversionResult.Converted<Object> converted -> Optional.of(converted.getValue());
+			case ValueConversionResult.Empty<Object> ignored -> Optional.empty();
+			case ValueConversionResult.Invalid<Object> ignored -> throw new IllegalRequestBodyException(
 					format("Unable to marshal the request body to %s.", requestBodyType));
-		}
+		};
 	}
 
 	@NonNull

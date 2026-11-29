@@ -75,6 +75,25 @@ class SseMemoizedBroadcastTests {
 	}
 
 	@Test
+	void groupingByTypedContextSkipsMissingContextsAndGeneratesEachPayloadOnce() {
+		for (boolean comments : List.of(false, true)) {
+			AtomicReference<SseServer> server = new AtomicReference<>();
+			SokletSimulator.run(simulatorConfig(server), simulator -> {
+				List<List<String>> deliveries = connectSimulation(simulator, comments, false);
+				SseBroadcaster broadcaster = server.get().acquireBroadcaster(PATH).orElseThrow();
+				Map<String, Integer> calls = new HashMap<>();
+				broadcast(broadcaster, comments, connection -> connection.getClientContext(String.class), key -> {
+					calls.merge(key, 1, Integer::sum);
+					return key;
+				});
+				assertEquals(Map.of("bad", 1, "ok", 1), calls);
+				for (int i = 0; i < GROUPS.length; i++)
+					assertEquals(GROUPS[i] == null ? List.of() : List.of(GROUPS[i]), deliveries.get(i));
+			});
+		}
+	}
+
+	@Test
 	void connectionAndHandshakeSummariesOmitClientValues() {
 		Object context = new Object() {
 			@Override public String toString() { throw new AssertionError("Rendered the client context"); }

@@ -98,6 +98,23 @@ public final class McpPromptRegistration {
 		this.completionProtocolVersions = builder.completionProtocolVersions;
 	}
 
+	McpPromptRegistration(@NonNull Class<?> receiverClass, @NonNull McpPromptRegistration source) {
+		this.name = source.name;
+		this.protocolVersions = source.protocolVersions;
+		this.title = source.title;
+		this.description = source.description;
+		this.icons = source.icons;
+		this.arguments = source.arguments;
+		this.inputRequestDeclarations = source.inputRequestDeclarations;
+		this.requestStateMode = source.requestStateMode;
+		this.metadata = source.metadata;
+		this.handler = McpGeneratedHandler.bind(receiverClass, source.handler,
+				McpGeneratedHandler.Prompt::new);
+		this.completionHandler = McpGeneratedHandler.bindOptional(receiverClass, source.completionHandler,
+				McpGeneratedHandler.Completion::new);
+		this.completionProtocolVersions = source.completionProtocolVersions;
+	}
+
 	/** @return published prompt name */
 	@NonNull
 	public String getName() {

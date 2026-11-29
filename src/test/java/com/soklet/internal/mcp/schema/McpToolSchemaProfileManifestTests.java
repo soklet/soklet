@@ -62,6 +62,10 @@ public class McpToolSchemaProfileManifestTests {
 					Map.entry("if", "schema"),
 					Map.entry("items", "boolean-or-schema"),
 					Map.entry("maximum", "json-number"),
+					Map.entry("maxItems", "nonnegative-integer"),
+					Map.entry("maxLength", "nonnegative-integer"),
+					Map.entry("minItems", "nonnegative-integer"),
+					Map.entry("minLength", "nonnegative-integer"),
 					Map.entry("minimum", "json-number"),
 					Map.entry("properties", "property-schema-map"),
 					Map.entry("readOnly", "boolean-annotation"),
@@ -190,13 +194,13 @@ public class McpToolSchemaProfileManifestTests {
 		Assertions.assertEquals(
 				"0c7b65dc16dd8eaa7bd83e21099c76610c3b246a",
 				suite.commit());
-		Assertions.assertEquals(23, suite.selections().size());
-		Assertions.assertEquals(189, suite.expectedClassifiedGroupCount());
-		Assertions.assertEquals(657, suite.expectedClassifiedCaseCount());
-		Assertions.assertEquals(133, suite.expectedSelectedGroupCount());
-		Assertions.assertEquals(500, suite.expectedSelectedCaseCount());
-		Assertions.assertEquals(56, suite.expectedRejectedGroupCount());
-		Assertions.assertEquals(157, suite.expectedRejectedCaseCount());
+		Assertions.assertEquals(27, suite.selections().size());
+		Assertions.assertEquals(197, suite.expectedClassifiedGroupCount());
+		Assertions.assertEquals(683, suite.expectedClassifiedCaseCount());
+		Assertions.assertEquals(145, suite.expectedSelectedGroupCount());
+		Assertions.assertEquals(538, suite.expectedSelectedCaseCount());
+		Assertions.assertEquals(52, suite.expectedRejectedGroupCount());
+		Assertions.assertEquals(145, suite.expectedRejectedCaseCount());
 
 		McpJsonObject pin = object(
 				McpToolSchemaProfileTestManifest.readJson(suite.pinResource()));

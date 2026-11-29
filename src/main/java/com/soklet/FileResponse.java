@@ -75,6 +75,7 @@ final class FileResponse {
 	private final EntityTag entityTag;
 	@Nullable
 	private final Instant lastModified;
+	private final boolean strongLastModified;
 	@Nullable
 	private final String cacheControl;
 	@NonNull
@@ -98,7 +99,9 @@ final class FileResponse {
 		this.contentEncoding = builder.contentEncoding;
 		this.entityTag = builder.entityTag;
 		Instant now = Instant.now();
-		this.lastModified = builder.lastModified != null && builder.lastModified.isAfter(now) ? now : builder.lastModified;
+		this.lastModified = ConditionalRequestEvaluator.effectiveLastModified(builder.lastModified, now);
+		this.strongLastModified = Boolean.TRUE.equals(builder.strongLastModified)
+				&& builder.lastModified != null && !builder.lastModified.isAfter(now);
 		this.cacheControl = builder.cacheControl;
 		this.headers = copyHeaders(builder.headers == null ? Map.of() : builder.headers);
 		this.rangeRequests = builder.rangeRequests == null ? true : builder.rangeRequests;
@@ -169,7 +172,7 @@ final class FileResponse {
 
 	@NonNull
 	private Optional<@NonNull Instant> getLastModified() {
-		return Optional.ofNullable(this.lastModified).map(ConditionalRequestEvaluator::truncateToSeconds);
+		return Optional.ofNullable(this.lastModified);
 	}
 
 	@NonNull
@@ -224,12 +227,8 @@ final class FileResponse {
 		if (rangeHeaderValue == null)
 			return false;
 
-		String ifRange = Utilities.trimAggressivelyToNull(requestContext.ifRangeHeaderValue());
-
-		if (ifRange == null)
-			return true;
-
-		return ifRangeMatches(ifRange);
+		String ifRange = requestContext.ifRangeHeaderValue();
+		return ifRange == null || ifRangeMatches(ifRange);
 	}
 
 	@NonNull
@@ -246,10 +245,9 @@ final class FileResponse {
 					&& ifRangeEntityTag.stronglyMatches(currentEntityTag);
 		}
 
-		Instant ifRangeDate = HttpDate.fromHeaderValue(ifRange).orElse(null);
-		Instant lastModified = getLastModified().orElse(null);
-
-		return ifRangeDate != null && lastModified != null && ConditionalRequestEvaluator.truncateToSeconds(ifRangeDate).equals(lastModified);
+		// A matching HTTP date alone cannot distinguish two versions published in one second.
+		return this.strongLastModified && HttpDate.fromHeaderValue(ifRange)
+				.filter(date -> date.equals(this.lastModified)).isPresent();
 	}
 
 	@NonNull
@@ -377,6 +375,8 @@ final class FileResponse {
 		@Nullable
 		private Instant lastModified;
 		@Nullable
+		private Boolean strongLastModified;
+		@Nullable
 		private String cacheControl;
 		@Nullable
 		private Map<@NonNull String, @NonNull List<@NonNull String>> headers;
@@ -411,6 +411,12 @@ final class FileResponse {
 		@NonNull
 		Builder lastModified(@Nullable Instant lastModified) {
 			this.lastModified = lastModified;
+			return this;
+		}
+
+		@NonNull
+		Builder strongLastModified(@Nullable Boolean strongLastModified) {
+			this.strongLastModified = strongLastModified;
 			return this;
 		}
 

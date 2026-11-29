@@ -1,5 +1,6 @@
 package com.soklet;
 
+import com.soklet.annotation.SseEventSource;
 import com.soklet.exception.IllegalRequestException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -14,6 +15,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -148,6 +150,51 @@ class SseFramingTests {
             assertEquals(1, headers.get("Set-Cookie").size());
             assertEquals(1, headers.get("Date").size());
             assertEquals("denied", wire.substring(wire.indexOf("\r\n\r\n") + 4));
+        }
+    }
+
+    public static class UpgradeRoute {
+        static final List<String> PROTOCOLS = List.of("websocket, Example/2", "Other/1.0");
+
+        @SseEventSource("/upgrade")
+        public SseHandshakeResult upgrade() {
+            return SseHandshakeResult.rejectWithResponse(Response.withStatusCode(426).headers(Map.of(
+                    "Connection", List.of("keep-alive, Upgrade, X-Hop"), "X-Hop", List.of("discard"),
+                    "Upgrade", PROTOCOLS)).build());
+        }
+    }
+
+    @Test
+    void wireAndSimulatorKeepRequiredUpgradeProtocolsOnFinite426() throws Exception {
+        DefaultSseServer server = (DefaultSseServer) SseServer.withPort(0).build();
+        var rejected = (SseHandshakeResult.Rejected) new UpgradeRoute().upgrade();
+        var marshaled = MarshaledResponse.withResponse(rejected.getResponse()).build();
+        var wireHeaders = headers(serialize(server, HttpRequestResult.withMarshaledResponse(marshaled)
+                .sseHandshakeResult(rejected).build()));
+        SokletSimulator.run(SimulatorConfig.builder().sseServer()
+                .resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(UpgradeRoute.class))).build(), simulator -> {
+            var result = assertInstanceOf(SseRequestResult.HandshakeRejected.class,
+                    simulator.performSseRequest(Request.fromPath(HttpMethod.GET, "/upgrade")));
+            var response = result.getHttpRequestResult().getMarshaledResponse();
+            assertEquals(426, response.getStatusCode());
+            for (var fields : List.of(wireHeaders, response.getHeaders())) {
+                assertEquals(UpgradeRoute.PROTOCOLS, fields.get("Upgrade"));
+                assertEquals(List.of("Upgrade, close"), fields.get("Connection"));
+                assertEquals(List.of("0"), fields.get("Content-Length"));
+                assertFalse(fields.containsKey("X-Hop"));
+            }
+        });
+    }
+
+    @Test
+    void finite426RequiresAValidProtocolList() {
+        DefaultSseServer server = (DefaultSseServer) SseServer.withPort(0).build();
+        for (List<String> protocols : List.of(List.<String>of(), List.of(""), List.of("no space"),
+                List.of("trailing/"), List.of("a/b/c"), List.of("okay", "bad,"))) {
+            var response = MarshaledResponse.withStatusCode(426).headers(Map.of("Upgrade", protocols)).build();
+            var result = HttpRequestResult.withMarshaledResponse(response).build();
+            var failure = assertThrows(InvocationTargetException.class, () -> serialize(server, result));
+            assertInstanceOf(IllegalArgumentException.class, failure.getCause());
         }
     }
 

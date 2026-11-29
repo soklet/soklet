@@ -28,6 +28,7 @@ import java.io.IOException;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -74,6 +75,112 @@ public class SseInitializerRuntimeTests {
 				Assertions.assertEquals("data: live\n\n", readUntil(socket, "\n\n"));
 				Assertions.assertThrows(IllegalStateException.class,
 						() -> initializerHandle.get().unicastEvent(SseEvent.withData("late").build()));
+			}
+		});
+	}
+
+	@Test
+	public void boundedReplayPreservesOrderAndReportsOverflowOnBothTransports() throws Exception {
+		ResourcePath path = ResourcePath.fromPath("/ownership/replay");
+		for (boolean live : List.of(false, true)) {
+			for (String scenario : List.of("ordered", "overflow-on-live", "overflow-on-history")) {
+				boolean overflow = !scenario.equals("ordered");
+				AtomicReference<StreamTermination> termination = new AtomicReference<>();
+				Fixture fixture = new Fixture(1, null, Duration.ofSeconds(30), new LifecycleObserver() {
+					@Override public void didReceiveLogEvent(@NonNull LogEvent event) {}
+					@Override public void didTerminateSseConnection(SseConnection connection, StreamTermination outcome) {
+						termination.set(outcome);
+					}
+				}, overflow ? 1 : 2);
+				AtomicReference<SseServer> server = new AtomicReference<>();
+				fixture.handshakes.put("/ownership/replay", SseHandshakeResult.Accepted.builder()
+						.clientContext("reader")
+						.replayInitializer("41", (cursor, client) -> {
+							SseBroadcaster broadcaster = server.get().acquireBroadcaster(path).orElseThrow();
+							broadcaster.broadcastEvent(c -> false, SseEvent.withData("excluded").build());
+							SseEvent history = SseEvent.withData("after-" + cursor).build();
+							if (scenario.equals("overflow-on-live"))
+								client.unicastEvent(history);
+							broadcaster.broadcastEvent(c -> c.getClientContext(String.class).isPresent(),
+									SseEvent.withData("live").build());
+							if (!scenario.equals("overflow-on-live"))
+								client.unicastEvent(history);
+						}).build());
+				if (live) {
+					server.set(fixture.server);
+					Soklet.run(fixture.config, () -> {
+						try (Socket socket = fixture.request("replay")) {
+							assertStatus(socket, 200);
+							if (overflow) {
+								Assertions.assertEquals(-1, socket.getInputStream().read());
+							} else {
+								Assertions.assertEquals("data: after-41\n\n", readUntil(socket, "\n\n"));
+								Assertions.assertEquals("data: live\n\n", readUntil(socket, "\n\n"));
+							}
+						}
+					});
+				} else {
+					SokletSimulator.run(SimulatorConfig.fromSokletConfig(fixture.config), simulator -> {
+						server.set(simulator.getSseServer().orElseThrow());
+						Request request = Request.withPath(HttpMethod.GET, "/ownership/replay").build();
+						if (overflow) {
+							var ended = Assertions.assertInstanceOf(SseRequestResult.TerminatedDuringEstablishment.class,
+									simulator.performSseRequest(request));
+							Assertions.assertEquals(200, ended.getHttpRequestResult().getMarshaledResponse().getStatusCode());
+							Assertions.assertSame(fixture.handshakes.get("/ownership/replay"), ended.getHttpRequestResult().getSseHandshakeResult().orElseThrow());
+							eventually(() -> termination.get() != null);
+							Assertions.assertSame(termination.get(), ended.getStreamTermination());
+						} else {
+							try (var accepted = (SseRequestResult.HandshakeAccepted) simulator.performSseRequest(request)) {
+								List<String> values = new ArrayList<>();
+								accepted.registerEventConsumer(event -> values.add(event.getData().orElseThrow()));
+								Assertions.assertEquals(List.of("after-41", "live"), values);
+							}
+						}
+					});
+				}
+				if (overflow) {
+					eventually(() -> termination.get() != null);
+					Assertions.assertEquals(StreamTerminationReason.BACKPRESSURE, termination.get().getReason());
+					Assertions.assertInstanceOf(SseReplayOverflowException.class, termination.get().getCause().orElseThrow());
+				}
+			}
+		}
+	}
+
+	@Test
+	public void mixedReplayAndHeldBroadcastsHaveTheSameOrderOnBothTransports() throws Exception {
+		ResourcePath path = ResourcePath.fromPath("/ownership/replay");
+		AtomicReference<SseServer> server = new AtomicReference<>();
+		Fixture fixture = new Fixture(1, null, Duration.ofSeconds(30), new LifecycleObserver() {
+			@Override public void didReceiveLogEvent(@NonNull LogEvent event) {}
+		}, 4);
+		fixture.handshakes.put(path.getPath(), SseHandshakeResult.Accepted.builder()
+				.replayInitializer("41", (cursor, client) -> {
+					SseBroadcaster broadcaster = server.get().acquireBroadcaster(path).orElseThrow();
+					broadcaster.broadcastEvent(SseEvent.withData("live event").build());
+					client.unicastComment(SseComment.fromComment("replay comment"));
+					broadcaster.broadcastComment(SseComment.fromComment("live comment"));
+					client.unicastEvent(SseEvent.withData("replay event").build());
+				}).build());
+		List<String> wireFrames = new ArrayList<>();
+		server.set(fixture.server);
+		Soklet.run(fixture.config, () -> {
+			try (Socket socket = fixture.request("replay")) {
+				assertStatus(socket, 200);
+				for (int i = 0; i < 4; i++)
+					wireFrames.add(readUntil(socket, "\n\n").stripTrailing());
+			}
+		});
+		Assertions.assertEquals(List.of(": replay comment", "data: replay event", "data: live event", ": live comment"), wireFrames);
+		SokletSimulator.run(SimulatorConfig.fromSokletConfig(fixture.config), simulator -> {
+			server.set(simulator.getSseServer().orElseThrow());
+			try (var accepted = (SseRequestResult.HandshakeAccepted) simulator.performSseRequest(
+					Request.withPath(HttpMethod.GET, path.getPath()).build())) {
+				List<String> frames = new ArrayList<>();
+				accepted.registerConsumers(event -> frames.add("data: " + event.getData().orElseThrow()),
+						comment -> frames.add(": " + comment.getComment().orElseThrow()));
+				Assertions.assertEquals(wireFrames, frames);
 			}
 		});
 	}
@@ -355,7 +462,7 @@ public class SseInitializerRuntimeTests {
 		private final int port = findFreePort();
 		private final DefaultSseServer server;
 		private final SokletConfig config;
-		private final Map<String, SseClientInitializer> initializers = new ConcurrentHashMap<>();
+		private final Map<String, SseHandshakeResult> handshakes = new ConcurrentHashMap<>();
 		private Fixture(int capacity, ExecutorService connectionExecutor) throws Exception {
 			this(capacity, connectionExecutor, Duration.ofSeconds(30));
 		}
@@ -365,8 +472,12 @@ public class SseInitializerRuntimeTests {
 			});
 		}
 		private Fixture(int capacity, ExecutorService connectionExecutor, Duration heartbeatInterval, LifecycleObserver observer) throws Exception {
+			this(capacity, connectionExecutor, heartbeatInterval, observer, 1);
+		}
+		private Fixture(int capacity, ExecutorService connectionExecutor, Duration heartbeatInterval,
+				LifecycleObserver observer, int queueCapacity) throws Exception {
 			SseServer.Builder builder = SseServer.withPort(this.port).host("127.0.0.1")
-					.streamingLifecycleCapacity(capacity).connectionQueueCapacity(1)
+					.streamingLifecycleCapacity(capacity).connectionQueueCapacity(queueCapacity)
 					.verifyConnectionOnceEstablished(false).heartbeatInterval(heartbeatInterval);
 			this.server = (DefaultSseServer) builder.build();
 			if (connectionExecutor != null) {
@@ -374,7 +485,7 @@ public class SseInitializerRuntimeTests {
 				supplier.setAccessible(true);
 				supplier.set(this.server, (Supplier<ExecutorService>) () -> connectionExecutor);
 			}
-			Resource resource = new Resource(this.initializers);
+			Resource resource = new Resource(this.handshakes);
 			this.config = SokletConfig.withHttpServer(HttpServer.withPort(findFreePort()).build())
 					.sseServer(this.server).resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(Resource.class)))
 					.instanceProvider(new InstanceProvider() {
@@ -385,7 +496,7 @@ public class SseInitializerRuntimeTests {
 					.lifecyclePolicy(LifecyclePolicy.builder().gracefulShutdownTimeout(Duration.ofMillis(100))
 							.forcedShutdownTimeout(Duration.ofMillis(100)).build()).build();
 		}
-		private void initializer(String name, SseClientInitializer initializer) { this.initializers.put("/ownership/" + name, initializer); }
+		private void initializer(String name, SseClientInitializer initializer) { this.handshakes.put("/ownership/" + name, SseHandshakeResult.Accepted.builder().clientInitializer(initializer).build()); }
 		private StreamLifecycleCoordinator coordinator() { return this.server.getStreamLifecycleCoordinatorForTests().orElseThrow(); }
 		private void awaitClients(int count) throws Exception { eventually(() -> this.server.getGlobalConnections().size() == count); }
 		private Socket request(String name) throws Exception {
@@ -396,10 +507,10 @@ public class SseInitializerRuntimeTests {
 	}
 
 	public static final class Resource {
-		private final Map<String, SseClientInitializer> initializers;
-		private Resource(Map<String, SseClientInitializer> initializers) { this.initializers = initializers; }
+		private final Map<String, SseHandshakeResult> handshakes;
+		private Resource(Map<String, SseHandshakeResult> handshakes) { this.handshakes = handshakes; }
 		@SseEventSource("/ownership/{name}") public SseHandshakeResult source(Request request) {
-			return SseHandshakeResult.Accepted.builder().clientInitializer(this.initializers.get(request.getPath())).build();
+			return this.handshakes.getOrDefault(request.getPath(), SseHandshakeResult.accept());
 		}
 	}
 

@@ -16,6 +16,7 @@
 
 package com.soklet;
 
+import com.google.errorprone.annotations.CheckReturnValue;
 import org.jspecify.annotations.NonNull;
 
 import javax.annotation.concurrent.ThreadSafe;
@@ -94,18 +95,29 @@ public interface McpProtectionKeyringManager {
 	void rotateActiveKey(@NonNull McpProtectionKey activeKey);
 
 	/**
-	 * Removes a verification-only key.
-	 * <p>
-	 * An absent ID returns {@code false}; removing the active ID is rejected. A
-	 * key with an outstanding sealing reservation fails transiently with
-	 * {@link McpProtectionKeyInUseException}.
+	 * Result of attempting to remove a verification-only key.
+	 *
+	 * @since 4.1.0
+	 * @author <a href="https://www.revetkn.com">Mark Allen</a>
+	 */
+	enum RemovalResult {
+		/** The key was removed and its owned material cleared. */
+		REMOVED,
+		/** No verification key had this ID. */
+		ABSENT,
+		/** A sealing reservation is still active. Retry after it drains. */
+		IN_USE
+	}
+
+	/**
+	 * Removes a verification-only key when outstanding sealing reservations have drained.
 	 *
 	 * @param keyId verification-only key ID
-	 * @return whether a key was removed
+	 * @return the removal outcome
 	 * @throws IllegalArgumentException if the ID names the active key
 	 * @throws IllegalStateException if this server has no production keyring
-	 * @throws McpProtectionKeyInUseException if the key is still used for sealing
 	 */
+	@CheckReturnValue
 	@NonNull
-	Boolean removeVerificationKey(@NonNull String keyId);
+	RemovalResult removeVerificationKey(@NonNull String keyId);
 }

@@ -32,6 +32,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
+import static com.soklet.McpInMemoryTaskManagerTests.assertApplied;
+import static com.soklet.McpInMemoryTaskManagerTests.assertInputAccepted;
 import static com.soklet.McpLegacySessionTransportPublicRuntimeTests.*;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -94,9 +96,9 @@ class McpTaskInputCapabilityPublicRuntimeTests {
 				assertSame(waiting, fixture.manager.findTask(taskId).orElseThrow());
 				assertEquals(0, readTransitions.get());
 			}
-			fixture.manager.markTaskWorking(taskId, null);
+			assertApplied(fixture.manager.markTaskWorking(taskId, null));
 			assertEquals(200, get(port, taskId, NONE, "owner").status());
-			fixture.manager.completeTask(taskId, McpCompleteResult.fromToolText("done"), null);
+			assertApplied(fixture.manager.completeTask(taskId, McpCompleteResult.fromToolText("done"), null));
 			Response completed = get(port, taskId, NONE, "owner");
 			assertEquals(200, completed.status(), completed.body());
 			assertTrue(completed.body().contains("\"status\":\"completed\""), completed.body());
@@ -239,7 +241,7 @@ class McpTaskInputCapabilityPublicRuntimeTests {
 					.resourceMethodResolver(ResourceMethodResolver.fromMethods(Set.of())).build();
 		}
 
-		private McpTask requestInput(boolean form, boolean url) throws McpTaskNotFoundException {
+		private McpTask requestInput(boolean form, boolean url) {
 			Map<String, McpInputRequest> requests = new LinkedHashMap<>();
 			if (form)
 				requests.put("form-" + CANARY, McpInputRequest.fromDeclaration(FORM_DECLARATION,
@@ -253,7 +255,7 @@ class McpTaskInputCapabilityPublicRuntimeTests {
 				requests.put("url-" + CANARY, request);
 				requests.put("url-again-" + CANARY, request);
 			}
-			return manager.requestTaskInput(taskId.get(), requests, null);
+			return assertInputAccepted(manager.requestTaskInput(taskId.get(), requests, null));
 		}
 	}
 }

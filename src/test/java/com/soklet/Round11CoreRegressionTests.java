@@ -1,6 +1,6 @@
 package com.soklet;
 
-import com.soklet.converter.ValueConversionException;
+import com.soklet.converter.ValueConversionResult;
 import com.soklet.converter.ValueConverterRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -79,9 +79,9 @@ class Round11CoreRegressionTests {
 		for (Class<?> type : List.of(BigDecimal.class, Number.class)) {
 			var converter = registry.get(String.class, type).orElseThrow();
 			for (String rejected : List.of("1e99999999", "1e-99999999", "1e4097", "1e-4097", "99e4096"))
-				assertThrows(ValueConversionException.class, () -> converter.convert(rejected), type + ": " + rejected);
+				assertInstanceOf(ValueConversionResult.Invalid.class, converter.convert(rejected), type + ": " + rejected);
 			for (String accepted : List.of("1e4096", "1e-4096", "9".repeat(4096), "19.95", "0", "-0.0001"))
-				assertEquals(new BigDecimal(accepted), converter.convert(accepted).orElseThrow());
+				assertEquals(ValueConversionResult.converted(new BigDecimal(accepted)), converter.convert(accepted));
 		}
 	}
 
