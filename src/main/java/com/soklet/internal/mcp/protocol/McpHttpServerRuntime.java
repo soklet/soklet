@@ -4739,6 +4739,8 @@ final class McpHttpServerRuntime implements AutoCloseable {
 		}
 	}
 
+	// HotSpot never JIT-compiles a method with more than 8,000 bytes of bytecode (DontCompileHugeMethods), so this
+	// per-request method hands self-contained steps to the helpers that follow it. Keep it under that limit.
 	private @Nullable MicrohttpResponse processRequestSafely(
 			@NonNull InetSocketAddress effectiveAddress,
 			@NonNull MicrohttpRequest request,
@@ -4889,24 +4891,11 @@ final class McpHttpServerRuntime implements AutoCloseable {
 					: endpointBinding.revisionEndpoint(McpProtocolVersion.CURRENT).isPresent()
 						? McpProtocolVersion.CURRENT
 						: endpointBinding.supportedRevisions().iterator().next();
-			McpCustomMirroredHeaderValidation customHeaderValidation =
-					customMirroredHeaderValidator.validate(request.parsedHeaders(), wireRequest,
-							endpointRuntime.capabilityRegistry(validationRevision),
-							endpointPolicy.unknownMirroredHeaderPolicy(),
-							this.unknownMirroredHeaderNameDiagnostics.enabled());
-			recordUnknownMirroredHeaders(endpointRuntime.path(), wireRequest.method(),
-					customHeaderValidation.unknownHeaderCount());
-			for (String unknownHeaderName : customHeaderValidation.unknownHeaderNames())
-				this.unknownMirroredHeaderNameDiagnostics.observe(
-						endpointRuntime.path(), unknownHeaderName);
-			if (customHeaderValidation.outcome()
-					== McpCustomMirroredHeaderOutcome.HEADER_MISMATCH)
-				return headerMismatch(endpointBinding, wireRequest.id(), wireRequest.method(),
-						validatedUnsupportedSelector, corsHeaders);
-			if (customHeaderValidation.outcome()
-					== McpCustomMirroredHeaderOutcome.STRICT_UNKNOWN)
-				return strictUnknownMirroredHeader(endpointBinding, wireRequest.id(), wireRequest.method(),
-						validatedUnsupportedSelector, corsHeaders);
+			MicrohttpResponse customHeaderFailure = customMirroredHeaderFailure(request,
+					wireRequest, endpointRuntime.capabilityRegistry(validationRevision),
+					endpointRuntime, validatedUnsupportedSelector, corsHeaders);
+			if (customHeaderFailure != null)
+				return customHeaderFailure;
 		}
 
 		String selectedRevision;
@@ -4954,26 +4943,9 @@ final class McpHttpServerRuntime implements AutoCloseable {
 				this.protocolProfiles.resolve(selectedRevision);
 		if (selectedProfile.isEmpty()
 				|| endpointBinding.revisionEndpoint(selectedRevision).isEmpty()
-				|| !legacy && McpLegacyHttpWire.isLegacyRevision(selectedRevision)) {
-			Optional<String> readableBodyProtocolVersion =
-					readableBodyProtocolVersion(wireRequest);
-			if (!legacy && readableBodyProtocolVersion.isPresent()
-					&& !selectedRevision.equals(readableBodyProtocolVersion.orElseThrow()))
-				return headerMismatch(endpointBinding, wireRequest.id(), wireRequest.method(), true,
-						corsHeaders);
-			List<String> supported = this.protocolProfiles.revisions().stream()
-					.filter(endpointBinding.supportedRevisions()::contains)
-					.filter(revision -> legacy == McpLegacyHttpWire.isLegacyRevision(revision))
-					.toList();
-			// A recognized modern error identifies a modern server to dual-era
-			// clients. A legacy-only URL must allow their initialize fallback.
-			if (supported.isEmpty() && !legacy)
-				return emptyResponse(400, "Bad Request", corsHeaders);
-			if (supported.isEmpty())
-				supported = endpointBinding.supportedRevisions().stream().sorted().toList();
-			return jsonRpcError(400, "Bad Request", Optional.of(wireRequest.id()),
-					McpJsonRpcError.unsupportedProtocolVersion(selectedRevision, supported), corsHeaders);
-		}
+				|| !legacy && McpLegacyHttpWire.isLegacyRevision(selectedRevision))
+			return unsupportedRevisionResponse(endpointBinding, wireRequest, selectedRevision,
+					legacy, corsHeaders);
 		McpNormalizedEndpoint endpoint = endpointBinding.revisionEndpoint(
 				selectedRevision).orElseThrow();
 		McpServerCapabilityRegistry capabilityRegistry =
@@ -5068,29 +5040,9 @@ final class McpHttpServerRuntime implements AutoCloseable {
 
 		if (!requestControl.protocolProcessingAllowed())
 			return null;
-		McpAdmissionContext admissionContext = new McpAdmissionContext(
-				sokletRequest, endpoint, Map.of(), mappedRequest.method(), false,
-				Optional.of(mappedRequest.id()), requestedProtocolVersion,
-				operationName, mappedRequest.params().metadata().clientInformation(),
-				legacy && !initializeRequest ? Optional.empty()
-						: Optional.of(mappedRequest.params().metadata().clientCapabilities()),
-				acceptedSubscriptionFilter.map(AcceptedSubscriptionFilter
-						::toolsListChanged).orElse(false),
-				acceptedSubscriptionFilter.map(AcceptedSubscriptionFilter
-						::promptsListChanged).orElse(false),
-				acceptedSubscriptionFilter.map(AcceptedSubscriptionFilter
-						::resourcesListChanged).orElse(false),
-				acceptedSubscriptionFilter.map(AcceptedSubscriptionFilter
-						::resourceSubscriptionsIncluded).orElse(false),
-				acceptedSubscriptionFilter
-						.map(AcceptedSubscriptionFilter
-								::requestedResourceSubscriptionUris)
-						.orElseGet(List::of),
-				acceptedSubscriptionFilter.map(AcceptedSubscriptionFilter
-						::taskIdsRequested).orElse(false),
-				acceptedSubscriptionFilter.map(AcceptedSubscriptionFilter
-						::requestedTaskIds).orElseGet(List::of),
-				Optional.of(requestMessageMetadata));
+		McpAdmissionContext admissionContext = admissionContext(sokletRequest, endpoint,
+				mappedRequest, requestedProtocolVersion, operationName, legacy,
+				initializeRequest, acceptedSubscriptionFilter, requestMessageMetadata);
 		// A failed/rejected admission hook is an HTTP policy failure, even when
 		// its safe response carries a JSON-RPC error body.
 		requestControl.legacyTransportRejected = legacy;
@@ -5302,24 +5254,11 @@ final class McpHttpServerRuntime implements AutoCloseable {
 		}
 
 		if (deferredToolMirroredHeaderValidation && !callerAwareCatalog) {
-			McpCustomMirroredHeaderValidation customHeaderValidation =
-					customMirroredHeaderValidator.validate(request.parsedHeaders(), wireRequest,
-							capabilityRegistry,
-							endpointPolicy.unknownMirroredHeaderPolicy(),
-							this.unknownMirroredHeaderNameDiagnostics.enabled());
-			recordUnknownMirroredHeaders(endpointRuntime.path(), wireRequest.method(),
-					customHeaderValidation.unknownHeaderCount());
-			for (String unknownHeaderName : customHeaderValidation.unknownHeaderNames())
-				this.unknownMirroredHeaderNameDiagnostics.observe(
-						endpointRuntime.path(), unknownHeaderName);
-			if (customHeaderValidation.outcome()
-					== McpCustomMirroredHeaderOutcome.HEADER_MISMATCH)
-				return headerMismatch(endpointBinding, wireRequest.id(), wireRequest.method(),
-						validatedUnsupportedSelector, corsHeaders);
-			if (customHeaderValidation.outcome()
-					== McpCustomMirroredHeaderOutcome.STRICT_UNKNOWN)
-				return strictUnknownMirroredHeader(endpointBinding, wireRequest.id(), wireRequest.method(),
-						validatedUnsupportedSelector, corsHeaders);
+			MicrohttpResponse customHeaderFailure = customMirroredHeaderFailure(request,
+					wireRequest, capabilityRegistry, endpointRuntime,
+					validatedUnsupportedSelector, corsHeaders);
+			if (customHeaderFailure != null)
+				return customHeaderFailure;
 		}
 
 		if (McpWireResult.supportsInputRequired(mappedRequest.method())
@@ -5729,26 +5668,11 @@ final class McpHttpServerRuntime implements AutoCloseable {
 									validatedUnsupportedSelector, corsHeaders);
 					if (mirroredHeaderFailure != null)
 						return mirroredHeaderFailure;
-					McpCustomMirroredHeaderValidation customHeaderValidation =
-							customMirroredHeaderValidator.validate(request.parsedHeaders(),
-									wireRequest, capabilityRegistry,
-									endpointPolicy.unknownMirroredHeaderPolicy(),
-									this.unknownMirroredHeaderNameDiagnostics.enabled());
-					recordUnknownMirroredHeaders(endpointRuntime.path(), wireRequest.method(),
-							customHeaderValidation.unknownHeaderCount());
-					for (String unknownHeaderName
-							: customHeaderValidation.unknownHeaderNames())
-						this.unknownMirroredHeaderNameDiagnostics.observe(
-								endpointRuntime.path(), unknownHeaderName);
-					if (customHeaderValidation.outcome()
-							== McpCustomMirroredHeaderOutcome.HEADER_MISMATCH)
-						return headerMismatch(endpointBinding, wireRequest.id(), wireRequest.method(),
-								validatedUnsupportedSelector, corsHeaders);
-					if (customHeaderValidation.outcome()
-							== McpCustomMirroredHeaderOutcome.STRICT_UNKNOWN)
-						return strictUnknownMirroredHeader(endpointBinding, wireRequest.id(),
-								wireRequest.method(), validatedUnsupportedSelector,
-								corsHeaders);
+					MicrohttpResponse customHeaderFailure = customMirroredHeaderFailure(request,
+							wireRequest, capabilityRegistry, endpointRuntime,
+							validatedUnsupportedSelector, corsHeaders);
+					if (customHeaderFailure != null)
+						return customHeaderFailure;
 				}
 				McpJsonValue argumentsValue = mappedRequest.params().fields()
 						.members().get("arguments");
@@ -5767,146 +5691,24 @@ final class McpHttpServerRuntime implements AutoCloseable {
 			}
 
 			if (deferredCatalogDirectRequest) {
-				if (deferredCatalogRequestStateFailure
-						instanceof McpInvalidRequestStateException
-						|| deferredCatalogRequestStateFailure
-								instanceof IllegalArgumentException)
-					return invalidParams(protocolProfile, mappedRequest, corsHeaders);
-				if (deferredCatalogRequestStateFailure
-						instanceof McpRequestStateUnavailableException)
-					return requestStateUnavailable(protocolProfile,
-							mappedRequest.id(), corsHeaders);
-				if (deferredCatalogRequestStateFailure != null)
-					return observedPolicyHookInternalError(requestControl,
-							mappedRequest.id(), corsHeaders,
-							deferredCatalogRequestStateFailure);
-				Set<McpClientCapabilityRequirement> deferredMissingCapabilities =
-						new LinkedHashSet<>(inputRequestPlan.missingAtAdmission(
-								executionRequest.params().metadata().clientCapabilities()));
-				if (taskRequired && !mappedRequest.params().metadata()
-						.clientCapabilities().extensions()
-						.containsKey(TASKS_EXTENSION_IDENTIFIER))
-					deferredMissingCapabilities.add(new McpExtensionClientCapability(
-							TASKS_EXTENSION_IDENTIFIER));
-				if (!deferredMissingCapabilities.isEmpty())
-					return profiledJsonRpcError(protocolProfile,
-							McpProfileErrorKind.OPERATION, 400, "Bad Request",
-							Optional.of(mappedRequest.id()),
-							McpJsonRpcError.missingRequiredClientCapabilities(
-									deferredMissingCapabilities), corsHeaders);
+				MicrohttpResponse deferredFailure = deferredCatalogDirectFailure(
+						deferredCatalogRequestStateFailure, inputRequestPlan, taskRequired,
+						mappedRequest, executionRequest, protocolProfile, requestControl,
+						corsHeaders);
+				if (deferredFailure != null)
+					return deferredFailure;
 			}
 		}
 
-		if (subscriptionListenRequest) {
-			SubscriptionCapReservation cap = requestControl.reserveSubscriptionCap(
-					endpointRuntime.path(), endpoint,
-					effectiveIdentity.authorizationPartition(), mappedRequest.id(),
-					acceptedSubscriptionFilter.orElseThrow(), protocolProfile);
-			if (cap.result() == SubscriptionOpenResult.CAPACITY_REJECTED)
-				return observedSubscriptionCapacityRejected(requestControl,
-						mappedRequest.id(), corsHeaders);
-			if (cap.result() == SubscriptionOpenResult.SERVER_STOPPING)
-				return observedSubscriptionStopping(requestControl, mappedRequest.id(), corsHeaders);
-			if (cap.result() != SubscriptionOpenResult.OPENED)
-				return null;
+		if (subscriptionListenRequest)
+			return processSubscriptionListen(requestControl, endpointRuntime, endpoint,
+					protocolProfile, effectiveIdentity, mappedRequest,
+					acceptedSubscriptionFilter, corsHeaders);
 
-			SubscriptionRegistration capRegistration = requireNonNull(
-					cap.registration());
-			try {
-				int staleAuthorizationAttempts = 0;
-				while (true) {
-					SubscriptionAuthorizationResult authorization = requestControl
-							.authorizeSubscriptionInitially(
-									acceptedSubscriptionFilter.orElseThrow());
-					if (authorization.disposition()
-							!= SubscriptionAuthorizationDisposition.ALLOWED)
-						return observedSubscriptionAuthorizationFailure(requestControl,
-								mappedRequest.id(), corsHeaders, authorization);
-					if (subscriptionRuntimeConfiguration.authorizer().isPresent()) {
-						acceptedSubscriptionFilter = Optional.of(
-								acceptedSubscriptionFilter.orElseThrow()
-										.withAcceptedTaskIds(new ArrayList<>(
-												authorization.acceptedTaskIds())));
-					} else {
-						try {
-							acceptedSubscriptionFilter = Optional.of(
-									authorizeTaskSubscriptions(endpointBinding,
-											requestControl,
-											acceptedSubscriptionFilter.orElseThrow()));
-						} catch (Throwable throwable) {
-							return observedPolicyHookInternalError(requestControl,
-									mappedRequest.id(), corsHeaders, throwable);
-						}
-					}
-					if (!requestControl.protocolProcessingAllowed())
-						return null;
-					SubscriptionRegistration updatedRegistration = requestControl
-							.updateSubscriptionCapFilter(
-									capRegistration,
-									acceptedSubscriptionFilter.orElseThrow());
-					if (updatedRegistration == null)
-						return null;
-					capRegistration = updatedRegistration;
-					SubscriptionOpenOutcome openOutcome = requestControl.openSubscription(
-							endpointRuntime.path(), endpoint,
-							effectiveIdentity.authorizationPartition(), mappedRequest.id(),
-							acceptedSubscriptionFilter.orElseThrow(), corsHeaders,
-							endpointPolicy, protocolProfile, capRegistration);
-					SubscriptionOpenResult openResult = openOutcome.result();
-					if (openResult == SubscriptionOpenResult.AUTHORIZATION_STALE) {
-						if (++staleAuthorizationAttempts < 3)
-							continue;
-						return observedPolicyCapacityRejected(requestControl,
-								mappedRequest.id(), corsHeaders);
-					}
-					if (openResult == SubscriptionOpenResult.CATALOG_PROJECTION_FAILED)
-						return observedInitialCatalogProjectionFailure(requestControl,
-								mappedRequest.id(), corsHeaders,
-								requireNonNull(openOutcome.catalogProjection()));
-					if (openResult == SubscriptionOpenResult.LOCALIZATION_FAILED
-							|| openResult
-								== SubscriptionOpenResult.TERMINAL_PREFLIGHT_FAILED)
-						return observedPolicyHookInternalError(requestControl,
-								mappedRequest.id(), corsHeaders, null);
-					if (openResult == SubscriptionOpenResult.SERVER_STOPPING)
-						return observedSubscriptionStopping(requestControl, mappedRequest.id(), corsHeaders);
-					return null;
-				}
-			} finally {
-				requestControl.releaseSubscriptionCapReservation(capRegistration);
-			}
-		}
-
-		if (initializeRequest) {
-			Map<String, McpJsonValue> fields = new LinkedHashMap<>();
-			fields.put("protocolVersion", new McpJsonString(selectedRevision));
-			Map<String, McpJsonValue> capabilities = new LinkedHashMap<>();
-			capabilityRegistry.capabilities().tools().ifPresent(value ->
-					capabilities.put("tools", value.toJsonObject()));
-			capabilityRegistry.capabilities().prompts().ifPresent(value ->
-					capabilities.put("prompts", value.toJsonObject()));
-			capabilityRegistry.capabilities().resources().ifPresent(value ->
-					capabilities.put("resources", value.toJsonObject()));
-			if (capabilityRegistry.capabilities().completions())
-				capabilities.put("completions", McpJsonObject.empty());
-			McpJsonObject ui = capabilityRegistry.capabilities().extensions().get(McpServerCapabilityRegistry.APPS_EXTENSION_IDENTIFIER);
-			if (protocolProfile == Mcp2025ProtocolProfile.NOVEMBER_25_APPS && sessionEnabled && ui != null
-					&& mappedRequest.params().metadata().clientCapabilities().supports(McpServerCapabilityRegistry.APPS_CAPABILITY))
-				capabilities.put("extensions", new McpJsonObject(Map.of(McpServerCapabilityRegistry.APPS_EXTENSION_IDENTIFIER, ui)));
-			fields.put("capabilities", new McpJsonObject(capabilities));
-			fields.put("serverInfo", McpLegacyResponseWire
-					.projectServerInformation(selectedRevision,
-							endpoint.serverInformation()));
-			endpoint.instructions().ifPresent(value ->
-					fields.put("instructions", new McpJsonString(value)));
-			McpWireResult result = McpWireResult.complete(new McpJsonObject(fields));
-			return catalogResponse(result, protocolProfile,
-					"2025-06-18".equals(selectedRevision)
-							? McpRuntimeCatalogLocalizer.ResponseKind.INITIALIZE_2025_06_18
-							: McpRuntimeCatalogLocalizer.ResponseKind.INITIALIZE_2025_11_25,
-					mappedRequest.id(), endpointPolicy, requestControl, corsHeaders,
-					Optional.empty(), true);
-		}
+		if (initializeRequest)
+			return processLegacyInitialize(selectedRevision, endpoint, capabilityRegistry,
+					protocolProfile, sessionEnabled, mappedRequest, endpointPolicy,
+					requestControl, corsHeaders);
 
 		if (pingRequest) {
 			return jsonResponse(200, "OK", McpLegacyResponseWire.encode(jsonCodec,
@@ -5969,55 +5771,12 @@ final class McpHttpServerRuntime implements AutoCloseable {
 		}
 
 		if (completionRequest.isPresent()) {
-			CompletionRequest completion = completionRequest.orElseThrow();
-			McpApplicationCompletionRoute route;
-			if (completion.promptReference()) {
-				Optional<McpNormalizedPromptDescriptor> descriptor =
-						capabilityRegistry.promptDescriptor(completion.reference());
-				if (descriptor.isEmpty())
-					return invalidParams(protocolProfile, mappedRequest, corsHeaders);
-				Set<String> argumentNames = descriptor.orElseThrow().arguments().stream()
-						.map(McpNormalizedPromptArgumentDescriptor::name)
-						.collect(java.util.stream.Collectors.toSet());
-				if (!argumentNames.contains(completion.argumentName())
-						|| !argumentNames.containsAll(completion.contextArguments().keySet()))
-					return invalidParams(protocolProfile, mappedRequest, corsHeaders);
-				route = applicationRouter.resolvePromptCompletion(
-						completion.reference()).orElse(null);
-				if (route == null) {
-					applicationHandler = Optional.of(invocation ->
-							McpApplicationDispatchOutcome.completed(emptyCompletionResult()));
-				}
-			} else {
-				route = applicationRouter.resolveResourceCompletion(
-						completion.reference()).orElse(null);
-				if (route == null) {
-					if (!legacy)
-						return invalidParams(protocolProfile, mappedRequest, corsHeaders);
-					Optional<McpNormalizedResourceTemplateDescriptor> descriptor =
-							capabilityRegistry.resourceTemplateDescriptor(completion.reference());
-					if (descriptor.isEmpty())
-						return invalidParams(protocolProfile, mappedRequest, corsHeaders);
-					Set<String> argumentNames = descriptor.orElseThrow()
-							.parsedTemplate().variableNames();
-					if (!argumentNames.contains(completion.argumentName())
-							|| !argumentNames.containsAll(completion.contextArguments().keySet()))
-						return invalidParams(protocolProfile, mappedRequest, corsHeaders);
-					applicationHandler = Optional.of(invocation ->
-							McpApplicationDispatchOutcome.completed(emptyCompletionResult()));
-				} else if (!route.argumentNames().contains(completion.argumentName())
-						|| !route.argumentNames().containsAll(
-							completion.contextArguments().keySet())) {
-					return invalidParams(protocolProfile, mappedRequest, corsHeaders);
-				}
-			}
-			if (route != null) {
-				McpApplicationCompletionRoute selectedRoute = route;
-				applicationHandler = Optional.of(invocation ->
-						selectedRoute.handler().handle(invocation,
-								completion.argumentName(), completion.argumentValue(),
-								completion.contextArguments()));
-			}
+			McpApplicationRequestHandler completionHandler = completionHandler(
+					completionRequest.orElseThrow(), capabilityRegistry, applicationRouter,
+					legacy);
+			if (completionHandler == null)
+				return invalidParams(protocolProfile, mappedRequest, corsHeaders);
+			applicationHandler = Optional.of(completionHandler);
 		}
 
 		McpApplicationRequestHandler resolvedApplicationHandler =
@@ -6087,6 +5846,322 @@ final class McpHttpServerRuntime implements AutoCloseable {
 			}
 		});
 		return null;
+	}
+
+	// The custom mirrored-header check runs at three points in processRequestSafely, which differ only in the
+	// capability registry the headers are validated against.
+	private @Nullable MicrohttpResponse customMirroredHeaderFailure(
+			@NonNull MicrohttpRequest request,
+			McpJsonRpcEnvelope.@NonNull Request wireRequest,
+			@NonNull McpServerCapabilityRegistry capabilityRegistry,
+			@NonNull EndpointRuntime endpointRuntime,
+			boolean validatedUnsupportedSelector,
+			@NonNull List<@NonNull Header> corsHeaders) {
+		McpHttpEndpointBinding endpointBinding = endpointRuntime.binding();
+		McpCustomMirroredHeaderValidation customHeaderValidation =
+				customMirroredHeaderValidator.validate(request.parsedHeaders(), wireRequest,
+						capabilityRegistry,
+						endpointBinding.endpointPolicy().unknownMirroredHeaderPolicy(),
+						this.unknownMirroredHeaderNameDiagnostics.enabled());
+		recordUnknownMirroredHeaders(endpointRuntime.path(), wireRequest.method(),
+				customHeaderValidation.unknownHeaderCount());
+		for (String unknownHeaderName : customHeaderValidation.unknownHeaderNames())
+			this.unknownMirroredHeaderNameDiagnostics.observe(
+					endpointRuntime.path(), unknownHeaderName);
+		if (customHeaderValidation.outcome()
+				== McpCustomMirroredHeaderOutcome.HEADER_MISMATCH)
+			return headerMismatch(endpointBinding, wireRequest.id(), wireRequest.method(),
+					validatedUnsupportedSelector, corsHeaders);
+		if (customHeaderValidation.outcome()
+				== McpCustomMirroredHeaderOutcome.STRICT_UNKNOWN)
+			return strictUnknownMirroredHeader(endpointBinding, wireRequest.id(), wireRequest.method(),
+					validatedUnsupportedSelector, corsHeaders);
+		return null;
+	}
+
+	@NonNull
+	private MicrohttpResponse unsupportedRevisionResponse(
+			@NonNull McpHttpEndpointBinding endpointBinding,
+			McpJsonRpcEnvelope.@NonNull Request wireRequest,
+			@NonNull String selectedRevision, boolean legacy,
+			@NonNull List<@NonNull Header> corsHeaders) {
+		Optional<String> readableBodyProtocolVersion =
+				readableBodyProtocolVersion(wireRequest);
+		if (!legacy && readableBodyProtocolVersion.isPresent()
+				&& !selectedRevision.equals(readableBodyProtocolVersion.orElseThrow()))
+			return headerMismatch(endpointBinding, wireRequest.id(), wireRequest.method(), true,
+					corsHeaders);
+		List<String> supported = this.protocolProfiles.revisions().stream()
+				.filter(endpointBinding.supportedRevisions()::contains)
+				.filter(revision -> legacy == McpLegacyHttpWire.isLegacyRevision(revision))
+				.toList();
+		// A recognized modern error identifies a modern server to dual-era
+		// clients. A legacy-only URL must allow their initialize fallback.
+		if (supported.isEmpty() && !legacy)
+			return emptyResponse(400, "Bad Request", corsHeaders);
+		if (supported.isEmpty())
+			supported = endpointBinding.supportedRevisions().stream().sorted().toList();
+		return jsonRpcError(400, "Bad Request", Optional.of(wireRequest.id()),
+				McpJsonRpcError.unsupportedProtocolVersion(selectedRevision, supported), corsHeaders);
+	}
+
+	@NonNull
+	private static McpAdmissionContext admissionContext(
+			@NonNull Request sokletRequest,
+			@NonNull McpNormalizedEndpoint endpoint,
+			McpJsonRpcMessage.@NonNull Request mappedRequest,
+			@NonNull String requestedProtocolVersion,
+			@NonNull Optional<@NonNull String> operationName,
+			boolean legacy, boolean initializeRequest,
+			@NonNull Optional<@NonNull AcceptedSubscriptionFilter> acceptedSubscriptionFilter,
+			@NonNull McpJsonObject requestMessageMetadata) {
+		return new McpAdmissionContext(
+				sokletRequest, endpoint, Map.of(), mappedRequest.method(), false,
+				Optional.of(mappedRequest.id()), requestedProtocolVersion,
+				operationName, mappedRequest.params().metadata().clientInformation(),
+				legacy && !initializeRequest ? Optional.empty()
+						: Optional.of(mappedRequest.params().metadata().clientCapabilities()),
+				acceptedSubscriptionFilter.map(AcceptedSubscriptionFilter
+						::toolsListChanged).orElse(false),
+				acceptedSubscriptionFilter.map(AcceptedSubscriptionFilter
+						::promptsListChanged).orElse(false),
+				acceptedSubscriptionFilter.map(AcceptedSubscriptionFilter
+						::resourcesListChanged).orElse(false),
+				acceptedSubscriptionFilter.map(AcceptedSubscriptionFilter
+						::resourceSubscriptionsIncluded).orElse(false),
+				acceptedSubscriptionFilter
+						.map(AcceptedSubscriptionFilter
+								::requestedResourceSubscriptionUris)
+						.orElseGet(List::of),
+				acceptedSubscriptionFilter.map(AcceptedSubscriptionFilter
+						::taskIdsRequested).orElse(false),
+				acceptedSubscriptionFilter.map(AcceptedSubscriptionFilter
+						::requestedTaskIds).orElseGet(List::of),
+				Optional.of(requestMessageMetadata));
+	}
+
+	private @Nullable MicrohttpResponse deferredCatalogDirectFailure(
+			@Nullable Throwable deferredCatalogRequestStateFailure,
+			@NonNull McpInputRequestPlan inputRequestPlan,
+			boolean taskRequired,
+			McpJsonRpcMessage.@NonNull Request mappedRequest,
+			McpJsonRpcMessage.@NonNull Request executionRequest,
+			@NonNull McpProtocolProfile protocolProfile,
+			@NonNull RequestControl requestControl,
+			@NonNull List<@NonNull Header> corsHeaders) {
+		if (deferredCatalogRequestStateFailure
+				instanceof McpInvalidRequestStateException
+				|| deferredCatalogRequestStateFailure
+						instanceof IllegalArgumentException)
+			return invalidParams(protocolProfile, mappedRequest, corsHeaders);
+		if (deferredCatalogRequestStateFailure
+				instanceof McpRequestStateUnavailableException)
+			return requestStateUnavailable(protocolProfile,
+					mappedRequest.id(), corsHeaders);
+		if (deferredCatalogRequestStateFailure != null)
+			return observedPolicyHookInternalError(requestControl,
+					mappedRequest.id(), corsHeaders,
+					deferredCatalogRequestStateFailure);
+		Set<McpClientCapabilityRequirement> deferredMissingCapabilities =
+				new LinkedHashSet<>(inputRequestPlan.missingAtAdmission(
+						executionRequest.params().metadata().clientCapabilities()));
+		if (taskRequired && !mappedRequest.params().metadata()
+				.clientCapabilities().extensions()
+				.containsKey(TASKS_EXTENSION_IDENTIFIER))
+			deferredMissingCapabilities.add(new McpExtensionClientCapability(
+					TASKS_EXTENSION_IDENTIFIER));
+		if (!deferredMissingCapabilities.isEmpty())
+			return profiledJsonRpcError(protocolProfile,
+					McpProfileErrorKind.OPERATION, 400, "Bad Request",
+					Optional.of(mappedRequest.id()),
+					McpJsonRpcError.missingRequiredClientCapabilities(
+							deferredMissingCapabilities), corsHeaders);
+		return null;
+	}
+
+	private @Nullable MicrohttpResponse processSubscriptionListen(
+			@NonNull RequestControl requestControl,
+			@NonNull EndpointRuntime endpointRuntime,
+			@NonNull McpNormalizedEndpoint endpoint,
+			@NonNull McpProtocolProfile protocolProfile,
+			@NonNull McpEffectiveAdmissionIdentity effectiveIdentity,
+			McpJsonRpcMessage.@NonNull Request mappedRequest,
+			@NonNull Optional<@NonNull AcceptedSubscriptionFilter> validatedSubscriptionFilter,
+			@NonNull List<@NonNull Header> corsHeaders) {
+		McpHttpEndpointBinding endpointBinding = endpointRuntime.binding();
+		McpHttpEndpointPolicy endpointPolicy = endpointBinding.endpointPolicy();
+		Optional<AcceptedSubscriptionFilter> acceptedSubscriptionFilter = validatedSubscriptionFilter;
+		SubscriptionCapReservation cap = requestControl.reserveSubscriptionCap(
+				endpointRuntime.path(), endpoint,
+				effectiveIdentity.authorizationPartition(), mappedRequest.id(),
+				acceptedSubscriptionFilter.orElseThrow(), protocolProfile);
+		if (cap.result() == SubscriptionOpenResult.CAPACITY_REJECTED)
+			return observedSubscriptionCapacityRejected(requestControl,
+					mappedRequest.id(), corsHeaders);
+		if (cap.result() == SubscriptionOpenResult.SERVER_STOPPING)
+			return observedSubscriptionStopping(requestControl, mappedRequest.id(), corsHeaders);
+		if (cap.result() != SubscriptionOpenResult.OPENED)
+			return null;
+
+		SubscriptionRegistration capRegistration = requireNonNull(
+				cap.registration());
+		try {
+			int staleAuthorizationAttempts = 0;
+			while (true) {
+				SubscriptionAuthorizationResult authorization = requestControl
+						.authorizeSubscriptionInitially(
+								acceptedSubscriptionFilter.orElseThrow());
+				if (authorization.disposition()
+						!= SubscriptionAuthorizationDisposition.ALLOWED)
+					return observedSubscriptionAuthorizationFailure(requestControl,
+							mappedRequest.id(), corsHeaders, authorization);
+				if (subscriptionRuntimeConfiguration.authorizer().isPresent()) {
+					acceptedSubscriptionFilter = Optional.of(
+							acceptedSubscriptionFilter.orElseThrow()
+									.withAcceptedTaskIds(new ArrayList<>(
+											authorization.acceptedTaskIds())));
+				} else {
+					try {
+						acceptedSubscriptionFilter = Optional.of(
+								authorizeTaskSubscriptions(endpointBinding,
+										requestControl,
+										acceptedSubscriptionFilter.orElseThrow()));
+					} catch (Throwable throwable) {
+						return observedPolicyHookInternalError(requestControl,
+								mappedRequest.id(), corsHeaders, throwable);
+					}
+				}
+				if (!requestControl.protocolProcessingAllowed())
+					return null;
+				SubscriptionRegistration updatedRegistration = requestControl
+						.updateSubscriptionCapFilter(
+								capRegistration,
+								acceptedSubscriptionFilter.orElseThrow());
+				if (updatedRegistration == null)
+					return null;
+				capRegistration = updatedRegistration;
+				SubscriptionOpenOutcome openOutcome = requestControl.openSubscription(
+						endpointRuntime.path(), endpoint,
+						effectiveIdentity.authorizationPartition(), mappedRequest.id(),
+						acceptedSubscriptionFilter.orElseThrow(), corsHeaders,
+						endpointPolicy, protocolProfile, capRegistration);
+				SubscriptionOpenResult openResult = openOutcome.result();
+				if (openResult == SubscriptionOpenResult.AUTHORIZATION_STALE) {
+					if (++staleAuthorizationAttempts < 3)
+						continue;
+					return observedPolicyCapacityRejected(requestControl,
+							mappedRequest.id(), corsHeaders);
+				}
+				if (openResult == SubscriptionOpenResult.CATALOG_PROJECTION_FAILED)
+					return observedInitialCatalogProjectionFailure(requestControl,
+							mappedRequest.id(), corsHeaders,
+							requireNonNull(openOutcome.catalogProjection()));
+				if (openResult == SubscriptionOpenResult.LOCALIZATION_FAILED
+						|| openResult
+							== SubscriptionOpenResult.TERMINAL_PREFLIGHT_FAILED)
+					return observedPolicyHookInternalError(requestControl,
+							mappedRequest.id(), corsHeaders, null);
+				if (openResult == SubscriptionOpenResult.SERVER_STOPPING)
+					return observedSubscriptionStopping(requestControl, mappedRequest.id(), corsHeaders);
+				return null;
+			}
+		} finally {
+			requestControl.releaseSubscriptionCapReservation(capRegistration);
+		}
+	}
+
+	@NonNull
+	private MicrohttpResponse processLegacyInitialize(
+			@NonNull String selectedRevision,
+			@NonNull McpNormalizedEndpoint endpoint,
+			@NonNull McpServerCapabilityRegistry capabilityRegistry,
+			@NonNull McpProtocolProfile protocolProfile,
+			boolean sessionEnabled,
+			McpJsonRpcMessage.@NonNull Request mappedRequest,
+			@NonNull McpHttpEndpointPolicy endpointPolicy,
+			@NonNull RequestControl requestControl,
+			@NonNull List<@NonNull Header> corsHeaders) {
+		Map<String, McpJsonValue> fields = new LinkedHashMap<>();
+		fields.put("protocolVersion", new McpJsonString(selectedRevision));
+		Map<String, McpJsonValue> capabilities = new LinkedHashMap<>();
+		capabilityRegistry.capabilities().tools().ifPresent(value ->
+				capabilities.put("tools", value.toJsonObject()));
+		capabilityRegistry.capabilities().prompts().ifPresent(value ->
+				capabilities.put("prompts", value.toJsonObject()));
+		capabilityRegistry.capabilities().resources().ifPresent(value ->
+				capabilities.put("resources", value.toJsonObject()));
+		if (capabilityRegistry.capabilities().completions())
+			capabilities.put("completions", McpJsonObject.empty());
+		McpJsonObject ui = capabilityRegistry.capabilities().extensions().get(McpServerCapabilityRegistry.APPS_EXTENSION_IDENTIFIER);
+		if (protocolProfile == Mcp2025ProtocolProfile.NOVEMBER_25_APPS && sessionEnabled && ui != null
+				&& mappedRequest.params().metadata().clientCapabilities().supports(McpServerCapabilityRegistry.APPS_CAPABILITY))
+			capabilities.put("extensions", new McpJsonObject(Map.of(McpServerCapabilityRegistry.APPS_EXTENSION_IDENTIFIER, ui)));
+		fields.put("capabilities", new McpJsonObject(capabilities));
+		fields.put("serverInfo", McpLegacyResponseWire
+				.projectServerInformation(selectedRevision,
+						endpoint.serverInformation()));
+		endpoint.instructions().ifPresent(value ->
+				fields.put("instructions", new McpJsonString(value)));
+		McpWireResult result = McpWireResult.complete(new McpJsonObject(fields));
+		return catalogResponse(result, protocolProfile,
+				"2025-06-18".equals(selectedRevision)
+						? McpRuntimeCatalogLocalizer.ResponseKind.INITIALIZE_2025_06_18
+						: McpRuntimeCatalogLocalizer.ResponseKind.INITIALIZE_2025_11_25,
+				mappedRequest.id(), endpointPolicy, requestControl, corsHeaders,
+				Optional.empty(), true);
+	}
+
+	// Returns null when the completion reference or one of its argument names is invalid.
+	private @Nullable McpApplicationRequestHandler completionHandler(
+			@NonNull CompletionRequest completion,
+			@NonNull McpServerCapabilityRegistry capabilityRegistry,
+			@NonNull McpApplicationRequestRouter applicationRouter,
+			boolean legacy) {
+		McpApplicationCompletionRoute route;
+		if (completion.promptReference()) {
+			Optional<McpNormalizedPromptDescriptor> descriptor =
+					capabilityRegistry.promptDescriptor(completion.reference());
+			if (descriptor.isEmpty())
+				return null;
+			Set<String> argumentNames = descriptor.orElseThrow().arguments().stream()
+					.map(McpNormalizedPromptArgumentDescriptor::name)
+					.collect(java.util.stream.Collectors.toSet());
+			if (!argumentNames.contains(completion.argumentName())
+					|| !argumentNames.containsAll(completion.contextArguments().keySet()))
+				return null;
+			route = applicationRouter.resolvePromptCompletion(
+					completion.reference()).orElse(null);
+			if (route == null)
+				return invocation ->
+						McpApplicationDispatchOutcome.completed(emptyCompletionResult());
+		} else {
+			route = applicationRouter.resolveResourceCompletion(
+					completion.reference()).orElse(null);
+			if (route == null) {
+				if (!legacy)
+					return null;
+				Optional<McpNormalizedResourceTemplateDescriptor> descriptor =
+						capabilityRegistry.resourceTemplateDescriptor(completion.reference());
+				if (descriptor.isEmpty())
+					return null;
+				Set<String> argumentNames = descriptor.orElseThrow()
+						.parsedTemplate().variableNames();
+				if (!argumentNames.contains(completion.argumentName())
+						|| !argumentNames.containsAll(completion.contextArguments().keySet()))
+					return null;
+				return invocation ->
+						McpApplicationDispatchOutcome.completed(emptyCompletionResult());
+			}
+			if (!route.argumentNames().contains(completion.argumentName())
+					|| !route.argumentNames().containsAll(
+						completion.contextArguments().keySet()))
+				return null;
+		}
+		McpApplicationCompletionRoute selectedRoute = route;
+		return invocation ->
+				selectedRoute.handler().handle(invocation,
+						completion.argumentName(), completion.argumentValue(),
+						completion.contextArguments());
 	}
 
 	@NonNull
@@ -7117,7 +7192,14 @@ final class McpHttpServerRuntime implements AutoCloseable {
 		}
 		if (request.parsedBody().length > 16 * 1024)
 			return sessionCapacityResponse(429, headers);
-		if (!router.resolvesResourceSubscription(uri)) {
+		boolean routable;
+		try {
+			routable = router.resolvesResourceSubscription(uri);
+		} catch (IllegalArgumentException | IllegalStateException exception) {
+			// Same client-visible result as resources/read: routing budget or ambiguous template match.
+			return invalidParams(control.protocolProfile(), rpcRequest, headers);
+		}
+		if (!routable) {
 			store.unsubscribe(call, uri);
 			return legacyResourcePermissionDenied(control.protocolProfile(), rpcRequest.id(), headers);
 		}

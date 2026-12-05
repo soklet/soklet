@@ -285,6 +285,8 @@ public sealed interface SseHandshakeResult permits SseHandshakeResult.Accepted, 
 			 * Applications should persist before broadcasting and use stable event IDs to handle
 			 * overlap between history and held broadcasts. A snapshot should carry the stream
 			 * position it covers so clients can skip all updates already represented in its state.
+			 * A browser can reconnect with the same cursor after overflow. See the
+			 * <a href="https://www.soklet.com/docs/server-sent-events#client-initialization">bounded replay and snapshot recovery example</a>.
 			 * This replaces any previous initializer.
 			 *
 			 * @param cursor application-defined starting position, or null for a fresh subscription

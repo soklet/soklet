@@ -93,7 +93,15 @@ public abstract class AbstractValueConverter<F, T> implements ValueConverter<F, 
 	}
 
 	/**
-	 * Subclasses must implement this method to convert a 'from' instance to a 'to' instance.
+	 * Converts the supplied value. Return {@link ValueConversionResult#invalid(String)} for a recognized parsing failure
+	 * and {@link ValueConversionResult#empty()} for deliberate absence. During request binding, an unexpected
+	 * converter exception produces HTTP 500. Lifecycle observers receive it as the cause of the logged exception, and
+	 * its message may contain the submitted value.
+	 * <p>
+	 * A {@link com.soklet.exception.BadRequestException} thrown by a converter reaches the response marshaler's
+	 * throwable handler unchanged, and the default handler returns HTTP 400. The default lifecycle observer prints its
+	 * message and cause chain, so keep submitted values out of the message and don't attach the parser exception as
+	 * its cause.
 	 *
 	 * @param from the instance we are converting from
 	 * @return the converted value, an intentional empty result, or an explicit rejection

@@ -1653,6 +1653,36 @@ public class McpAnnotationProcessorValidationTests {
 	}
 
 	@Test
+	void reservedPathOverlapRespectsTheAuthorityDelimiter() {
+		assertThat(compileResourceTemplatePair("archive:{+path}", "path", "archive://main/{+entry}", "entry"))
+				.succeededWithoutWarnings();
+		Compilation ambiguous = compileResourceTemplatePair("archive:{+path}", "path", "archive:/{+entry}", "entry");
+		assertThat(ambiguous).failed();
+		assertThat(ambiguous).hadErrorContaining("Potentially overlapping MCP resource URI templates");
+
+		String mixedEndpoint = """
+				package example;
+				import com.soklet.*;
+				import com.soklet.annotation.*;
+				@McpServerEndpoint(path="/mcp", name="archive", version="1", protocolVersions=McpProtocolVersion.V2026_07_28)
+				public class Archive {
+				  @McpResource(uri="archive:{segment}//{+path}", name="mixed", protocolVersions=McpProtocolVersion.V2026_07_28)
+				  public McpResourceOutput mixed(@McpResourceUriParameter String segment,
+				      @McpResourceUriParameter String path) { return null; }
+				  @McpResource(uri="%s", name="tree", protocolVersions=McpProtocolVersion.V2026_07_28)
+				  public McpResourceOutput tree(@McpResourceUriParameter String path) { return null; }
+				}
+				""";
+		Compilation named = Compiler.javac().withProcessors(new SokletProcessor()).compile(
+				JavaFileObjects.forSourceString("example.Archive", mixedEndpoint.formatted("archive://main/{+path}")));
+		assertThat(named).succeededWithoutWarnings();
+		Compilation local = Compiler.javac().withProcessors(new SokletProcessor()).compile(
+				JavaFileObjects.forSourceString("example.Archive", mixedEndpoint.formatted("archive:///{+path}")));
+		assertThat(local).failed();
+		assertThat(local).hadErrorContaining("Potentially overlapping MCP resource URI templates");
+	}
+
+	@Test
 	void resourceTemplateOverlapSearchAcceptsExactStateBudgetAndFailsClosedOneOver() {
 		String left = "x:{left}" + "a".repeat(252) + "X";
 		String exact = "x:{right}" + "a".repeat(256) + "Y";

@@ -1233,13 +1233,22 @@ a variable cannot consume a raw `/`. For the template `file:///{path}`:
 
 `McpResourceReadContext.getUri()` retains the original client URI spelling.
 `getUriTemplateVariables()` and `@McpResourceUriParameter` provide immutable
-strings decoded exactly once using UTF-8 percent escapes. Do not decode these
-values again. Encoded separators do not authorize filesystem access; the
+strings decoded exactly once using UTF-8 percent escapes. Scheme and DNS
+hostname captures use lowercase. A registry-based host, one that is not a DNS
+name or IP literal (for example one containing `_`, `~` or a percent escape),
+is matched and captured with the client's exact case. Captures inside an IPv6
+literal preserve the client's hexadecimal letter case. Do not decode these
+values again.
+Encoded separators do not authorize filesystem access; the
 application still owns path validation, containment and symlink policy.
 
 A terminal reserved expansion beginning in the path, such as
 `repo://tree/{+path}`, captures `src/main/App.java` from
 `repo://tree/src/main/App.java`. It can capture any number of segments.
+To match a URI with an authority, place the scheme, authority and its following
+slash before the reserved expression. For example, `archive:{+path}` captures
+`docs/index` from `archive:docs/index`, and `archive://{library}/{+path}`
+captures `docs/index` from `archive://main/docs/index`.
 RFC 6570 reserved expansion also passes through reserved delimiters, including
 `?` and `#`. If present, their query or fragment text becomes part of the
 capture. Exact registrations still take precedence.
@@ -1265,8 +1274,17 @@ normalized-wire limit, at most 32 variables, and at most 128 UTF-8 bytes per
 variable name. Routing may evaluate at most 8,388,608 dynamic-programming cells
 per request. Overlap validation examines at most 65,536 states per template
 pair and 1,048,576 states per endpoint, failing closed when either limit would
-be exceeded. These fixed limits bound parsing, matching, and pairwise overlap
-validation without introducing a regex engine.
+be exceeded. The per-endpoint state budget is shared by every pair of templates,
+so 256 templates fit only when they diverge within about the first 27–30 shared
+characters. A 40-character shared base allows about 226 templates, and
+`https://{tenant}.example.com/v1/<name>/{id}` about 164. Past that, startup, or
+javac for annotated registrations, fails closed and reports that the comparison
+budget was exceeded. Replacing a shared literal segment with a variable usually
+does not help, and a variable inside the host can make it worse. Split templates
+across endpoints, put the distinguishing segment first, or merge templates that
+differ only in one literal segment into one template that captures that segment
+and dispatches on it. These fixed limits bound parsing, matching, and pairwise
+overlap validation without introducing a regex engine.
 
 Modern `2026-07-28` reads have a tighter transport limit: the required
 `Mcp-Name` URI mirror is limited to 16,384 decoded UTF-8 bytes, whether sent
@@ -1558,9 +1576,11 @@ Choose framework protection explicitly:
 
 An initial `McpProtectionKeyring` exposes only the non-secret
 `getActiveKeyId()` and `getVerificationKeyIds()` views. Live server-owned state
-is inspected through `McpProtectionKeyringManager.getKeyringSnapshot()` and changed
-through stage, activate, `rotateActiveKey(...)`, and remove operations; no
-public keyring view exposes key material.
+is inspected through `McpProtectionKeyringManager.getKeyringSnapshot()` and
+changed through stage, activate, `rotateActiveKey(...)`, and removal operations.
+`tryRemoveVerificationKey(...)` returns `REMOVED` or `ABSENT` once the former
+key is absent on this server. On `IN_USE`, retry after outstanding sealing
+reservations drain. No public keyring view exposes key material.
 
 The [built-in request-state security profile](release/MCP_REQUEST_STATE_SECURITY_PROFILE.md)
 is authoritative for the sole `soklet-mcp-protection-v1` spelling, frozen

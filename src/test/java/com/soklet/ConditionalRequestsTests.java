@@ -20,9 +20,10 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import javax.annotation.concurrent.ThreadSafe;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.ArrayList;
-import java.time.Instant;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Optional;
@@ -50,6 +51,28 @@ public class ConditionalRequestsTests {
 			Assertions.assertFalse(emitted.isBefore(before));
 			Assertions.assertFalse(emitted.isAfter(Instant.now()));
 		}
+	}
+
+	@Test
+	void validatorsRoundTripAcrossRequestsWhileStorageClockIsAhead() throws InterruptedException {
+		Instant unchangedModifiedTime = Instant.now().plus(Duration.ofDays(1));
+		Map<String, List<String>> sent = ConditionalRequests.validatorHeaders(ENTITY_TAG, unchangedModifiedTime);
+		List<String> date = sent.get("Last-Modified");
+		List<String> tag = sent.get("ETag");
+
+		// Replay the exact emitted headers after the HTTP date has advanced by a whole second.
+		Thread.sleep(Duration.ofSeconds(1));
+		Request getByDate = request(HttpMethod.GET, Map.of("If-Modified-Since", date));
+		Request putByDate = request(HttpMethod.PUT, Map.of("If-Unmodified-Since", date));
+		Assertions.assertTrue(ConditionalRequests.responseFor(getByDate, ENTITY_TAG, unchangedModifiedTime).isEmpty());
+		Assertions.assertEquals(412, ConditionalRequests.responseFor(putByDate, ENTITY_TAG, unchangedModifiedTime)
+				.orElseThrow().getStatusCode());
+
+		Request getByTag = request(HttpMethod.GET, Map.of("If-None-Match", tag, "If-Modified-Since", date));
+		Request putByTag = request(HttpMethod.PUT, Map.of("If-Match", tag, "If-Unmodified-Since", date));
+		Assertions.assertEquals(304, ConditionalRequests.responseFor(getByTag, ENTITY_TAG, unchangedModifiedTime)
+				.orElseThrow().getStatusCode());
+		Assertions.assertTrue(ConditionalRequests.responseFor(putByTag, ENTITY_TAG, unchangedModifiedTime).isEmpty());
 	}
 
 	@Test

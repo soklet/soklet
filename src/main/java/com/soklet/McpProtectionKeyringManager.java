@@ -96,6 +96,7 @@ public interface McpProtectionKeyringManager {
 
 	/**
 	 * Result of attempting to remove a verification-only key.
+	 * This is a closed domain; exhaustive switches are supported, and any new alternative requires an explicit reviewed contract amendment.
 	 *
 	 * @since 4.1.0
 	 * @author <a href="https://www.revetkn.com">Mark Allen</a>
@@ -111,6 +112,9 @@ public interface McpProtectionKeyringManager {
 
 	/**
 	 * Removes a verification-only key when outstanding sealing reservations have drained.
+	 * An {@link RemovalResult#IN_USE} result leaves the key installed. Retry after
+	 * outstanding reservations drain. {@link RemovalResult#REMOVED} and
+	 * {@link RemovalResult#ABSENT} both confirm the key is absent from this manager.
 	 *
 	 * @param keyId verification-only key ID
 	 * @return the removal outcome
@@ -119,5 +123,5 @@ public interface McpProtectionKeyringManager {
 	 */
 	@CheckReturnValue
 	@NonNull
-	RemovalResult removeVerificationKey(@NonNull String keyId);
+	RemovalResult tryRemoveVerificationKey(@NonNull String keyId);
 }

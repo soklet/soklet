@@ -105,7 +105,8 @@ final class TimeoutScheduler {
 			this.pendingTasks.remove(scheduledTask);
 			throw unavailable;
 		}
-		LockSupport.unpark(this.workerThread);
+		// No wakeup: the worker parks for at most one tick, and a deadline is never earlier than the next tick.
+		// Unparking here made the worker wake and re-park once per scheduled timeout, i.e. once per request.
 		return scheduledTask;
 	}
 

@@ -38,7 +38,11 @@ import static java.util.Objects.requireNonNull;
  * This helper supports cache validation and optimistic concurrency for application responses without forcing resource
  * methods into {@link MarshaledResponse}. Applications still own representation validators: choose the current
  * {@link EntityTag}, {@code Last-Modified} instant, cache headers, and normal success response.
- * A future last-modified time is capped at the time of evaluation or header construction.
+ * A future last-modified time is capped at the time of evaluation or header construction. Until the
+ * server clock catches up, the emitted date can advance between requests for an unchanged representation.
+ * Reusing that date in a later second can cause a full GET with {@code If-Modified-Since} or a
+ * {@code 412} on a write with {@code If-Unmodified-Since}. When storage clocks can run ahead, use a
+ * stable strong entity tag with {@code If-Match} for writes.
  * <p>
  * When a request precondition requires an immediate response, {@link #responseFor(Request, EntityTag, Instant)}
  * returns a bodyless {@link Response} with status {@code 304 Not Modified} or {@code 412 Precondition Failed}.

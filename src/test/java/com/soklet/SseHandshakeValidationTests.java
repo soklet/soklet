@@ -101,14 +101,20 @@ class SseHandshakeValidationTests {
 		for (boolean live : List.of(false, true)) {
 			Fixture fixture = new Fixture(ResponseMarshaler.defaultInstance());
 			fixture.run(live, () -> {
-				for (String mode : List.of("gzip", "empty-encoding", "multiple-encodings", "intercepted-coding")) {
+				for (String mode : List.of("gzip", "blank-encoding", "multiple-encodings", "intercepted-coding")) {
 					Outcome outcome = fixture.request(mode, Map.of(), null);
 					assertEquals(500, outcome.status, mode);
 					assertFalse(outcome.accepted, mode);
 				}
-				assertTrue(fixture.request("identity", Map.of(), null).accepted);
+				Outcome identity = fixture.request("identity", Map.of(), null);
+				assertTrue(identity.accepted);
+				assertEquals(List.of("Identity"), identity.headers.get("Content-Encoding"));
+				Outcome noEncoding = fixture.request("no-encoding-values", Map.of(), null);
+				assertTrue(noEncoding.accepted);
+				assertEquals(200, noEncoding.status);
+				assertFalse(noEncoding.headers.containsKey("Content-Encoding"));
 				await(() -> fixture.failures.size() == 4);
-				assertEquals(1, fixture.resource.initializers.get());
+				assertEquals(2, fixture.resource.initializers.get());
 				assertTrue(fixture.failures.stream().allMatch(failure -> failure.cause.getMessage().contains("Content-Encoding")));
 			});
 			Fixture processed = new Fixture(ResponseMarshaler.builder().postProcessor(response ->
@@ -475,7 +481,8 @@ class SseHandshakeValidationTests {
 				case "missing-connection", "replace-connection", "post-nomination" -> Map.of("X-Mode", List.of(mode));
 				case "builder-nomination" -> Map.of("cOnNeCtIoN", List.of("keep-alive", "X-Private"), "X-Private", List.of("value"));
 				case "gzip" -> Map.of("content-encoding", List.of("gzip"));
-				case "empty-encoding" -> Map.of("Content-Encoding", List.of(""));
+				case "blank-encoding" -> Map.of("Content-Encoding", List.of(""));
+				case "no-encoding-values" -> Map.of("Content-Encoding", List.of(), "Date", List.of("Wed, 21 Oct 2015 07:28:00 GMT"));
 				case "multiple-encodings" -> Map.of("Content-Encoding", List.of("identity", "identity"));
 				case "identity" -> Map.of("Content-Encoding", List.of("Identity"));
 				case "json" -> Map.of("Content-Type", List.of("application/json"));

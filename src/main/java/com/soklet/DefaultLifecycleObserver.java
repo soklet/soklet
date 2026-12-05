@@ -75,6 +75,11 @@ final class DefaultLifecycleObserver implements LifecycleObserver {
 
 		if (throwable == null) {
 			errorStream.printf("%s::didReceiveLogEvent [%s]: %s%n", LifecycleObserver.class.getSimpleName(), type.name(), message);
+		} else if (throwable instanceof RequestValueConversionFailure) {
+			// Parser messages (including nested exceptions) can contain the entire submitted value.
+			// Only the framework-authored binding diagnostic is safe for the built-in logger.
+			errorStream.printf("%s::didReceiveLogEvent [%s]: %s (%s)%n", LifecycleObserver.class.getSimpleName(),
+					type.name(), message, throwable.getMessage());
 		} else if (isRoutineFailure(type, message, throwable)) {
 			// Keep the event and exact Throwable available to custom observers, while
 			// avoiding stack rendering and allocation for ordinary control outcomes.

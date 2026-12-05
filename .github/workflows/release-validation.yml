@@ -8,25 +8,22 @@ on:
         required: false
         type: string
       javax_ref:
-        description: Candidate Git ref for the javax adapter
+        description: Candidate Git ref for the javax adapter (defaults to the reviewed 2.1.0 commit)
         required: false
         type: string
-        default: v2.1.0
       jakarta_ref:
-        description: Candidate Git ref for the Jakarta adapter
+        description: Candidate Git ref for the Jakarta adapter (defaults to the reviewed 2.1.0 commit)
         required: false
         type: string
-        default: v2.1.0
       otel_ref:
-        description: Candidate Git ref for the OpenTelemetry adapter
+        description: Candidate Git ref for the OpenTelemetry adapter (defaults to the reviewed 2.1.0 commit)
         required: false
         type: string
-        default: v2.1.0
       toystore_ref:
-        description: Git ref containing the ToyStore SSE broadcast port
+        description: Git ref containing the combined Toy Store 4.1.0 port
         required: false
         type: string
-        default: feature/soklet-4.1
+        default: main
       barebones_ref:
         description: Git ref for barebones
         required: false
@@ -156,7 +153,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: soklet/soklet-servlet-javax
-          ref: ${{ matrix.adapters == 'candidate' && (inputs.javax_ref || 'v2.1.0') || matrix.adapters }}
+          ref: ${{ matrix.adapters == 'candidate' && (inputs.javax_ref || '3df9d30b48216062e761ebfba359c6eab2133663') || matrix.adapters }}
           persist-credentials: false
           path: soklet-servlet-javax
 
@@ -164,7 +161,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: soklet/soklet-servlet-jakarta
-          ref: ${{ matrix.adapters == 'candidate' && (inputs.jakarta_ref || 'v2.1.0') || matrix.adapters }}
+          ref: ${{ matrix.adapters == 'candidate' && (inputs.jakarta_ref || '017fb7b21cf74a6d8f46f9ef11666484a467406e') || matrix.adapters }}
           persist-credentials: false
           path: soklet-servlet-jakarta
 
@@ -172,7 +169,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: soklet/soklet-otel
-          ref: ${{ matrix.adapters == 'candidate' && (inputs.otel_ref || 'v2.1.0') || matrix.adapters }}
+          ref: ${{ matrix.adapters == 'candidate' && (inputs.otel_ref || '645dee3bb0882af8a894d72c3e91280dddc6e381') || matrix.adapters }}
           persist-credentials: false
           path: soklet-otel
 
@@ -181,7 +178,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: soklet/toystore-app
-          ref: ${{ inputs.toystore_ref || 'feature/soklet-4.1' }}
+          ref: ${{ inputs.toystore_ref || 'main' }}
           persist-credentials: false
           path: toystore-app
 

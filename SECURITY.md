@@ -12,7 +12,7 @@ You should receive an acknowledgment within 3 business days. We will work with y
 
 Security and maintenance fixes target the latest published 4.x release. The 4.1 line receives these fixes with the 4.1.0 release. The 3.x line has reached end of life. Snapshots and unreleased builds are for development.
 
-4.x minor and patch releases preserve binary compatibility for public APIs. Deprecated methods remain available through 4.x, with removals reserved for the next major release. Review the changelog and migration guide before upgrading.
+4.x patch releases preserve public API binary compatibility. Minor releases can include documented source and binary incompatibilities. See the [4.1.0 migration guide](MIGRATING_TO_4_1.md#breaking-java-api-changes) for the interfaces that applications and extensions must recompile.
 
 ## Scope
 

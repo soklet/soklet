@@ -248,6 +248,38 @@ class McpLegacySubscriptionPublicRuntimeTests {
 	}
 
 	@Test
+	void ambiguousOrOverBudgetTemplateRoutingIsInvalidParamsForSubscribeAsForRead() throws Exception {
+		for (McpProtocolVersion version : LEGACY) {
+			Harness harness = new Harness();
+			McpResourceReadHandler read = (requestContext, resourceReadContext, invocationFeatures) -> {
+				harness.readCalls.incrementAndGet(); throw new AssertionError("Unroutable URIs never reach a read handler.");
+			};
+			List<McpResourceRegistration> registrations = new ArrayList<>();
+			registrations.add(McpResourceRegistration.withUriAndName(EXACT, "exact", ALL).handler(read).build());
+			// Both templates match the same URI, so routing it is ambiguous (IllegalStateException).
+			registrations.add(McpResourceRegistration.withUriTemplateAndName("repo://tree/caf%C3%A9/{id}", "pair-a", ALL).handler(read).build());
+			registrations.add(McpResourceRegistration.withUriTemplateAndName("repo://tree/caf%C3{sep}%A9/{id}", "pair-b", ALL).handler(read).build());
+			// 128 candidate templates and a long URI exceed the per-request matching budget (IllegalArgumentException).
+			for (int index = 0; index < 128; index++)
+				registrations.add(McpResourceRegistration.withUriTemplateAndName("https://api.example.com/{tenant}/c" + index + "/{id}",
+						"c" + index, ALL).handler(read).build());
+			harness.endpointOptions = endpoint -> endpoint.resourceRegistrations(registrations);
+			String overBudget = "https://api.example.com/acme/c7/" + "x".repeat(13_200 - 32);
+			SokletSimulator.run(harness.simulatorConfig(), simulator -> {
+				String id = initialize(simulator, version);
+				for (String uri : List.of("repo://tree/caf%C3%A9/7", overBudget)) {
+					String params = "{\"uri\":\"" + uri + "\"}";
+					assertError(rpc(simulator, version, id, "resources/subscribe", params), -32602);
+					assertError(rpc(simulator, version, id, "resources/read", params), -32602);
+				}
+				assertTrue(harness.authorizations.isEmpty(), "An unroutable URI must not reach the subscription authorizer.");
+				assertEmptyResult(rpc(simulator, version, id, "resources/subscribe", "{\"uri\":\"test:///exact\"}"), 10);
+				assertEquals(0, harness.readCalls.get());
+			});
+		}
+	}
+
+	@Test
 	void liveAdmissionCanChallengeBeforeResourceAuthorizationAndInitializationAdvertisesExactFamilies() throws Exception {
 		SocketFixture fixture = new SocketFixture(new Harness());
 		Soklet.run(fixture.config, () -> {

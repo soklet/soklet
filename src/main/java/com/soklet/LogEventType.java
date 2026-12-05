@@ -291,7 +291,8 @@ public enum LogEventType {
 	 * A startup-discovered Resource Method has an unannotated scalar or JDK
 	 * collection/map parameter that will fall back to the default
 	 * {@link InstanceProvider}. This warning is emitted only when the default
-	 * parameter and instance providers handle the parameter. It does not reject
+	 * parameter and instance providers handle the parameter. Unannotated optional wrappers around
+	 * these value types require a binding annotation or a custom provider. This warning does not reject
 	 * the configuration or change injection behavior. Dynamically selected
 	 * methods absent from the startup snapshot are not scanned.
 	 */

@@ -676,6 +676,36 @@ public class McpResourcePublicRuntimeTests {
 	}
 
 	@Test
+	public void reservedPathTemplatesRouteSeparatelyWithAndWithoutAnAuthority() throws Exception {
+		String rootless = "archive:{+path}";
+		String named = "archive://main/{+path}";
+		String mixed = "books:{segment}//{+path}";
+		String namedBooks = "books://main/{+path}";
+		List<McpResourceRegistration> registrations = new ArrayList<>();
+		for (String template : List.of(rootless, named, mixed, namedBooks))
+			registrations.add(McpResourceRegistration.withUriTemplateAndName(template, template,
+							Set.of(McpProtocolVersion.V2026_07_28))
+					.handler((request, resource, features) -> completeText(resource.getUri(),
+							template + " " + resource.getUriTemplateVariables().get("path"), "text/plain")).build());
+		McpEndpoint endpoint = endpointBuilder().resourceRegistrations(registrations).build();
+		McpServer server = serverBuilder(endpoint).build();
+		Soklet.run(managedSokletConfig(server), () -> {
+			int port = server.getDiagnostics().getBoundAddress().orElseThrow().getPort();
+			for (Map.Entry<String, String> example : Map.of(
+					"archive:docs/index", rootless + " docs/index",
+					"archive:/docs/index", rootless + " /docs/index",
+					"archive://main/docs/index", named + " docs/index",
+					"books:///docs/index", mixed + " /docs/index",
+					"books:catalog//docs/index", mixed + " docs/index",
+					"books://main/docs/index", namedBooks + " docs/index").entrySet()) {
+				HttpResponse<String> result = read(port, "read", example.getKey());
+				Assertions.assertEquals(200, result.statusCode(), result.body());
+				assertContains(result.body(), "\"text\":\"" + example.getValue() + "\"");
+			}
+		});
+	}
+
+	@Test
 	public void invalidResourceRoutingFailsDuringPublicServerBuild() {
 		for (String invalidTemplate : List.of(
 				"test://items/{+id}/details",
@@ -694,6 +724,12 @@ public class McpResourcePublicRuntimeTests {
 				.build();
 		Assertions.assertThrows(IllegalArgumentException.class,
 				() -> serverBuilder(overlapping).build());
+
+		McpEndpoint overlappingPaths = endpointBuilder().resourceRegistrations(List.of(
+				templateRegistration("archive:{+path}"), templateRegistration("archive:/{+path}"))).build();
+		IllegalArgumentException ambiguous = Assertions.assertThrows(IllegalArgumentException.class,
+				() -> serverBuilder(overlappingPaths).build());
+		assertContains(ambiguous.getMessage(), "overlapping resource URI templates");
 
 		McpEndpoint exactPrecedence = endpointBuilder()
 				.resourceRegistrations(java.util.List.of(McpResourceRegistration.withUriAndName(
@@ -1401,12 +1437,13 @@ public class McpResourcePublicRuntimeTests {
 				for (Map.Entry<String, Map<String, String>> example : Map.of(
 						"repo://tree/src/main/App.java", Map.of("path", "src/main/App.java"),
 						"classpath:templates/mail/Welcome%20Page", Map.of("entry", "mail/Welcome Page"),
-						"HTTPS://Acme.EXAMPLE.com/items/Blue", Map.of("tenant", "Acme", "item", "Blue"),
+						"HTTPS://Acme.EXAMPLE.com/items/Blue", Map.of("tenant", "acme", "item", "Blue"),
 						"catalog://items?q=red%20shoe&limit=5", Map.of("q", "red shoe", "limit", "5"),
 						"catalog://items?limit=", Map.of("limit", ""),
 						"catalog://items", Map.<String, String>of()).entrySet()) {
 					HttpResponse<String> read = fileRead(port, version, example.getKey());
 					assertContains(read.body(), "\"text\":\"ok\"");
+					assertContains(read.body(), "\"uri\":\"" + example.getKey() + "\"");
 					Assertions.assertEquals(example.getValue(), captures.get());
 				}
 				String method = "completion/complete";

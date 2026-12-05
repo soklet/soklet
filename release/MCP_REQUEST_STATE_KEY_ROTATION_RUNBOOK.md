@@ -169,7 +169,7 @@ restart from reintroducing the retired key while removal is in progress.
 Use the removal result to decide whether the node has completed this phase.
 
 ```java
-boolean removalCompleteOnThisNode = switch (control.removeVerificationKey(formerKeyId)) {
+boolean removalCompleteOnThisNode = switch (control.tryRemoveVerificationKey(formerKeyId)) {
     case REMOVED, ABSENT -> true;
     case IN_USE -> false;
 };

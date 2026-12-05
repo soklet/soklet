@@ -2864,7 +2864,7 @@ final class DefaultSseServer implements SseServer {
 					}
 
 					safelyCollectMetrics(
-							format("An exception occurred while invoking %s::willWriteSseComment", MetricsCollector.class.getSimpleName()),
+							"An exception occurred while invoking MetricsCollector::willWriteSseComment",
 							connectionRequest,
 							connectionResourceMethod,
 							(metricsCollector) -> metricsCollector.willWriteSseComment(connectionSnapshot, sseComment));
@@ -2880,7 +2880,7 @@ final class DefaultSseServer implements SseServer {
 					}
 
 					safelyCollectMetrics(
-							format("An exception occurred while invoking %s::willWriteSseEvent", MetricsCollector.class.getSimpleName()),
+							"An exception occurred while invoking MetricsCollector::willWriteSseEvent",
 							connectionRequest,
 							connectionResourceMethod,
 							(metricsCollector) -> metricsCollector.willWriteSseEvent(connectionSnapshot, sseEvent));
@@ -2957,7 +2957,7 @@ final class DefaultSseServer implements SseServer {
 							}
 
 							safelyCollectMetrics(
-									format("An exception occurred while invoking %s::didFailToWriteSseEvent", MetricsCollector.class.getSimpleName()),
+									"An exception occurred while invoking MetricsCollector::didFailToWriteSseEvent",
 									connectionRequest,
 									connectionResourceMethod,
 									(metricsCollector) -> metricsCollector.didFailToWriteSseEvent(
@@ -2978,7 +2978,7 @@ final class DefaultSseServer implements SseServer {
 							}
 
 							safelyCollectMetrics(
-									format("An exception occurred while invoking %s::didWriteSseEvent", MetricsCollector.class.getSimpleName()),
+									"An exception occurred while invoking MetricsCollector::didWriteSseEvent",
 									connectionRequest,
 									connectionResourceMethod,
 									(metricsCollector) -> metricsCollector.didWriteSseEvent(
@@ -3000,7 +3000,7 @@ final class DefaultSseServer implements SseServer {
 							}
 
 							safelyCollectMetrics(
-									format("An exception occurred while invoking %s::didFailToWriteSseComment", MetricsCollector.class.getSimpleName()),
+									"An exception occurred while invoking MetricsCollector::didFailToWriteSseComment",
 									connectionRequest,
 									connectionResourceMethod,
 									(metricsCollector) -> metricsCollector.didFailToWriteSseComment(
@@ -3021,7 +3021,7 @@ final class DefaultSseServer implements SseServer {
 							}
 
 							safelyCollectMetrics(
-									format("An exception occurred while invoking %s::didWriteSseComment", MetricsCollector.class.getSimpleName()),
+									"An exception occurred while invoking MetricsCollector::didWriteSseComment",
 									connectionRequest,
 									connectionResourceMethod,
 									(metricsCollector) -> metricsCollector.didWriteSseComment(
@@ -3885,6 +3885,9 @@ final class DefaultSseServer implements SseServer {
 		StreamTermination termination = connection.lifecycle.termination().orElse(null);
 		if (termination == null || (termination.getReason() != StreamTerminationReason.PRODUCER_FAILED
 				&& termination.getReason() != StreamTerminationReason.BACKPRESSURE))
+			return;
+		if (termination.getReason() == StreamTerminationReason.BACKPRESSURE
+				&& termination.getCause().orElse(null) instanceof SseReplayOverflowException)
 			return;
 		safelyLog(LogEvent.with(LogEventType.SSE_SERVER_INTERNAL_ERROR,
 					format("Server-Sent Event initialization terminated: %s", termination.getReason()))

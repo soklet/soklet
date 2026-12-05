@@ -414,8 +414,10 @@ public interface MetricsCollector {
 	 * Called after an SSE connection is established.
 	 * <p>
 	 * If client initialization fails after the accepted response has been written, the built-in SSE server
-	 * invokes this callback immediately before the paired termination callbacks. Such a connection never
-	 * becomes available to a broadcaster. The termination retains its elected reason and cause.
+	 * invokes this callback immediately before the paired termination callbacks. The termination retains its
+	 * elected reason and cause. A replaying connection joins its broadcaster before initialization, so
+	 * broadcasts can select it and report drops before this callback. An ordinary initializer runs before
+	 * the connection joins its broadcaster.
 	 */
 	default void didEstablishSseConnection(@NonNull SseConnection sseConnection) {
 		// No-op by default
@@ -565,6 +567,7 @@ public interface MetricsCollector {
 
 	/**
 	 * Called after an SSE event is dropped before it can be enqueued for delivery.
+	 * During replay initialization this can occur before {@link #didEstablishSseConnection(SseConnection)}.
 	 *
 	 * @param sseConnection the connection the event was targeting
 	 * @param sseEvent           the event that was dropped
@@ -582,6 +585,7 @@ public interface MetricsCollector {
 
 	/**
 	 * Called after an SSE comment is dropped before it can be enqueued for delivery.
+	 * During replay initialization this can occur before {@link #didEstablishSseConnection(SseConnection)}.
 	 *
 	 * @param sseConnection the connection the comment was targeting
 	 * @param sseComment    the comment that was dropped

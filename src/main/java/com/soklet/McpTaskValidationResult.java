@@ -24,6 +24,7 @@ import static java.util.Objects.requireNonNull;
 
 /**
  * Outcome of checking a worker value against the originating tool's persisted contract.
+ * This is a closed domain; exhaustive switches are supported, and any new alternative requires an explicit reviewed contract amendment.
  *
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  */
@@ -65,6 +66,7 @@ public sealed interface McpTaskValidationResult {
 
 	/**
 	 * Reason a worker value could not be accepted.
+	 * This type may gain reviewed constants in Soklet 4.x; use a forward-compatible default when switching over its values.
 	 *
 	 * @author <a href="https://www.revetkn.com">Mark Allen</a>
 	 */

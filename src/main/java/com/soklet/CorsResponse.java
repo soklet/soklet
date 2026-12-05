@@ -21,6 +21,7 @@ import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.NotThreadSafe;
 import javax.annotation.concurrent.ThreadSafe;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.Objects;
 import java.util.Optional;
@@ -75,8 +76,22 @@ public final class CorsResponse {
 
 		this.accessControlAllowOrigin = builder.accessControlAllowOrigin;
 		this.accessControlAllowCredentials = builder.accessControlAllowCredentials;
-		this.accessControlExposeHeaders = builder.accessControlExposeHeaders == null ?
-				Set.of() : Set.copyOf(builder.accessControlExposeHeaders);
+		this.accessControlExposeHeaders = orderedAccessControlExposeHeaders(builder.accessControlExposeHeaders);
+	}
+
+	// Set.copyOf() would randomize iteration order per JVM, and the response header is written in iteration order.
+	// Header names keep the iteration order of the supplied set.
+	@NonNull
+	private static Set<@NonNull String> orderedAccessControlExposeHeaders(@Nullable Set<@NonNull String> accessControlExposeHeaders) {
+		if (accessControlExposeHeaders == null || accessControlExposeHeaders.isEmpty())
+			return Set.of();
+
+		Set<String> orderedAccessControlExposeHeaders = new LinkedHashSet<>();
+
+		for (String accessControlExposeHeader : accessControlExposeHeaders)
+			orderedAccessControlExposeHeaders.add(requireNonNull(accessControlExposeHeader));
+
+		return Collections.unmodifiableSet(orderedAccessControlExposeHeaders);
 	}
 
 	@Override
@@ -128,6 +143,10 @@ public final class CorsResponse {
 
 	/**
 	 * Value for the <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Access-Control-Expose-Headers">{@code Access-Control-Expose-Headers}</a> response header.
+	 * <p>
+	 * The set iterates in the order of the set it was built from, for example a {@link LinkedHashSet}'s insertion order.
+	 * Sets created by {@link Set#of} can iterate in a different order in each JVM run, so supply an ordered set if the header names must be
+	 * listed in the same order every time.
 	 *
 	 * @return the header value
 	 */

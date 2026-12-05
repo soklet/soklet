@@ -22,15 +22,16 @@ publication files; compare them with `promotion-preparation.json` when selecting
 artifacts for signing.
 
 The sibling job builds the javax, Jakarta, and OpenTelemetry 2.1.0 adapter
-candidates against the selected core JAR. The default adapter refs are
-`v2.1.0`. Before those tags exist, supply the candidate commits or branches
-in `javax_ref`, `jakarta_ref`, and `otel_ref`. A second job checks the
-published `v2.0.0` adapter sources against the same JAR. Toy Store defaults to
-its 4.1 SSE port on `feature/soklet-4.1`, and Barebones defaults to `main`.
-Use `toystore_ref` and `barebones_ref` to select other branches, tags, or commits.
+candidates against the selected core JAR. By default it uses the reviewed adapter
+commits pinned in the [workflow](../.github/workflows/release-validation.yml).
+Use `javax_ref`, `jakarta_ref`, and `otel_ref` to select subsequent commits or
+release tags. A second job builds the published `v2.0.0` adapter sources against
+the same JAR. Toy Store and Barebones both default to `main`. Select a Toy Store
+revision containing the combined 4.1 port and a Barebones revision containing
+the exact candidate JAR with `toystore_ref` and `barebones_ref` if needed.
 
 The workflow resolves `candidate_commit` to one core commit at the start and
-uses its SHA for both JDK builds and every consumer checkout. With no input,
+checks out that core SHA in the build and consumer jobs. With no input,
 it uses the dispatch commit. Retrying a failed build or consumer reuses the
 successful resolver's SHA. Rerunning all jobs resolves an explicitly supplied
 branch again. Supply a commit SHA to keep that revision across full reruns.

@@ -1198,9 +1198,10 @@ public final class Soklet {
 				if (corsPreflight != null) {
 					// Let configuration function determine if we should authorize this request.
 					// Discard any OPTIONS references - see https://stackoverflow.com/a/68529748
+					// Keep the resolver's HttpMethod declaration order (a plain HashMap's order can differ between JVMs).
 					Map<HttpMethod, ResourceMethod> nonOptionsMatchingResourceMethodsByHttpMethod = matchingResourceMethodsByHttpMethod.entrySet().stream()
 							.filter(entry -> entry.getKey() != HttpMethod.OPTIONS)
-							.collect(Collectors.toMap(Entry::getKey, Entry::getValue));
+							.collect(Collectors.toMap(Entry::getKey, Entry::getValue, (first, second) -> first, LinkedHashMap::new));
 
 					// Validate client-supplied reflection candidates before application
 					// authorization, including custom authorizers that reflect them verbatim.
@@ -1427,13 +1428,16 @@ public final class Soklet {
 		validateAcceptedSseConnectionOptions(accepted.getHeaders());
 		validateAcceptedSseConnectionOptions(response.getHeaders());
 		boolean needsDate = response.getHeaders().getOrDefault("Date", List.of()).isEmpty();
+		List<String> contentEncodings = response.getHeaders().get("Content-Encoding");
+		boolean hasEmptyContentEncoding = contentEncodings != null && contentEncodings.isEmpty();
 		if (List.of("close").equals(response.getHeaders().get("Connection"))
-				&& !response.getHeaders().containsKey("Keep-Alive") && !needsDate)
+				&& !response.getHeaders().containsKey("Keep-Alive") && !needsDate && !hasEmptyContentEncoding)
 			return result;
 
 		return result.copy().marshaledResponse(response.copy().headers(headers -> {
 			headers.remove("Keep-Alive");
 			headers.put("Connection", List.of("close"));
+			if (hasEmptyContentEncoding) headers.remove("Content-Encoding");
 			if (needsDate) headers.put("Date", List.of(HttpDate.currentSecondHeaderValue()));
 		}).finish()).finish();
 	}
@@ -1478,7 +1482,7 @@ public final class Soklet {
 					charsetSeen = true;
 				}
 			}
-			if (header.getKey().equalsIgnoreCase("Content-Encoding")
+			if (header.getKey().equalsIgnoreCase("Content-Encoding") && !header.getValue().isEmpty()
 					&& (header.getValue().size() != 1 || !header.getValue().getFirst().trim().equalsIgnoreCase("identity")))
 				throw new IllegalArgumentException("An accepted SSE handshake supports only identity Content-Encoding");
 		}

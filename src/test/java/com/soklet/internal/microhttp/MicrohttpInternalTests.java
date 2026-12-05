@@ -1921,15 +1921,13 @@ public class MicrohttpInternalTests {
 
 	@Test
 	public void responseWriteIdleTimeoutClosesNonStreamingResponseWithoutProgress() throws Exception {
-		CountDownLatch stalledWriteAttempted = new CountDownLatch(1);
+		CountDownLatch responseTerminated = new CountDownLatch(1);
 		java.util.concurrent.atomic.AtomicInteger terminationCount = new java.util.concurrent.atomic.AtomicInteger();
 		java.util.concurrent.atomic.AtomicReference<com.soklet.StreamTerminationReason> terminationReason = new java.util.concurrent.atomic.AtomicReference<>();
 		java.util.concurrent.atomic.AtomicReference<Throwable> terminationCause = new java.util.concurrent.atomic.AtomicReference<>();
 		Options options = OptionsBuilder.newBuilder()
 				.withPort(0)
 				.withResolution(Duration.ofMillis(10))
-				.withRequestHeaderTimeout(Duration.ofSeconds(2))
-				.withRequestBodyTimeout(Duration.ofSeconds(2))
 				.withResponseWriteIdleTimeout(Duration.ofMillis(50))
 				.withMaxConnections(1)
 				.withConcurrency(1)
@@ -1940,7 +1938,6 @@ public class MicrohttpInternalTests {
 				callback.accept(MicrohttpResponse.withWritableSourceBody(200, "OK", List.of(), 1L, () -> new WritableSource() {
 					@Override
 					public long writeTo(SocketChannel socketChannel, long maxBytes) {
-						stalledWriteAttempted.countDown();
 						return 0L;
 					}
 
@@ -1962,6 +1959,7 @@ public class MicrohttpInternalTests {
 					terminationReason.set(reason);
 					terminationCause.set(cause);
 					terminationCount.incrementAndGet();
+					responseTerminated.countDown();
 				}));
 				return;
 			}
@@ -1974,7 +1972,8 @@ public class MicrohttpInternalTests {
 		try (Socket stalledSocket = new Socket("localhost", eventLoop.getPort())) {
 			stalledSocket.getOutputStream().write(ascii("GET /stall HTTP/1.1\r\nHost: localhost\r\n\r\n"));
 			stalledSocket.getOutputStream().flush();
-			Assertions.assertTrue(stalledWriteAttempted.await(2, TimeUnit.SECONDS), "Timed out waiting for stalled response write attempt");
+			Assertions.assertTrue(responseTerminated.await(10, TimeUnit.SECONDS),
+					() -> "Stalled response was not terminated: " + logger.events());
 
 			String response = awaitSuccessfulResponse(eventLoop.getPort(),
 					"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");

@@ -67,7 +67,7 @@ final class DefaultRequestBodyMarshaler implements RequestBodyMarshaler {
 		if (requestBodyAsString == null)
 			return Optional.empty();
 
-		return switch (valueConverter.convert(requestBodyAsString)) {
+		return switch (RequestValueConversionFailure.convert(valueConverter, requestBodyAsString, parameter)) {
 			case ValueConversionResult.Converted<Object> converted -> Optional.of(converted.getValue());
 			case ValueConversionResult.Empty<Object> ignored -> Optional.empty();
 			case ValueConversionResult.Invalid<Object> ignored -> throw new IllegalRequestBodyException(

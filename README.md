@@ -96,7 +96,7 @@ Soklet is a single JAR, available on Maven Central.
 JDK 21+ is required for Soklet and its Servlet and OpenTelemetry adapters.
 
 Upgrading from 3.5.1? Read the [4.0.0 migration guide](MIGRATING_TO_4_0.md).
-4.1.0 deliberately breaks binary compatibility for value converters, in-memory MCP task workers, and MCP verification-key removal. Rebuild applications and extensions after migrating these calls. The [4.1.0 migration guide](MIGRATING_TO_4_1.md) also covers SSE results and metrics.
+4.1.0 breaks binary compatibility for custom value converters, in-memory MCP task workers, verification-key removal, and grouped SSE broadcasts. Migrate grouped callers to `broadcastEventBy` and `broadcastCommentBy`, implement both methods in custom broadcasters, and rebuild affected applications and extensions. [4.1.0 migration guide](MIGRATING_TO_4_1.md#breaking-java-api-changes).
 Building an MCP server? Start with the copy/paste [MCP quickstart](MCP_QUICKSTART.md).
 
 For the required annotation processor configuration, see [Building and Running](#building-and-running).
@@ -938,7 +938,13 @@ Its `getHttpRequestResult()` retains the accepted HTTP response and
 `getStreamTermination()` carries the original overflow cause. To request a snapshot from a native
 `EventSource`, record the affected subscription and cursor in the termination
 observer. On reconnect, the application can send a `resync` event that tells
-the client to close the source, reload a snapshot, and resume at its cursor.
+the client to close the source and fetch an authorized snapshot. Once the
+client commits the snapshot, it acknowledges the corresponding reset ID and
+resumes from its saved cursor. This also clears the reset when the snapshot
+has the same cursor. A second overflow can discard the `resync` event itself,
+so the client also needs its own rule: after two transient disconnects at the
+same committed cursor, close the source and fetch the snapshot over HTTP. See the
+[replay recovery example](https://www.soklet.com/docs/server-sent-events#recovering-from-a-failed-client-update).
 When a simulator is derived from an application configuration, its replay
 handshakes honor the configured SSE transport's `supportsReplayInitialization()`
 capability. A transport that returns `false` rejects replay before acceptance

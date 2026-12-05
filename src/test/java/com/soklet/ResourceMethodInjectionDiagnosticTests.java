@@ -57,6 +57,38 @@ final class ResourceMethodInjectionDiagnosticTests {
 	}
 
 	@Test
+	void unannotatedOptionalValueRequiresABindingWithDefaultProviders() throws Exception {
+		ResourceMethod optional = ResourceMethod.fromComponents(HttpMethod.GET, ResourcePathDeclaration.fromPath("/optional"),
+				OptionalRoute.class.getMethod("optionalText", Optional.class), false);
+		SokletConfig config = builder(Set.of(optional), new ArrayList<>()).build();
+		var failure = Assertions.assertThrows(IllegalStateException.class, () -> run(new SokletFrameworkSetup(config)));
+		Assertions.assertTrue(failure.getMessage().contains("java.util.Optional<java.lang.String>"));
+		Assertions.assertTrue(failure.getMessage().contains("optionalText"));
+
+		// An application resolver may discover this method only during dispatch.
+		Request request = Request.withPath(HttpMethod.GET, "/optional").build();
+		ResourceMethod health = method("health", "/health");
+		List<LogEvent> events = new ArrayList<>();
+		SokletConfig dynamicConfig = builder(Set.of(health), events).resourceMethodResolver(new ResourceMethodResolver() {
+			@Override public Set<ResourceMethod> getResourceMethods() { return Set.of(health); }
+			@Override public Optional<ResourceMethod> resourceMethodForRequest(Request request, ServerType type) { return Optional.of(optional); }
+		}).build();
+		SokletSimulator.run(SimulatorConfig.fromSokletConfig(dynamicConfig), simulator ->
+				Assertions.assertEquals(500, simulator.performHttpRequest(request).getMarshaledResponse().getStatusCode()));
+		Throwable dispatchFailure = events.stream().filter(event -> event.getLogEventType() == LogEventType.REQUEST_PROCESSING_FAILED)
+				.findFirst().orElseThrow().getThrowable().orElseThrow();
+		Assertions.assertEquals(failure.getMessage(), dispatchFailure.getCause().getMessage());
+
+		InstanceProvider custom = new InstanceProvider() {
+			@Override public <T> T provide(Class<T> type) { return type.cast("supplied"); }
+		};
+		SokletConfig customConfig = builder(Set.of(optional), new ArrayList<>()).instanceProvider(custom).build();
+		run(new SokletFrameworkSetup(customConfig));
+		Assertions.assertEquals(List.of(Optional.of("supplied")), customConfig.getResourceMethodParameterProvider()
+				.parameterValuesForResourceMethod(request, optional));
+	}
+
+	@Test
 	void intentionalBindingsAndImplicitMultipartAreExempt() throws Exception {
 		List<LogEvent> events = new ArrayList<>();
 		run(new SokletFrameworkSetup(builder(Set.of(method("bound", "/bound/{id}"),
@@ -187,11 +219,17 @@ final class ResourceMethodInjectionDiagnosticTests {
 		return setup.run(new StartupContext(clock, Long.MAX_VALUE, Long.MAX_VALUE, () -> false), new DeadlineWaiter(clock));
 	}
 
+	public static final class OptionalRoute {
+		public String optionalText(Optional<String> text) {
+			throw new AssertionError("Missing request binding must fail before the handler runs");
+		}
+	}
+
 	public static final class Values {
 		static final AtomicInteger constructions = new AtomicInteger();
 		public Values() { constructions.incrementAndGet(); }
 		public String health() { return "ok"; }
-		public String values(String text, List<String> list, Optional<Integer> number, Kind kind,
+		public String values(String text, List<String> list, Integer number, Kind kind,
 				Map<String, String> map, ArrayList<String> concrete, BigDecimal decimal, long primitive) { return "ok"; }
 		public String defaults(String text, ArrayList<String> list) { return "ok"; }
 		public String bound(@PathParameter(name="id") String id, @QueryParameter(name="q") String query,

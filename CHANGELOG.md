@@ -1,14 +1,14 @@
 # Changelog
 
-## 4.1.0 (2026-11-27)
+## 4.1.0 (Unreleased)
 
 [Migrating from Soklet 4.0.0 to 4.1.0](MIGRATING_TO_4_1.md)
 
 ### Breaking Changes
 
-- Value converters return a sealed conversion result for a value, deliberate absence, or invalid input. Unexpected converter failures now use the server-error path.
+- Value converters return a sealed conversion result for a value, deliberate absence, or invalid input. Unexpected converter failures return HTTP 500, and the default lifecycle observer reports their binding and failure type without printing parser exception messages that may contain the submitted value. A `BadRequestException` thrown by a converter still returns HTTP 400. Throwable handlers and the default log now receive it unchanged; for `AbstractValueConverter` subclasses, 4.0 replaced it with Soklet's `Illegal…Exception` for the binding source.
 - In-memory MCP worker mutations return atomic outcomes for success, expiry, races, and input rounds. Retrying an unchanged request for still-outstanding inputs succeeds even after a partial answer and emits no duplicate notification. Worker origin validation also offers result-bearing checks. Notification delivery failures are isolated from committed task mutations.
-- MCP verification-key removal returns `REMOVED`, `ABSENT`, or `IN_USE`. Soklet removed `McpProtectionKeyInUseException`. MCP operation handlers may return an intentional protocol error.
+- MCP verification-key removal moved to `tryRemoveVerificationKey`. Handle its `REMOVED`, `ABSENT`, or `IN_USE` result before recording retirement. Soklet removed `McpProtectionKeyInUseException`. MCP operation handlers may return an intentional protocol error.
 - The simulator exposes stream termination between handshake acceptance and activation. Live SSE admission honors the final transport response, the UTF-8 requirement and bodyless HEAD overload responses.
 
 - **SSE audience selection.** Soklet replaced the two-function
@@ -40,7 +40,7 @@
   cutoff for both accepted connections and handshakes already in application
   handling. Decorators must forward the new method to the delegate.
 
-- **Bounded SSE replay.** `replayInitializer(cursor, initializer)` subscribes before reading history and delivers replay frames followed by matching live broadcasts. Exceeding the connection queue capacity during catch-up ends the stream with `BACKPRESSURE` and `SseReplayOverflowException`.
+- **Bounded SSE replay.** `replayInitializer(cursor, initializer)` subscribes before reading history and delivers replay frames followed by matching live broadcasts. Exceeding the connection queue capacity during catch-up ends the stream with `BACKPRESSURE` and `SseReplayOverflowException`. The termination observer receives the overflow, and replay broadcasts can report drops before the establishment callback.
 - **Accepted SSE responses.** The built-in HTTP/1.1 writer and simulator set `Connection: close` and omit `Keep-Alive` after application postprocessing and transport decoration. Closing the socket delimits the event stream. Unsupported content codings and `Connection` options naming other headers fail the handshake.
 - **SSE admission rejections.** If preparing the error response for a parsed GET with a body fails, the built-in server and simulator return a finite HTTP 500 and log the preparation error. The handshake observer still receives the original admission rejection.
 - **Simulator SSE initialization.** `performSseRequest` now waits for the
@@ -71,7 +71,7 @@
 ### HTTP and MCP
 
 - JSON-first MCP tools can publish authored input and output schemas. Tool schemas accept Unicode string length and array item-count bounds.
-- Resource templates support trailing reserved paths such as `repo://tree/{+path}`, optional query parameters such as `catalog://items{?q,limit}`, and variables in IPv6 addresses such as `http://[2001:db8::{node}]/status`. Hexadecimal letters captured from an IPv6 address keep the case used by the client.
+- Resource templates support trailing reserved paths such as `repo://tree/{+path}`, optional query parameters such as `catalog://items{?q,limit}`, and variables in IPv6 addresses such as `http://[2001:db8::{node}]/status`. A reserved path capture starts within the concrete URI’s path. An endpoint can register both `archive:{+path}` and `archive://main/{+path}` and route each URI to its own handler. Scheme and DNS hostname captures retain their 4.0 lowercase spelling. As in 4.0, a registry-based host, one that is not a DNS name or IP literal (for example one containing `_`, `~` or a percent escape), is matched and captured with the client's exact case. Hexadecimal letters captured from an IPv6 address keep the case used by the client.
 - MCP Apps can negotiate UI support during initialization on session-enabled November 2025 endpoints.
 - Applications can serve an experimental MCP Server Card from their endpoint identity and public URL. The card accepts concrete release labels and rejects version ranges such as `v1.*`, `vx`, `~=1.2.3`, and `^=1.2.3`. OAuth deployments can generate their RFC 9728 metadata and matching Bearer challenges from one configuration.
 
@@ -82,23 +82,26 @@
 
 ### Fixes
 
-- HTTP and SSE handlers inherited by a concrete resource class resolve generic parameter types through superclasses and interfaces. The default binder and class-based instance providers use those concrete types.
-- A successful SSE response returns normally through a forwarding transport decorator after the built-in writer finalizes its headers. Finite responses apply the same connection-header filtering to structured cookies and raw cookie headers. Simulated SSE responses generate a date for an empty `Date` value list, as the live writer does.
+- HTTP and SSE handlers registered through `ResourceMethodResolver.fromClasses` resolve inherited generic parameter types through superclasses and interfaces. The default binder and class-based instance providers use those concrete types.
+- A successful SSE response returns normally through a forwarding transport decorator after the built-in writer finalizes its headers. Finite responses apply the same connection-header filtering to structured cookies and raw cookie headers. Simulated SSE responses generate a date for an empty `Date` value list, as the live writer does. Both transports omit `Content-Encoding` for an empty value list and reject a single blank encoding.
 - A finite HTTP 426 response on the SSE listener preserves the advertised `Upgrade` protocols and sends `Connection: Upgrade, close`. The HTTP and SSE listeners and the simulator return 500 if a 426 response has a missing or malformed `Upgrade` field.
 - Raw request targets preserve an explicitly empty query. For `/page?`, `Request.getRawQuery()` returns `Optional.of("")` and path-only copies retain the delimiter.
 - `AbstractValueConverter(Type fromType)` uses the supplied source type and infers only the target. A generic source can now be supplied at construction time.
 - Path parameters with a generic type use the converter registered for the declared type first, with the raw class registration as a fallback.
 - If several listeners fail during one in-memory MCP task or subscription publication, the publisher reports a fresh exception with the first failure as its cause and the remaining failures suppressed in delivery order. Reusing a listener exception across publications no longer mixes their diagnostics.
+- Legacy `resources/subscribe` now returns JSON-RPC −32602, as `resources/read` does, for a URI that matches two templates or exceeds the template-routing budget. 4.0 returned HTTP 500 with an empty body.
 - Reflective HTTP and SSE routes discovered through `ResourceMethodResolver.fromClasses` use the registered class for inherited handlers. Startup and dispatch request the same class from the instance provider. Registering two classes for the same inherited route reports an ambiguity.
 - `ResourceMethod.withResourcePathDeclaration(...)` preserves the original receiver when creating route aliases. Parameter binding uses the inherited declaration's names, annotations, and generic types when javac supplies a visibility bridge. An unrelated overload on the registered class no longer hides that route. A concrete override of a method whose type parameter is bounded by a class type variable registers once. Reflective registration diagnoses annotated handlers with invalid modifiers at startup.
 - The annotation processor and reflective registration both accept unused route placeholders and reject explicitly bound names missing from the template. They trim explicit path parameter names consistently, including for varargs routes.
 
-- Date-valued `If-Range` on file responses now yields the full representation by default. Use a strong entity tag to resume, or set `strongLastModified(true)` when different versions at a URL always have different whole-second timestamps. Static files retain the full modification timestamp when deciding whether the validator is strong enough for a range request. Dynamic conditional responses cap future modification times at evaluation time.
+- Date-valued `If-Range` on file responses now yields the full representation by default. Use a strong entity tag to resume, or set `strongLastModified(true)` when different versions at a URL always have different whole-second timestamps. Static files retain the full modification timestamp when deciding whether the validator is strong enough for a range request. Dynamic conditional responses cap future modification times at evaluation time. See [conditional requests and clock skew](MIGRATING_TO_4_1.md#conditional-requests-and-clock-skew) for date and ETag round trips.
 - The default weak static-file ETag uses the full filesystem modification timestamp, so a same-size file with a different subsecond timestamp receives a new tag.
 - A file range request with an empty or whitespace-only `If-Range` now receives the entire current file. A request that omits `If-Range` can still receive the requested byte range.
-- Startup reports missing implicit HTTP/SSE binding names, `@PathParameter` bindings with no matching route placeholder, and generated MCP handler classes the default provider cannot construct. Framework-injected parameters such as `Request` keep their type-based binding when annotated with `@PathParameter`. Custom providers retain control of their bindings and instances.
+- With the default providers, HTTP/SSE setup rejects an unannotated `Optional<String>` or another optional value of a known scalar, enum, JDK collection or map type. Declare the binding source, for example `@QueryParameter`. Dynamically discovered handlers receive the same check before invocation.
+- An unannotated optional application service, such as `Optional<MyService>`, is now injected by the default providers. In 4.0.0 it failed every request with 500.
+- Startup reports missing implicit HTTP/SSE binding names, the binding name and declared route for an unmatched `@PathParameter`, and generated MCP handler classes the default provider cannot construct. Framework-injected parameters such as `Request` keep their type-based binding when annotated with `@PathParameter`. Custom providers retain control of their bindings and instances.
 - Routes declaring only an explicit OPTIONS handler return 405 with `Allow: OPTIONS` for other methods.
-- Header maps preserve field-name spelling for entry equality and hashing, with case-insensitive lookup. Use `getHeaderFields()` for case-independent comparisons and `asMap()` for a conventional lowercase-key map. `Utilities.normalizeHeaderNames(headers)` also accepts ordinary header maps. Request, response, and accepted SSE handshake value objects compare and hash header names case-insensitively.
+- Header maps preserve field-name spelling for entry equality and hashing, with case-insensitive lookup. Use `getHeaderFields()` for case-independent comparisons and `asMap()` for a conventional lowercase-key map. The new `Utilities.normalizeHeaderNames(headers)` accepts ordinary header maps. Request, response, and accepted SSE handshake value objects compare and hash header names case-insensitively.
 
 - SSE overload responses generated after routing use the intercepted request and its matched resource method. An unreadable finite rejection body produces a 500 and a failed-handshake callback in both built-in transports.
 - An incoming HEAD request cannot establish an SSE stream, even if an interceptor changes its method to GET. At the connection limit, failure to prepare a custom overload response now attempts a 500 and reports the cause. Failed response post-processing releases owned file channels even when a callback throws a checked exception.
@@ -134,6 +137,19 @@
 - Without a simulator broadcast error handler, a selector failure now produces
   `SSE_SERVER_BROADCAST_GENERATION_FAILED`, as on the live server. Selection
   failures identify the connection-selection stage.
+- The timeout scheduler no longer wakes its worker thread each time a request
+  or an SSE write schedules a deadline. This lowers server CPU per HTTP request
+  and per SSE frame. Deadlines still fire on the same 10 ms tick.
+- CORS response headers list their values in a fixed order. Before, the order
+  could change from one JVM run to the next. `Access-Control-Allow-Methods`
+  follows `HttpMethod` declaration order. `Access-Control-Allow-Headers` and
+  `Access-Control-Expose-Headers` keep the iteration order of the supplied set;
+  the built-in authorizers echo the request's header names in the order
+  received. Authorizers also see the available methods in declaration order.
+  Order doesn't affect equality.
+- MCP request processing is split into smaller methods so HotSpot can
+  JIT-compile it. Its main method had exceeded the JIT's 8,000-byte limit, so
+  it ran in the interpreter on every MCP request.
 
 ## 4.0.0 (2026-11-13)
 

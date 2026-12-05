@@ -226,7 +226,39 @@ final class McpLevelOneUriTemplate {
 		}
 	}
 
-	private record MatchState(int leftIndex, int rightIndex) {
+	// Only the prefix through the authority affects where a reserved expansion may start.
+	private enum UriPrefix {
+		SCHEME, AFTER_COLON, FIRST_SLASH, EMPTY_AUTHORITY, AUTHORITY, PATH;
+
+		@Nullable
+		UriPrefix consume(char token, boolean reservedExpansion) {
+			return switch (this) {
+				case SCHEME -> token == ':' ? AFTER_COLON : SCHEME;
+				case AFTER_COLON -> switch (token) {
+					case '/' -> FIRST_SLASH;
+					case '#' -> null; // An absolute URI needs a scheme-specific part.
+					default -> PATH;
+				};
+				case FIRST_SLASH -> {
+					if (token != '/')
+						yield PATH;
+					// A terminal reserved expansion cannot supply either slash of "//".
+					yield reservedExpansion ? null : EMPTY_AUTHORITY;
+				}
+				case EMPTY_AUTHORITY, AUTHORITY -> switch (token) {
+					case '/', '?', '#' -> PATH;
+					default -> reservedExpansion ? null : AUTHORITY;
+				};
+				case PATH -> PATH;
+			};
+		}
+
+		boolean canEnd() {
+			return this == FIRST_SLASH || this == AUTHORITY || this == PATH;
+		}
+	}
+
+	private record MatchState(int leftIndex, int rightIndex, @NonNull UriPrefix prefix) {
 	}
 
 	static final class OverlapComparisonBudget {
@@ -258,15 +290,17 @@ final class McpLevelOneUriTemplate {
 	@ThreadSafe
 	static final class NormalizedResourceUri {
 		@NonNull
-		private final String original;
+		private final String captureText;
 		@NonNull
 		private final String value;
 		private final boolean serverAuthority;
+		private final int pathStart;
 
-		private NormalizedResourceUri(@NonNull String original, @NonNull String value, boolean serverAuthority) {
-			this.original = requireNonNull(original);
+		private NormalizedResourceUri(@NonNull String captureText, @NonNull String value, boolean serverAuthority, int pathStart) {
+			this.captureText = requireNonNull(captureText);
 			this.value = requireNonNull(value);
 			this.serverAuthority = serverAuthority;
+			this.pathStart = pathStart;
 		}
 	}
 
@@ -303,6 +337,7 @@ final class McpLevelOneUriTemplate {
 	private final List<@NonNull Part> parts;
 	@NonNull
 	private final List<@NonNull OverlapAtom> overlapAtoms;
+	private final boolean hasReservedExpansion;
 	@NonNull
 	private final String leadingLiteral;
 	@NonNull
@@ -318,6 +353,7 @@ final class McpLevelOneUriTemplate {
 		this.registryAuthorityVariant = registryAuthorityVariant;
 		this.parts = List.copyOf(requireNonNull(parts));
 		this.overlapAtoms = overlapAtoms(parts);
+		this.hasReservedExpansion = parts.getLast() instanceof VariablePart variable && variable.reserved();
 		this.leadingLiteral = parts.get(0) instanceof LiteralPart literal
 				? literal.value() : "";
 		this.trailingLiteral = parts.get(parts.size() - 1)
@@ -559,7 +595,7 @@ final class McpLevelOneUriTemplate {
 			if (!query.capture(uri, queryStart, tokenLengths, queryVariables))
 				return Optional.empty();
 		}
-		BitSet[] canMatchFrom = matchReachability(uri, tokenLengths, queryStart);
+		BitSet[] canMatchFrom = matchReachability(prepared, queryStart);
 		if (!canMatchFrom[0].get(0))
 			return Optional.empty();
 
@@ -595,9 +631,8 @@ final class McpLevelOneUriTemplate {
 			if (selectedEnd < 0)
 				throw new IllegalStateException(
 						"A resource-template match path is incomplete.");
-			// Case normalization preserves wire offsets, including those inside the host and scheme.
 			captured.put(variable.name(), strictPercentDecode(
-					prepared.normalized.original.substring(uriIndex, selectedEnd)));
+					prepared.normalized.captureText.substring(uriIndex, selectedEnd)));
 			uriIndex = selectedEnd;
 		}
 		if (uriIndex != uri.length())
@@ -615,8 +650,19 @@ final class McpLevelOneUriTemplate {
 				"Template-routed resource URI");
 		String percentNormalized = normalizePercentTripletCase(uri);
 		URI parsed = URI.create(percentNormalized);
-		return new NormalizedResourceUri(uri, normalizeRfc3986SyntaxCase(
-				percentNormalized, parsed, true), parsed.getHost() != null);
+		String host = parsed.getHost();
+		String normalized = normalizeRfc3986SyntaxCase(percentNormalized, parsed, true);
+		// IPv6 hextets match case-insensitively while captures retain their original hex digits.
+		String captureText = host != null && host.startsWith("[")
+				? normalizeRfc3986SyntaxCase(percentNormalized, parsed, false)
+				: normalized;
+		int pathStart = parsed.getScheme().length() + 1;
+		if (normalized.startsWith("//", pathStart)) {
+			// URI reports a null raw authority for the empty authority in file:///path.
+			String authority = parsed.getRawAuthority();
+			pathStart += 2 + (authority == null ? 0 : authority.length());
+		}
+		return new NormalizedResourceUri(captureText, normalized, host != null, pathStart);
 	}
 
 	@NonNull
@@ -657,7 +703,8 @@ final class McpLevelOneUriTemplate {
 			return true;
 		ArrayDeque<MatchState> pending = new ArrayDeque<>();
 		Set<MatchState> discovered = new LinkedHashSet<>();
-		MatchState initial = new MatchState(overlapAtoms.size() - 1, other.overlapAtoms.size() - 1);
+		UriPrefix initialPrefix = hasReservedExpansion || other.hasReservedExpansion ? UriPrefix.SCHEME : UriPrefix.PATH;
+		MatchState initial = new MatchState(overlapAtoms.size() - 1, other.overlapAtoms.size() - 1, initialPrefix);
 		discovered.add(initial);
 		pending.add(initial);
 
@@ -665,13 +712,14 @@ final class McpLevelOneUriTemplate {
 			MatchState state = pending.removeFirst();
 			int left = state.leftIndex();
 			int right = state.rightIndex();
+			UriPrefix prefix = state.prefix();
 			if (left < 0) {
-				if (acceptsEmpty(other.overlapAtoms, right))
+				if (prefix.canEnd() && acceptsEmpty(other.overlapAtoms, right))
 					return true;
 				continue;
 			}
 			if (right < 0) {
-				if (acceptsEmpty(overlapAtoms, left))
+				if (prefix.canEnd() && acceptsEmpty(overlapAtoms, left))
 					return true;
 				continue;
 			}
@@ -679,33 +727,45 @@ final class McpLevelOneUriTemplate {
 			OverlapAtom a = overlapAtoms.get(left);
 			OverlapAtom b = other.overlapAtoms.get(right);
 			if (a.kind() == AtomKind.BRANCH) {
-				if (!enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(a.next(), right))
-						|| !enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(a.alternate(), right)))
+				if (!enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(a.next(), right, prefix))
+						|| !enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(a.alternate(), right, prefix)))
 					return true;
 				continue;
 			}
 			if (b.kind() == AtomKind.BRANCH) {
-				if (!enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(left, b.next()))
-						|| !enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(left, b.alternate())))
+				if (!enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(left, b.next(), prefix))
+						|| !enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(left, b.alternate(), prefix)))
 					return true;
 				continue;
 			}
-			if (a.wildcard()) {
-				if (!enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(a.next(), right)))
+			if (a.wildcard() && !enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(a.next(), right, prefix)))
+				return true;
+			if (b.wildcard() && !enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(left, b.next(), prefix)))
+				return true;
+
+			char token;
+			if (a.wildcard() && b.wildcard()) {
+				// Reserved expansions are terminal. Both can finish with a common path
+				// suffix, including "/" when the prefix ends at an authority.
+				if (a.kind() == AtomKind.RESERVED && b.kind() == AtomKind.RESERVED)
 					return true;
-				if (!b.wildcard() && a.canConsume(b)
-						&& !enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(left, b.next())))
-					return true;
+				// All tokens a simple wildcard can emit have the same effect on URI structure.
+				token = 'x';
+			} else if (a.wildcard()) {
+				if (!a.canConsume(b)) continue;
+				token = b.value().charAt(0);
+			} else if (b.wildcard()) {
+				if (!b.canConsume(a)) continue;
+				token = a.value().charAt(0);
+			} else {
+				if (!a.value().equals(b.value())) continue;
+				token = a.value().charAt(0);
 			}
-			if (b.wildcard()) {
-				if (!enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(left, b.next())))
-					return true;
-				if (!a.wildcard() && b.canConsume(a)
-						&& !enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(a.next(), right)))
-					return true;
-			}
-			if (!a.wildcard() && !b.wildcard() && a.value().equals(b.value())
-					&& !enqueueOverlapState(pending, discovered, endpointBudget, new MatchState(a.next(), b.next())))
+			UriPrefix nextPrefix = prefix.consume(token, a.kind() == AtomKind.RESERVED || b.kind() == AtomKind.RESERVED);
+			if (nextPrefix == null || (a.wildcard() && b.wildcard() && nextPrefix == prefix))
+				continue;
+			MatchState next = new MatchState(a.wildcard() ? left : a.next(), b.wildcard() ? right : b.next(), nextPrefix);
+			if (!enqueueOverlapState(pending, discovered, endpointBudget, next))
 				return true;
 		}
 
@@ -1120,8 +1180,9 @@ final class McpLevelOneUriTemplate {
 		return expansionLength > 0 ? expansionLength : 3;
 	}
 
-	private @NonNull BitSet @NonNull [] matchReachability(@NonNull String uri,
-			int @NonNull [] tokenLengths, int queryStart) {
+	private @NonNull BitSet @NonNull [] matchReachability(@NonNull PreparedResourceUri prepared, int queryStart) {
+		String uri = prepared.normalized.value;
+		int[] tokenLengths = prepared.tokenLengths;
 		BitSet[] rows = new BitSet[parts.size() + 1];
 		rows[parts.size()] = new BitSet(uri.length() + 1);
 		rows[parts.size()].set(uri.length());
@@ -1139,7 +1200,8 @@ final class McpLevelOneUriTemplate {
 			} else {
 				VariablePart variable = (VariablePart) part;
 				BitSet next = rows[partIndex + 1];
-				for (int uriIndex = uri.length(); uriIndex >= 0; --uriIndex) {
+				int minimumStart = variable.reserved() ? prepared.normalized.pathStart : 0;
+				for (int uriIndex = uri.length(); uriIndex >= minimumStart; --uriIndex) {
 					int length = uriIndex == uri.length() ? 0 :
 							variableTokenLength(variable, uri, tokenLengths, uriIndex);
 					if (next.get(uriIndex) || (length > 0 && row.get(uriIndex + length)))

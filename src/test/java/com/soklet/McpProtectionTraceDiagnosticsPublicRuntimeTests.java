@@ -133,9 +133,9 @@ public class McpProtectionTraceDiagnosticsPublicRuntimeTests {
 				Assertions.assertNotEquals(protectionFingerprint(first),
 						protectionFingerprint(second));
 				Assertions.assertEquals(McpProtectionKeyringManager.RemovalResult.REMOVED, first.getProtectionKeyringManager()
-						.removeVerificationKey("same-id"));
+						.tryRemoveVerificationKey("same-id"));
 				Assertions.assertEquals(McpProtectionKeyringManager.RemovalResult.REMOVED, second.getProtectionKeyringManager()
-						.removeVerificationKey("same-id"));
+						.tryRemoveVerificationKey("same-id"));
 				Assertions.assertEquals(first.getProtectionKeyringManager()
 						.getKeyringSnapshot(), second.getProtectionKeyringManager()
 						.getKeyringSnapshot());

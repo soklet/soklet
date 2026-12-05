@@ -48,6 +48,10 @@ public interface McpResourceReadContext {
 	 * Values are UTF-8 percent-decoded exactly once: an encoded slash
 	 * ({@code %2F}) becomes {@code /}, while {@code %252F} becomes the literal
 	 * string {@code %2F}. {@link #getUri()} retains the original client URI.
+	 * Scheme and DNS hostname captures use lowercase. A registry-based host, one that is not a DNS name or IP
+	 * literal (for example one containing {@code _}, {@code ~} or a percent escape), is matched and captured with the
+	 * client's exact case. Captures inside IPv6
+	 * literals retain the client's hexadecimal letter case.
 	 * Captures can be empty and can contain decoded NUL, CR or LF; validate
 	 * values for the intended application use before using them.
 	 * Capturing a variable does not authorize filesystem access or establish

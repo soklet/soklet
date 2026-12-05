@@ -1232,7 +1232,7 @@ public class McpPublicApiReflectionContractTests {
 		assertParameterNames(McpProtectionKeyringManager.class.getMethod("rotateActiveKey",
 				McpProtectionKey.class), "activeKey");
 		assertParameterNames(McpProtectionKeyringManager.class.getMethod(
-				"removeVerificationKey", String.class), "keyId");
+				"tryRemoveVerificationKey", String.class), "keyId");
 		assertParameterNames(McpRequestStateProtector.class.getMethod("seal",
 				McpRequestStateProtectionContext.class, byte[].class),
 				"requestStateProtectionContext", "plaintext");

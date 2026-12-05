@@ -49,6 +49,7 @@ import java.lang.annotation.Annotation;
 import java.lang.reflect.Parameter;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
+import java.lang.reflect.TypeVariable;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -109,7 +110,7 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 	}
 
 	/** Startup-snapshot diagnostic only; never called from request dispatch. */
-	void warnAboutUnannotatedValueParameters(@NonNull ResourceMethod resourceMethod) {
+	void checkUnannotatedValueParameters(@NonNull ResourceMethod resourceMethod, boolean emitWarnings) {
 		if (!(this.sokletConfig.getInstanceProvider() instanceof DefaultInstanceProvider))
 			return;
 		Parameter[] parameters = requireNonNull(resourceMethod).getBindingMethod().getParameters();
@@ -121,14 +122,11 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 			ParameterType parameterType = new ParameterType(bindingType);
 			if (parameterType.isMultipartField())
 				continue;
-			Type normalizedType = parameterType.getNormalizedType();
-			Class<?> rawType = null;
-			if (normalizedType instanceof Class<?> typeClass)
-				rawType = typeClass;
-			else if (normalizedType instanceof ParameterizedType parameterizedType
-					&& parameterizedType.getRawType() instanceof Class<?> typeClass)
-				rawType = typeClass;
-			if (rawType == null || !isSuspiciousUnannotatedValueType(rawType))
+			if (!isSuspiciousUnannotatedValueType(GenericTypes.erasure(parameterType.getNormalizedType())))
+				continue;
+			if (parameterType.isWrappedInOptional())
+				throw missingOptionalBinding(parameter, resourceMethod);
+			if (!emitWarnings)
 				continue;
 			LogEvent event = LogEvent.with(LogEventType.RESOURCE_METHOD_UNANNOTATED_VALUE_PARAMETER,
 					format("Resource Method %s has an unannotated value parameter at index %d (%s). This parameter uses the default InstanceProvider rather than binding request data. Add a request-binding annotation if this is a request value, or configure a custom InstanceProvider for intentional injection.",
@@ -140,6 +138,12 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 				LifecycleObserverLogFallback.report(observerFailure);
 			}
 		}
+	}
+
+	@NonNull
+	private static IllegalStateException missingOptionalBinding(@NonNull Parameter parameter, @NonNull ResourceMethod resourceMethod) {
+		return new IllegalStateException(format("Unannotated optional value parameter '%s' (%s) on Resource Method %s. Add a request-binding annotation or configure a custom InstanceProvider for intentional injection.",
+				parameter.getName(), resourceMethod.getBindingParameterType(parameter).getTypeName(), resourceMethod.getMethod()));
 	}
 
 	private static boolean isSuspiciousUnannotatedValueType(@NonNull Class<?> type) {
@@ -175,7 +179,7 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 
 			try {
 				parametersToPass.add(extractParameterValueToPassToResourceMethod(request, resourceMethod, parameter));
-			} catch (BadRequestException e) {
+			} catch (BadRequestException | RequestValueConversionFailure e) {
 				throw e;
 			} catch (Exception e) {
 				throw new IllegalArgumentException(format("Unable to inject parameter at index %d (%s) for resource method %s.",
@@ -248,7 +252,7 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 			if (defaultEmptyVarargs)
 				return pathParameterValue;
 
-			return switch (valueConverter.convert(pathParameterValue)) {
+			return switch (RequestValueConversionFailure.convert(valueConverter, pathParameterValue, parameter)) {
 				case ValueConversionResult.Converted<Object> converted -> converted.getValue();
 				case ValueConversionResult.Empty<Object> ignored -> throw new IllegalPathParameterException(
 						"A path parameter did not produce a value for the resource method parameter.",
@@ -348,6 +352,10 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 
 		// Don't recognize what's being asked for? Have the InstanceProvider try to vend something
 		InstanceProvider provider = getSokletConfig().getInstanceProvider();
+		// A dynamic resolver can return methods that were absent from the startup snapshot.
+		if (provider instanceof DefaultInstanceProvider && parameterType.isWrappedInOptional()
+				&& isSuspiciousUnannotatedValueType(GenericTypes.erasure(parameterType.getNormalizedType())))
+			throw missingOptionalBinding(parameter, resourceMethod);
 		Object value = provider.provide(parameter, parameterType.getNormalizedType());
 		return parameterType.isWrappedInOptional() ? Optional.ofNullable(value) : value;
 	}
@@ -516,8 +524,8 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 				if (annotation instanceof PathParameter && method.getResourcePathDeclaration().getComponents().stream()
 						.noneMatch(component -> component.getType() != ResourcePathDeclaration.ComponentType.LITERAL
 								&& component.getValue().equals(bindingName)))
-					throw new IllegalArgumentException(format("Resource Method %s has no placeholder matching its @PathParameter binding",
-							method.getMethod().toGenericString()));
+					throw new IllegalArgumentException(format("Route '%s' on Resource Method %s has no placeholder matching its @PathParameter binding '%s'.",
+							method.getResourcePathDeclaration().getPath(), method.getMethod().toGenericString(), bindingName));
 				return;
 			}
 		}
@@ -674,7 +682,7 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 			}
 		}
 
-		ValueMetadatumConverter<MultipartField> valueMetadatumConverter = (MultipartField multipartField, Type toType, @Nullable ValueConverter<Object, Object> valueConverter) -> {
+		ValueMetadatumConverter<MultipartField> valueMetadatumConverter = (multipartField, toType, valueConverter) -> {
 			if (toType.equals(MultipartField.class))
 				return ValueConversionResult.converted(multipartField);
 
@@ -686,7 +694,7 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 				return multipartField.getData().<ValueConversionResult<?>>map(ValueConversionResult::converted)
 						.orElseGet(ValueConversionResult::empty);
 
-			return requireNonNull(valueConverter).convert(multipartField.getDataAsString().orElse(null));
+			return RequestValueConversionFailure.convert(requireNonNull(valueConverter), multipartField.getDataAsString().orElse(null), parameter);
 		};
 
 		RequestValueExtractionConfig<MultipartField> requestValueExtractionConfig = new RequestValueExtractionConfig.Builder<MultipartField>(resourceMethod, parameter, parameterType, parameterName, parameterDescription)
@@ -735,7 +743,7 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 				if (!returnMetadataInsteadOfValues && trimAggressivelyToNull(value) == null)
 					continue;
 				ValueConversionResult<?> conversion = valueMetadatumConverter == null
-						? requireNonNull(valueConverter).convert(value)
+						? RequestValueConversionFailure.convert(requireNonNull(valueConverter), value, parameter)
 						: valueMetadatumConverter.convert(requireNonNull(metadata), toType, valueConverter);
 				Object converted = convertedValue(conversion, requestValueExtractionConfig, value, metadata);
 				if (converted != null)
@@ -769,7 +777,7 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 				throw missingExceptionProvider.provide(
 						format("A required %s was not specified.", parameterDescription), parameterName);
 
-			result = convertedValue(requireNonNull(valueConverter).convert(value),
+			result = convertedValue(RequestValueConversionFailure.convert(requireNonNull(valueConverter), value, parameter),
 					requestValueExtractionConfig, value, metadata);
 		}
 
@@ -825,9 +833,14 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 		requireNonNull(toType);
 		requireNonNull(resourceMethod);
 
+		String typeVariableHint = toType instanceof TypeVariable<?>
+				? format(". %s is an unbound type variable. If a concrete subclass inherits this method and binds %s, register that subclass "
+				+ "with ResourceMethodResolver.fromClasses(...).", toType, toType)
+				: "";
+
 		return new IllegalArgumentException(format(
-				"No %s is registered for converting %s to %s for parameter '%s' in resource method %s ",
-				ValueConverter.class.getSimpleName(), fromType, toType, parameter, resourceMethod));
+				"No %s is registered for converting %s to %s for parameter '%s' in resource method %s%s",
+				ValueConverter.class.getSimpleName(), fromType, toType, parameter, resourceMethod, typeVariableHint));
 	}
 
 	@NonNull

@@ -432,7 +432,7 @@ final class DefaultMcpSecurityKeyManagers
 
 	@Override
 	@NonNull
-	public RemovalResult removeVerificationKey(@NonNull String keyId) {
+	public RemovalResult tryRemoveVerificationKey(@NonNull String keyId) {
 		requireNonNull(keyId);
 		synchronized (this.lock) {
 			requireProductionRing();

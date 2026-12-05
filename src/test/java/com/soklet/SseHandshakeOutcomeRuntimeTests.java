@@ -167,6 +167,7 @@ class SseHandshakeOutcomeRuntimeTests {
 						assertTrue(head.startsWith("HTTP/1.1 200"), head);
 						assertTrue(head.lines().anyMatch(line -> line.equalsIgnoreCase("Connection: close")), head);
 						assertFalse(head.lines().anyMatch(line -> line.toLowerCase(java.util.Locale.ROOT).startsWith("keep-alive:")), head);
+						assertFalse(head.lines().anyMatch(line -> line.toLowerCase(java.util.Locale.ROOT).startsWith("content-encoding:")), head);
 						assertTrue(head.contains("X-Decorated: yes"), head);
 						assertTrue(head.contains("\r\nDate: "), head);
 						await(() -> fixture.resource.initializers.get() == 1);
@@ -206,6 +207,7 @@ class SseHandshakeOutcomeRuntimeTests {
 						Map<String, List<String>> headers = accepted.getHttpRequestResult().getMarshaledResponse().getHeaders();
 						assertEquals(List.of("close"), headers.get("Connection"));
 						assertFalse(headers.containsKey("Keep-Alive"));
+						assertFalse(headers.containsKey("Content-Encoding"));
 						assertEquals(List.of("yes"), headers.get("X-Decorated"));
 						assertTrue(HttpDate.fromHeaderValue(headers.get("Date").getFirst()).isPresent());
 					}
@@ -221,6 +223,7 @@ class SseHandshakeOutcomeRuntimeTests {
 			assertEquals(List.of(405, 503, 500, 500, 200), fixture.writeStatuses);
 			assertEquals(List.of("close"), fixture.writtenHeaders.getLast().get("Connection"));
 			assertFalse(fixture.writtenHeaders.getLast().containsKey("Keep-Alive"));
+			assertFalse(fixture.writtenHeaders.getLast().containsKey("Content-Encoding"));
 			assertEquals(List.of("yes"), fixture.writtenHeaders.getLast().get("X-Decorated"));
 		}
 	}
@@ -238,6 +241,7 @@ class SseHandshakeOutcomeRuntimeTests {
 				response = response.copy().headers(headers -> {
 					headers.put("Connection", List.of("keep-alive"));
 					headers.put("Keep-Alive", List.of("timeout=60"));
+					headers.put("content-encoding", List.of());
 					headers.put("X-Decorated", List.of("yes"));
 					headers.put("Date", List.of());
 				}).finish();

@@ -34,6 +34,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
@@ -86,8 +87,12 @@ public class SseInitializerRuntimeTests {
 			for (String scenario : List.of("ordered", "overflow-on-live", "overflow-on-history")) {
 				boolean overflow = !scenario.equals("ordered");
 				AtomicReference<StreamTermination> termination = new AtomicReference<>();
+				List<LogEvent> internalErrors = new CopyOnWriteArrayList<>();
 				Fixture fixture = new Fixture(1, null, Duration.ofSeconds(30), new LifecycleObserver() {
-					@Override public void didReceiveLogEvent(@NonNull LogEvent event) {}
+					@Override public void didReceiveLogEvent(@NonNull LogEvent event) {
+						if (event.getLogEventType() == LogEventType.SSE_SERVER_INTERNAL_ERROR)
+							internalErrors.add(event);
+					}
 					@Override public void didTerminateSseConnection(SseConnection connection, StreamTermination outcome) {
 						termination.set(outcome);
 					}
@@ -143,6 +148,7 @@ public class SseInitializerRuntimeTests {
 					eventually(() -> termination.get() != null);
 					Assertions.assertEquals(StreamTerminationReason.BACKPRESSURE, termination.get().getReason());
 					Assertions.assertInstanceOf(SseReplayOverflowException.class, termination.get().getCause().orElseThrow());
+					Assertions.assertTrue(internalErrors.isEmpty(), internalErrors::toString);
 				}
 			}
 		}

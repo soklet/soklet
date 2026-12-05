@@ -24,6 +24,7 @@ import static java.util.Objects.requireNonNull;
 
 /**
  * Outcome of a trusted worker requesting another round of input for an in-memory task.
+ * This type may gain reviewed permitted subtypes in Soklet 4.x; use a forward-compatible default when switching over its values.
  *
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  */

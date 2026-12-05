@@ -22,6 +22,8 @@ import org.jspecify.annotations.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 import javax.annotation.concurrent.ThreadSafe;
 import java.time.Duration;
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.LinkedHashSet;
 import java.util.Objects;
 import java.util.Optional;
@@ -81,10 +83,36 @@ public final class CorsPreflightResponse {
 		this.accessControlAllowOrigin = builder.accessControlAllowOrigin;
 		this.accessControlAllowCredentials = builder.accessControlAllowCredentials;
 		this.accessControlMaxAge = builder.accessControlMaxAge;
-		this.accessControlAllowMethods = builder.accessControlAllowMethods == null ?
-				Set.of() : Set.copyOf(builder.accessControlAllowMethods);
-		this.accessControlAllowHeaders = builder.accessControlAllowHeaders == null ?
-				Set.of() : Set.copyOf(builder.accessControlAllowHeaders);
+		this.accessControlAllowMethods = orderedAccessControlAllowMethods(builder.accessControlAllowMethods);
+		this.accessControlAllowHeaders = orderedAccessControlAllowHeaders(builder.accessControlAllowHeaders);
+	}
+
+	// Set.copyOf() would randomize iteration order per JVM, and the response headers are written in iteration order.
+	// Methods keep HttpMethod declaration order; header names keep the iteration order of the supplied set.
+	@NonNull
+	private static Set<@NonNull HttpMethod> orderedAccessControlAllowMethods(@Nullable Set<@NonNull HttpMethod> accessControlAllowMethods) {
+		if (accessControlAllowMethods == null || accessControlAllowMethods.isEmpty())
+			return Set.of();
+
+		EnumSet<HttpMethod> orderedAccessControlAllowMethods = EnumSet.noneOf(HttpMethod.class);
+
+		for (HttpMethod accessControlAllowMethod : accessControlAllowMethods)
+			orderedAccessControlAllowMethods.add(requireNonNull(accessControlAllowMethod));
+
+		return Collections.unmodifiableSet(orderedAccessControlAllowMethods);
+	}
+
+	@NonNull
+	private static Set<@NonNull String> orderedAccessControlAllowHeaders(@Nullable Set<@NonNull String> accessControlAllowHeaders) {
+		if (accessControlAllowHeaders == null || accessControlAllowHeaders.isEmpty())
+			return Set.of();
+
+		Set<String> orderedAccessControlAllowHeaders = new LinkedHashSet<>();
+
+		for (String accessControlAllowHeader : accessControlAllowHeaders)
+			orderedAccessControlAllowHeaders.add(requireNonNull(accessControlAllowHeader));
+
+		return Collections.unmodifiableSet(orderedAccessControlAllowHeaders);
 	}
 
 	@Override
@@ -149,6 +177,8 @@ public final class CorsPreflightResponse {
 
 	/**
 	 * Set of values for the <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Access-Control-Allow-Methods">{@code Access-Control-Allow-Methods}</a> response header.
+	 * <p>
+	 * The set iterates in {@link HttpMethod} declaration order, whatever the order of the set it was built from.
 	 *
 	 * @return the header values, or the empty set if not specified
 	 */
@@ -159,6 +189,9 @@ public final class CorsPreflightResponse {
 
 	/**
 	 * Set of values for the <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Access-Control-Allow-Headers">{@code Access-Control-Allow-Headers}</a> response header.
+	 * <p>
+	 * The set iterates in the order of the set it was built from, for example a {@link LinkedHashSet}'s insertion order.
+	 * Sets created by {@link Set#of} can iterate in a different order in each JVM run, so supply an ordered set if the header names must be listed in the same order every time.
 	 *
 	 * @return the header values, or the empty set if not specified
 	 */

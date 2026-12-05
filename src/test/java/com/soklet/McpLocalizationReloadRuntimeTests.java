@@ -191,7 +191,7 @@ class McpLocalizationReloadRuntimeTests {
 		AtomicReference<McpServer> scopedServer = new AtomicReference<>();
 		AtomicReference<McpSimulation> escaped = new AtomicReference<>();
 
-		SokletSimulator.run(simulatorConfig(true, localizer(
+		SokletSimulator.run(expiringSubscriptionConfig(localizer(
 				text -> McpLocalizationResult.localized(
 						"FR:" + text.getDefaultText()))), simulator -> {
 			scopedServer.set(simulator.getMcpServer().orElseThrow());
@@ -243,7 +243,7 @@ class McpLocalizationReloadRuntimeTests {
 		AtomicReference<McpServer> scopedServer = new AtomicReference<>();
 		AtomicReference<McpSimulation> escaped = new AtomicReference<>();
 
-		SokletSimulator.run(simulatorConfig(true, localizer), simulator -> {
+		SokletSimulator.run(expiringSubscriptionConfig(localizer), simulator -> {
 			scopedServer.set(simulator.getMcpServer().orElseThrow());
 			McpSimulation simulation = simulator.startMcpRequest(
 					subscriptionRequest("open-race",
@@ -543,9 +543,10 @@ class McpLocalizationReloadRuntimeTests {
 					"Shared application publisher must register once per server generation.");
 
 			publisher.publishResourcesListChanged();
-			for (McpSimulation simulation : simulations)
-				assertTrue(nextFrame(simulation)
-						.contains("notifications/resources/list_changed"));
+			for (McpSimulation simulation : simulations) {
+				String frame = nextFrame(simulation);
+				assertTrue(frame.contains("notifications/resources/list_changed"), frame);
+			}
 		});
 
 		assertEquals(1, publisher.closeCount());
@@ -764,7 +765,6 @@ class McpLocalizationReloadRuntimeTests {
 				.toolRateLimiter(context -> McpRateLimitDecision.allowed())
 				.corsAuthorizer(CorsAuthorizer.rejectAllInstance())
 				.allowedHosts(Set.of(LOOPBACK))
-				.maximumSubscriptionDuration(Duration.ofMillis(400))
 				.subscriptionAuthorizer((context, features) ->
 						McpSubscriptionAuthorization.Allowed.fromValidUntil(
 								Instant.now().plus(Duration.ofMinutes(5))));
@@ -810,12 +810,22 @@ class McpLocalizationReloadRuntimeTests {
 
 	private static SimulatorConfig simulatorConfig(List<McpEndpoint> endpoints,
 			McpLocalizer localizer) {
+		return simulatorConfig(endpoints, localizer, null);
+	}
+
+	private static SimulatorConfig expiringSubscriptionConfig(McpLocalizer localizer) {
+		return simulatorConfig(List.of(reloadEndpoint(true)), localizer, Duration.ofMillis(400));
+	}
+
+	private static SimulatorConfig simulatorConfig(List<McpEndpoint> endpoints,
+			McpLocalizer localizer, Duration maximumSubscriptionDuration) {
 		return SimulatorConfig.builder().configureMcpServer(builder -> {
 			builder.port(0);
 			builder.endpointRegistry(McpEndpointRegistry.fromEndpoints(endpoints))
 					.admissionController(
 							McpAdmissionController.acceptAllInstance());
 			configureServer(builder, localizer, Optional.empty());
+			builder.maximumSubscriptionDuration(maximumSubscriptionDuration);
 		})
 				.resourceMethodResolver(ResourceMethodResolver.fromMethods(Set.of()))
 				.lifecyclePolicy(TEST_LIFECYCLE_POLICY)

@@ -92,7 +92,7 @@ final class SokletFrameworkSetup {
 			if (this.config.getInstanceProvider() instanceof DefaultInstanceProvider)
 				this.config.getMcpServer().ifPresent(server -> server.getEndpointRegistry()
 						.getEndpoints().forEach(McpEndpoint::validateDefaultInstanceProvider));
-			warnAboutUnannotatedValueParameters(snapshot);
+			checkUnannotatedValueParameters(snapshot);
 			initializeMetrics();
 			this.resourceMethods.set(snapshot);
 			this.state.set(State.SUCCEEDED);
@@ -110,14 +110,13 @@ final class SokletFrameworkSetup {
 		}
 	}
 
-	private void warnAboutUnannotatedValueParameters(@NonNull Set<@NonNull ResourceMethod> snapshot) {
+	private void checkUnannotatedValueParameters(@NonNull Set<@NonNull ResourceMethod> snapshot) {
 		if (!(this.config.getResourceMethodParameterProvider() instanceof DefaultResourceMethodParameterProvider defaultProvider)
 				|| !(this.config.getInstanceProvider() instanceof DefaultInstanceProvider))
 			return;
 		Set<Method> warnedMethods = new HashSet<>();
 		for (ResourceMethod resourceMethod : snapshot)
-			if (warnedMethods.add(resourceMethod.getMethod()))
-				defaultProvider.warnAboutUnannotatedValueParameters(resourceMethod);
+			defaultProvider.checkUnannotatedValueParameters(resourceMethod, warnedMethods.add(resourceMethod.getMethod()));
 	}
 
 	@NonNull

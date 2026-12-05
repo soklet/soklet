@@ -7,18 +7,63 @@ The servlet and OpenTelemetry adapters have independent versions. Use
 for the session store handle, stable binding events, and error-response encoding fixes.
 Use `com.soklet:soklet-otel:2.1.0` for application span scopes and encoded
 finite response sizes from the 4.1 HTTP transport. The 2.0.0 adapters also
-work with core 4.1.0.
+work with core 4.1.0. When upgrading either Servlet adapter from 2.0.0, change
+a session store that retains `request.getSession()` to retain
+`((SokletHttpSession) request.getSession()).getSessionStoreHandle()`. Use that
+handle for idle sweeps and later request builders. A request view keeps its
+own access time and can make an active session appear idle. Pass the same
+servlet context instance or let the builder inherit it from the session.
+[Servlet session guide](https://www.soklet.com/docs/servlet-integration#http-session).
 
 ## Breaking Java API changes
 
 Recompile applications, libraries, and service providers that use these APIs. Old class files refer to the 4.0 JVM method descriptors and can fail at linkage even when the source ignores the return value.
 
-* **Value conversion.** Return a `ValueConversionResult<T>` from `ValueConverter.convert` and `AbstractValueConverter.performConversion`. Translate `Optional.of(value)` to `converted(value)`, deliberate absence to `empty()`, and recognized input errors to `invalid(reason)`. Use a description of the expected format or range that omits submitted values. Remove imports, `throws` declarations, and catches for `ValueConversionException`. Convert expected parser exceptions locally. Unexpected failures and null returns follow the server-error path. Registry lookup still returns an optional converter. The HTTP binder applies the existing required, optional and list rules to explicit empty results.
-* **In-memory task workers.** Switch on the result of `completeTask`, `failTask`, `cancelTask`, and `markTaskWorking`. `Applied` carries the updated task, `AlreadyTerminal` carries the winning task, and `NotFound` covers an unknown or expired ID. Remove catch blocks used to detect expiry or a lost race. Audit calls used as statements, since they still compile when their result is ignored. `requestTaskInput` has its own result for accepted or repeated rounds, pending responses, conflicting keys, terminal tasks, and absence. Use `McpTaskOrigin.checkCompletedResult` or `checkInputRequests` before storing worker-generated data.
-* **Protection-key removal.** Soklet removed `McpProtectionKeyInUseException`. Remove its imports and catch blocks. Switch on `McpProtectionKeyringManager.removeVerificationKey` and handle `REMOVED`, `ABSENT`, and `IN_USE`. Retry `IN_USE` after outstanding sealing reservations drain.
-* **Accepted SSE headers.** The built-in HTTP/1.1 server and simulator now return `Connection: close` on an accepted stream. Update assertions that expect `Connection: keep-alive`. Response postprocessing still runs. After transport decoration, the writer removes `Keep-Alive` and sets `Connection: close` because closing the socket delimits the body. Other `Connection` options besides `close` and `keep-alive` fail the accepted handshake.
+* **Value conversion.** Return a `ValueConversionResult<T>` from `ValueConverter.convert` and `AbstractValueConverter.performConversion`. Translate `Optional.of(value)` to `converted(value)`, deliberate absence to `empty()`, and recognized input errors to `invalid(reason)`. Use a description of the expected format or range that omits submitted values. Remove imports, `throws` declarations, and catches for `ValueConversionException`. Convert expected parser exceptions locally. Unexpected failures and null returns follow the server-error path. A `BadRequestException` thrown by a converter still returns 400 with the default `ThrowableHandler`, and the handler now receives that exception itself. In 4.0, a converter extending `AbstractValueConverter` (including `FromStringValueConverter`) had it replaced by Soklet's `Illegal…Exception` for the binding source, such as `IllegalQueryParameterException`, with a generic message and no cause. The default lifecycle observer prints the converter's exception with its message and cause chain, so keep submitted values out of the message and don't attach the parser exception as its cause. Registry lookup still returns an optional converter. The HTTP binder applies the existing required, optional and list rules to explicit empty results.
+* **In-memory task workers.** Switch on the result of `completeTask`, `failTask`, `cancelTask`, and `markTaskWorking`. `Applied` carries the updated task, `AlreadyTerminal` carries the winning task, and `NotFound` covers an unknown or expired ID. Remove catch blocks used to detect expiry or a lost race. Audit calls used as statements, since they still compile when their result is ignored. `requestTaskInput` has its own result for accepted or repeated rounds, pending responses, conflicting keys, terminal tasks, and absence. Both result types, and `McpTaskValidationResult.Reason`, may gain alternatives in 4.x, so keep a `default` branch when switching on them. Use `McpTaskOrigin.checkCompletedResult` or `checkInputRequests` before storing worker-generated data.
+* **Protection-key removal.** Replace each `removeVerificationKey` call with a switch on `tryRemoveVerificationKey`, as shown below. A bare `tryRemoveVerificationKey(...)` statement still compiles and silently keeps an in-use key. Remove imports and catches of `McpProtectionKeyInUseException`. A key reported as `IN_USE` is still installed. Only mark retirement complete after handling the result on every server that holds the key. Custom implementations and decorators of `McpProtectionKeyringManager` must rename their override to `tryRemoveVerificationKey` and return a `RemovalResult`; a class compiled against 4.0 throws `AbstractMethodError` when 4.1 code calls the new method.
+
+  ```java
+  switch (keyring.tryRemoveVerificationKey(oldKeyId)) {
+      case REMOVED, ABSENT -> recordRetirementOnThisServer(oldKeyId);
+      case IN_USE -> scheduleRetirementRetry(oldKeyId);
+  }
+  ```
+
+* **Grouped SSE broadcasts.** The two-function overloads of `broadcastEvent` and `broadcastComment` were removed. Recompile grouped callers after migrating their selectors and implement both `broadcastEventBy` and `broadcastCommentBy` in custom broadcasters. Old callers can throw `NoSuchMethodError`. An old broadcaster can throw `AbstractMethodError` when a new grouped method is invoked. [Grouped broadcast examples](#grouped-broadcasts).
+* **Accepted SSE headers.** The built-in HTTP/1.1 server and simulator now return `Connection: close` on an accepted stream. Update assertions that expect `Connection: keep-alive`. Response postprocessing still runs. After transport decoration, the writer removes `Keep-Alive` and sets `Connection: close` because closing the socket delimits the body. Other `Connection` options besides `close` and `keep-alive` fail the accepted handshake. So do a non-identity `Content-Encoding`, a blank one, or two `identity` values: these now give 500, where 4.0.0 wrote them with 200.
 * **SSE simulator.** `performSseRequest` can return `SseRequestResult.TerminatedDuringEstablishment` after accepting a handshake when replay overflows or shutdown prevents activation. Update switches and tests to inspect the accepted response and the termination reason. Application cancelation during establishment continues to return a closed `HandshakeAccepted`.
 * **MCP handler errors.** Tool, prompt, and resource handlers returning `McpOperationResult` can return `McpProtocolErrorResult.fromError(error)`. Interceptors can forward that exact result or return a method-compatible recovery. Narrowly typed handlers can continue to throw `McpJsonRpcException`. Review exhaustive switches on the operation result family.
+
+## Compiles unchanged, behaves differently
+
+- **Custom converters.** After changing the return type, a parser call such as `Integer.parseInt(input)` still compiles. In 4.0 a thrown parsing exception produced HTTP 400. In 4.1 an escaped converter failure produces HTTP 500, while an explicit `invalid(...)` or a thrown `BadRequestException` produces HTTP 400. A `BadRequestException` thrown from `performConversion` now reaches the throwable handler itself, so handler branches for `IllegalQueryParameterException` and its siblings no longer match it. A 4.0-compiled converter can throw `AbstractMethodError` on its first conversion. [Converter example](#migrating-a-custom-converter).
+- **Task workers.** Calls such as `completeTask(...)` and `requestTaskInput(...)` still compile as statements. Inspect their outcomes before acknowledging work or publishing an application notification.
+- **Unannotated optional parameters.** With the default providers, declare where an optional scalar, enum or JDK collection/map comes from, for example `@QueryParameter Optional<String> name`. Startup rejects a discovered handler with an ambiguous optional value. A dynamically resolved handler gets the same check before invocation. Application services support injection, and a custom provider retains control. An unannotated `Optional<MyService>` failed every request with 500 in 4.0.0 and is now injected.
+- **Decorators.** Forward `InstanceProvider.provide(Parameter, Type)` to preserve concrete inherited types, `ServerListener.getBoundAddress()` to expose the assigned port, and `MetricsCollector.didFinishFiniteHttpRequestHandling(...)` to preserve encoded response sizes. When code wraps an accepted SSE handshake, forward the original `Accepted`. If you must rebuild one, keep replay mode. With `init = a.getClientInitializer().orElse(null)`, call `b.replayInitializer(null, (ignored, u) -> init.initialize(u))` when `a.isReplayEnabled()`, and `b.clientInitializer(init)` otherwise. Passing the initializer to `clientInitializer` alone silently drops broadcasts published while history is read.
+- **Conditional requests.** For dynamic responses, `ConditionalRequests` now caps a future modification time at the server's current time. Until the clocks converge, an `If-Unmodified-Since` write that 4.0 allowed can get 412, and an `If-Modified-Since` request that got 304 can get 200. [Clock skew](#conditional-requests-and-clock-skew).
+- **HTTP headers.** Header map entry equality and key-set removal use the stored spelling. Use `getHeaderFields()` for case-insensitive comparisons and `headers.remove(name)` for case-insensitive removal in a mutable header copier.
+- **Routing.** A catch-all OPTIONS route now makes other methods on a matching path return 405 with `Allow: OPTIONS`. Check any application handler that previously supplied a custom 404 for those requests.
+- **Servlet sessions.** Storing a request’s session view still compiles. Use the store handle described above for expiration and reuse across requests.
+
+## Migrating a custom converter
+
+For a converter that previously returned `Optional.of(Integer.parseInt(input))`, catch the parser’s expected failure at the point where its meaning is known. Use the factories on `ValueConversionResult`.
+
+```java
+@Override
+public ValueConversionResult<Integer> performConversion(@Nullable String input) {
+    if (input == null)
+        return ValueConversionResult.empty();
+    try {
+        return ValueConversionResult.converted(Integer.parseInt(input));
+    } catch (NumberFormatException ignored) {
+        return ValueConversionResult.invalid("Expected a decimal integer.");
+    }
+}
+```
+
+For `Optional.ofNullable(value)`, return `value == null ? ValueConversionResult.empty() : ValueConversionResult.converted(value)`. Passing null to `converted` is a converter error. Keep submitted values out of rejection reasons. Parser exception messages can also contain the input. Soklet’s default logging suppresses those messages for unexpected conversion failures. Custom lifecycle observers receive a non-public wrapper exception whose cause is the parser exception. They can’t match it by class and should apply their own logging policy. soklet-otel records unexpected 500s as exception events whose stack trace includes cause messages; catch expected parser exceptions and return `invalid(...)`.
 
 ## Generic type tokens
 
@@ -49,6 +94,7 @@ Built-in registration requires annotated handlers to be public instance methods.
 A request for `/page?` now returns `Optional.of("")` from `getRawQuery()` and
 keeps the trailing `?` in `getRawPathAndQuery()`. A request for `/page` still
 returns `Optional.empty()`. Both have an empty decoded query-parameter map.
+`Utilities.extractRawQueryFromUrl("/page?")` likewise returns a present empty string. In either Servlet adapter, `getQueryString()` returns `""` for this request.
 If you only need to know whether there are parameters, use
 `request.getQueryParameters().isEmpty()`.
 
@@ -58,6 +104,12 @@ The default weak ETag now includes the subsecond portion of a file's modificatio
 time. Clients revalidating a 4.0 ETag receive the current representation once and
 can then revalidate using its new ETag. If a deployment assigns the same timestamp
 to different files of equal size, configure a content-hash or manifest-based ETag.
+
+A date-valued `If-Range` now yields the full representation by default. To support resumable downloads, issue a strong ETag or set `strongLastModified(true)` only if each version of that URL has a distinct whole-second timestamp.
+
+## Conditional requests and clock skew
+
+For dynamic responses, `ConditionalRequests` caps a future modification time at the server's current time. Until the server clock catches up, the emitted `Last-Modified` can advance on each request for unchanged content. A client sending the earlier date in a later second can receive a full GET with `If-Modified-Since` or a 412 on a write with `If-Unmodified-Since`. When storage clocks can run ahead, use a stable strong ETag with `If-Match` for writes and `If-None-Match` for cache revalidation.
 
 ## Grouped broadcasts
 
@@ -141,6 +193,8 @@ A native `EventSource` receiving a 503 enters `CLOSED`. If retrying is appropria
 Use `SseHandshakeResult.Accepted.builder().replayInitializer(cursor, (after, client) -> ...)` to join the broadcaster before reading durable history. The callback receives the application's starting cursor and queues history through the unicaster. Matching broadcasts arriving during the read follow those replay frames. Both share the connection queue capacity. Overflow closes the stream with `BACKPRESSURE` and `SseReplayOverflowException`. The simulator returns `SseRequestResult.TerminatedDuringEstablishment`. Its `getStreamTermination()` carries the overflow cause.
 
 Persist before publishing, use stable IDs for overlapping history and broadcasts, and resume from the last applied cursor or fetch a fresh snapshot when the backlog exceeds capacity. Save a snapshot's stream position with its state and skip every buffered update covered by that position, even if the client has never seen that update's ID separately. The existing `clientInitializer` continues to join its broadcaster after initialization.
+
+An accepted stream that overflows before writing any events can leave a native `EventSource` retrying the same cursor. Limit the history read and leave room for concurrent broadcasts. A second overflow can also discard an in-stream `resync` signal. After repeated transient disconnects at the same committed cursor, close the source, wait for pending writes, and fetch an authorized snapshot over HTTP. After committing it, acknowledge the reset ID returned for the original cursor, even if the snapshot has the same cursor. Scope the acknowledgement to the viewer and subscription, and clear only the matching reset so retries preserve newer resets. Reopen from the latest committed cursor. [Bounded replay and snapshot recovery example](https://www.soklet.com/docs/server-sent-events#client-initialization)
 
 A native `EventSource` advances its reconnect ID on receipt, even while an asynchronous write is pending. Serialize updates and commit each update with its cursor. If a write fails, close the source and skip later queued updates. After outstanding work settles, open a fresh source with the committed cursor in the endpoint's query parameter so the failed update is replayed. [Client recovery example](https://www.soklet.com/docs/server-sent-events#recovering-from-a-failed-client-update)
 

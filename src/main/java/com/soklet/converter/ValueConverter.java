@@ -41,6 +41,11 @@ import java.lang.reflect.Type;
 public interface ValueConverter<F, T> {
 	/**
 	 * Converts {@code from} to an instance of {@code T}.
+	 * <p>
+	 * During request binding, a {@link com.soklet.exception.BadRequestException} thrown here reaches the response
+	 * marshaler's throwable handler unchanged, and the default handler returns HTTP 400. With the default handler, any
+	 * other exception returns HTTP 500. The default lifecycle observer prints a {@code BadRequestException}'s message
+	 * and cause chain, so keep submitted values out of the message and don't attach the parser exception as its cause.
 	 *
 	 * @param from the value from which to convert. May be {@code null}
 	 * @return the converted value, an intentional empty result, or a rejection describing the expected format.

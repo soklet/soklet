@@ -1,0 +1,102 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SSE replay recovery test</title>
+<script type="module">
+  const connect = cursor => new EventSource('http://127.0.0.1:SSE_PORT/events?after=' + cursor, {withCredentials: true});
+  const commit = state => localStorage.setItem('checkpoint', JSON.stringify(state));
+  const checkpoint = () => JSON.parse(localStorage.getItem('checkpoint'));
+
+  async function waitForRecovery(start) {
+    const source = connect(start);
+    try {
+      return await new Promise((resolve, reject) => {
+        let previousStalledCursor;
+        source.onerror = () => {
+          if (source.readyState === EventSource.CLOSED) return resolve('stop');
+          const cursor = checkpoint().cursor;
+          if (previousStalledCursor === cursor) return resolve('disconnects');
+          previousStalledCursor = cursor; // Allow the browser's first automatic reconnect.
+        };
+        source.addEventListener('resync', () => resolve('resync'));
+        const unexpected = event => reject(new Error('Unexpected ' + event.type + ' before recovery'));
+        source.onmessage = unexpected;
+        source.addEventListener('snapshot', unexpected);
+        source.addEventListener('ready', unexpected);
+      });
+    } finally {
+      source.close();
+    }
+  }
+
+  async function fetchWithRetry(url, options) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const response = await fetch(url, options);
+      if (response.ok) return response;
+      if (response.status !== 503) throw new Error(url + ' returned HTTP ' + response.status);
+      await new Promise(resolve => setTimeout(resolve, (50 + Math.random() * 50) * 2 ** attempt));
+    }
+    throw new Error('Persistent HTTP 503 for ' + url);
+  }
+
+  async function recover(after, expectedCursor) {
+    const response = await fetchWithRetry('/snapshot?after=' + after, {cache: 'no-store'});
+    const snapshot = await response.json();
+    if (snapshot.cursor !== expectedCursor || snapshot.state !== 'update-' + expectedCursor ||
+        !Number.isInteger(snapshot.resetId) || snapshot.resetId <= 0)
+      throw new Error('Wrong snapshot ' + JSON.stringify(snapshot));
+    commit(snapshot);
+    const saved = checkpoint();
+    const url = '/acknowledge?after=' + after + '&resetId=' + saved.resetId;
+    if ((await fetch(url, {method: 'POST', credentials: 'omit'})).status !== 403)
+      throw new Error('Reset acknowledgement accepted without viewer credentials');
+    await fetchWithRetry(url, {method: 'POST'});
+    return saved.resetId;
+  }
+
+  async function receiveNextUpdate(cursor) {
+    const source = connect(cursor);
+    try {
+      return await new Promise((resolve, reject) => {
+        source.onerror = () => reject(new Error('Resumed stream disconnected'));
+        source.addEventListener('resync', () => reject(new Error('Unexpected resync after snapshot')));
+        source.addEventListener('snapshot', () => reject(new Error('Unexpected snapshot after recovery')));
+        source.addEventListener('ready', async event => {
+          try {
+            if (event.data !== String(cursor)) throw new Error('Stream resumed at wrong cursor');
+            if (!(await fetch('/publish', {method: 'POST'})).ok) throw new Error('Publish failed');
+          } catch (error) { reject(error); }
+        });
+        source.onmessage = resolve;
+      });
+    } finally {
+      source.close();
+    }
+  }
+
+  async function run() {
+    const start = Number('START_CURSOR');
+    commit({cursor: start, state: 'update-' + start});
+    if ((await fetch('/snapshot?after=' + start, {credentials: 'omit'})).status !== 403)
+      throw new Error('Snapshot was accessible without viewer credentials');
+    const recovery = await waitForRecovery(checkpoint().cursor);
+    if (recovery === 'stop') throw new Error('Old stream stopped before recovery');
+    const expectedCursor = start === 4 ? start : recovery === 'resync' ? 6 : 8;
+    const firstReset = await recover(start, expectedCursor);
+    if (start === 4) {
+      if (await waitForRecovery(checkpoint().cursor) !== 'resync')
+        throw new Error('Retrying an old acknowledgement lost the newer reset');
+      const nextReset = await recover(start, expectedCursor);
+      if (firstReset === nextReset) throw new Error('Reset ID was reused');
+    }
+    const event = await receiveNextUpdate(checkpoint().cursor);
+    const next = expectedCursor + 1;
+    if (event.lastEventId !== String(next) || event.data !== 'update-' + next)
+      throw new Error('Wrong live update');
+    commit({cursor: next, state: event.data});
+    if (await waitForRecovery('stopped') !== 'stop') throw new Error('Terminal stream retried');
+    return 'PASS after ' + recovery;
+  }
+
+  const result = await run().catch(error => String(error));
+  await fetch('/result', {method: 'POST', body: result});
+</script>

@@ -648,8 +648,10 @@ public interface LifecycleObserver {
 	 * Called after an SSE connection is established.
 	 * <p>
 	 * If client initialization fails after the accepted response has been written, the built-in SSE server
-	 * invokes this callback immediately before the paired termination callbacks. Such a connection never
-	 * becomes available to a broadcaster. The termination retains its elected reason and cause.
+	 * invokes this callback immediately before the paired termination callbacks. The termination retains its
+	 * elected reason and cause. A replaying connection joins its broadcaster before initialization, so
+	 * broadcasts can select it and report drops before this callback. An ordinary initializer runs before
+	 * the connection joins its broadcaster.
 	 */
 	default void didEstablishSseConnection(@NonNull SseConnection sseConnection) {
 		// No-op by default
@@ -777,7 +779,13 @@ public interface LifecycleObserver {
 	 * The worker prints routine executor shedding, request
 	 * interruption and socket close/timeout conditions as single lines without
 	 * rendering stacks; the line retains a sanitized failure message capped at 512 characters.
-	 * Unexpected failures and nested diagnostics retain their stack diagnostics.
+	 * For an unexpected exception from a request value converter, the default logger prints the parameter,
+	 * converter class, and exception type. Parser exception messages can contain submitted values.
+	 * The logged Throwable is a non-public wrapper whose cause is the converter's exception, so custom observers can't
+	 * match it by class; observers that render cause chains also render the parser's message.
+	 * A {@link com.soklet.exception.BadRequestException} thrown by a converter is not treated as unexpected:
+	 * it is printed unchanged, with its message and cause chain.
+	 * Other unexpected failures and nested diagnostics retain their stack diagnostics.
 	 * Custom observers still receive the original event and Throwable.
 	 */
 	default void didReceiveLogEvent(@NonNull LogEvent logEvent) {
@@ -787,9 +795,7 @@ public interface LifecycleObserver {
 	/**
 	 * Acquires a threadsafe {@link LifecycleObserver} instance with sensible defaults.
 	 * This instance queues log events for asynchronous, best-effort stderr delivery
-	 * as described by {@link #didReceiveLogEvent(LogEvent)}, with full attached Throwable
-	 * stacks for unexpected failures and terse lines for routine interruption,
-	 * socket close/timeout and known executor-shedding conditions. {@link SokletConfig} selects it when no lifecycle-observer
+	 * as described by {@link #didReceiveLogEvent(LogEvent)}. {@link SokletConfig} selects it when no lifecycle-observer
 	 * configuration is supplied. Configuring custom observers replaces that
 	 * default; include this instance explicitly to retain stderr logging.
 	 *

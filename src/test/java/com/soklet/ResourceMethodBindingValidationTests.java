@@ -136,7 +136,9 @@ public class ResourceMethodBindingValidationTests {
 					assertEquals("/items/42", body(simulator.performHttpRequest(Request.fromPath(HttpMethod.GET, "/items/42")))));
 			var strings = config(loader.loadClass("GenericRoutes$Strings"));
 			var failure = assertThrows(SokletStartupException.class, () -> Soklet.run(strings, () -> {}));
-			assertTrue(failure.getCause().getMessage().contains("no placeholder matching its @PathParameter binding"));
+			String diagnostic = failure.getCause().getMessage();
+			assertTrue(diagnostic.contains("/items/{id}"), diagnostic);
+			assertTrue(diagnostic.contains("@PathParameter binding 'value'"), diagnostic);
 		}
 	}
 

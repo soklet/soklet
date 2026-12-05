@@ -85,7 +85,8 @@ final class DefaultInstanceProvider implements InstanceProvider {
 	private static <T> Constructor<T> constructorFor(@NonNull Class<T> instanceClass) {
 		requireNonNull(instanceClass);
 		if (instanceClass.isInterface() || Modifier.isAbstract(instanceClass.getModifiers()))
-			throw new IllegalArgumentException(format("The default InstanceProvider requires a concrete class for %s; configure a custom InstanceProvider", instanceClass.getName()));
+			throw new IllegalArgumentException(format("The default InstanceProvider requires a concrete class for %s. If a concrete subclass inherits its resource methods, "
+					+ "register that subclass with ResourceMethodResolver.fromClasses(...); otherwise configure a custom InstanceProvider", instanceClass.getName()));
 		try {
 			Constructor<T> constructor = instanceClass.getDeclaredConstructor();
 			if (!constructor.canAccess(null))

@@ -16,6 +16,9 @@
 
 package com.soklet;
 
+import com.soklet.converter.FromStringValueConverter;
+import com.soklet.converter.ValueConversionResult;
+import com.soklet.converter.ValueConverterRegistry;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -30,11 +33,52 @@ import java.net.SocketTimeoutException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** Verifies logging ownership independently of other observation callbacks. */
 @ResourceLock("java.lang.System.err")
 class LifecycleObserverLoggingTests {
+
+	@Test
+	void defaultLoggerOmitsSubmittedValuesFromUnexpectedParserErrors() {
+		String secret = "private-number-input-34ac";
+		var converter = new FromStringValueConverter<Integer>() {
+			@Override public ValueConversionResult<Integer> performConversion(String value) {
+				return ValueConversionResult.converted(Integer.parseInt(value));
+			}
+		};
+		List<LogEvent> events = new ArrayList<>();
+		var config = SimulatorConfig.builder().httpServer()
+				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(
+						RequestParameterFailureDiagnosticsTests.FailureResource.class)))
+				.valueConverterRegistry(ValueConverterRegistry.fromDefaultsSupplementedBy(Set.of(converter)))
+				.lifecycleObservers(List.of(LifecycleObserver.defaultInstance(), new LifecycleObserver() {
+					@Override public void didReceiveLogEvent(LogEvent event) {
+						if (event.getLogEventType() == LogEventType.REQUEST_PROCESSING_FAILED) events.add(event);
+					}
+				})).build();
+		List<Request> requests = List.of(Request.withPath(HttpMethod.GET, "/binding-failure/path/" + secret).build(),
+				Request.withRawUrl(HttpMethod.GET, "/binding-failure/list?value=2&value=" + secret).build(),
+				Request.withPath(HttpMethod.POST, "/binding-failure/body").body(secret.getBytes(StandardCharsets.UTF_8)).build(),
+				Request.withPath(HttpMethod.POST, "/binding-failure/multipart")
+						.headers(Map.of("Content-Type", List.of("multipart/form-data; boundary=example")))
+						.body(("--example\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\n" + secret
+								+ "\r\n--example--\r\n").getBytes(StandardCharsets.UTF_8)).build());
+		String output = captureStandardError(() -> SokletSimulator.run(config, simulator -> {
+			for (Request request : requests)
+				Assertions.assertEquals(500, simulator.performHttpRequest(request).getMarshaledResponse().getStatusCode());
+		}));
+		Assertions.assertFalse(output.contains(secret), output);
+		Assertions.assertEquals(requests.size(), output.lines().filter(line -> line.contains(NumberFormatException.class.getName())).count(), output);
+		Assertions.assertEquals(requests.size(), events.size());
+		for (LogEvent event : events) {
+			Throwable cause = event.getThrowable().orElseThrow().getCause();
+			Assertions.assertInstanceOf(NumberFormatException.class, cause);
+			Assertions.assertTrue(cause.getMessage().contains(secret));
+		}
+	}
 
 	@Test
 	void routineFrameworkConditionsDoNotRenderStackTraces() {

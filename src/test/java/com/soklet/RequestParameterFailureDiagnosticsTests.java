@@ -17,6 +17,7 @@
 package com.soklet;
 
 import com.soklet.annotation.GET;
+import com.soklet.annotation.Multipart;
 import com.soklet.annotation.POST;
 import com.soklet.annotation.PathParameter;
 import com.soklet.annotation.RequestBody;
@@ -25,6 +26,7 @@ import com.soklet.converter.FromStringValueConverter;
 import com.soklet.converter.ValueConversionResult;
 import com.soklet.converter.ValueConverter;
 import com.soklet.converter.ValueConverterRegistry;
+import com.soklet.exception.BadRequestException;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Assertions;
@@ -33,6 +35,7 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -147,6 +150,55 @@ final class RequestParameterFailureDiagnosticsTests {
 		}
 	}
 
+	@Test
+	void converterBadRequestExceptionsKeepHttp400AndReachTheThrowableHandlerUnchanged() {
+		ZipCodeRejected rejection = new ZipCodeRejected("Expected a five-digit ZIP code.");
+		var converter = new FromStringValueConverter<Integer>() {
+			@Override
+			public ValueConversionResult<Integer> performConversion(String from) {
+				if (from == null)
+					return ValueConversionResult.empty();
+				throw rejection;
+			}
+		};
+		// One request per converter call site: scalar and list values, path, request body and multipart field.
+		List<Request> requests = List.of(
+				Request.withRawUrl(HttpMethod.GET, "/binding-failure/scalar?value=12").build(),
+				Request.withRawUrl(HttpMethod.GET, "/binding-failure/list?value=12").build(),
+				Request.withPath(HttpMethod.GET, "/binding-failure/path/12").build(),
+				Request.withPath(HttpMethod.POST, "/binding-failure/body")
+						.body("12".getBytes(StandardCharsets.UTF_8)).build(),
+				Request.withPath(HttpMethod.POST, "/binding-failure/multipart")
+						.headers(Map.of("Content-Type", List.of("multipart/form-data; boundary=example")))
+						.body("--example\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\n12\r\n--example--\r\n"
+								.getBytes(StandardCharsets.UTF_8)).build());
+		List<Throwable> handled = new CopyOnWriteArrayList<>();
+		ResponseMarshaler recordingMarshaler = ResponseMarshaler.builder()
+				.throwableHandler((request, throwable, resourceMethod) -> {
+					handled.add(throwable);
+					return MarshaledResponse.fromStatusCode(throwable instanceof BadRequestException ? 400 : 500);
+				}).build();
+
+		for (ResponseMarshaler responseMarshaler : List.of(ResponseMarshaler.defaultInstance(), recordingMarshaler)) {
+			var config = SimulatorConfig.builder().httpServer()
+					.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(FailureResource.class)))
+					.valueConverterRegistry(ValueConverterRegistry.fromDefaultsSupplementedBy(Set.of(converter)))
+					.responseMarshaler(responseMarshaler)
+					.lifecycleObserver(new LifecycleObserver() {
+						@Override public void didReceiveLogEvent(@NonNull LogEvent event) {}
+					}).build();
+			SokletSimulator.run(config, simulator -> {
+				for (Request request : requests)
+					Assertions.assertEquals(400, simulator.performHttpRequest(request).getMarshaledResponse().getStatusCode(),
+							() -> request.getHttpMethod() + " " + request.getPath());
+			});
+		}
+
+		Assertions.assertEquals(requests.size(), handled.size(), handled::toString);
+		for (Throwable throwable : handled)
+			Assertions.assertSame(rejection, throwable);
+	}
+
 	private static void assertGenericServerError(@NonNull HttpRequestResult result,
 			@NonNull String secret) {
 		String body = new String(result.getMarshaledResponse().bodyBytesOrEmpty(),
@@ -159,12 +211,28 @@ final class RequestParameterFailureDiagnosticsTests {
 		@GET("/binding-failure/list")
 		public String list(@QueryParameter(name = "value") List<Integer> values) { return values.toString(); }
 
+		@GET("/binding-failure/scalar")
+		public void scalar(@QueryParameter(name = "value") Integer value) {
+		}
+
 		@GET("/binding-failure/path/{value}")
 		public void path(@PathParameter Integer value) {
 		}
 
+		@POST("/binding-failure/multipart")
+		public void multipart(@Multipart(name = "value") Integer value) {
+		}
+
 		@POST("/binding-failure/body")
 		public void body(@RequestBody Integer value) {
+		}
+	}
+
+	private static final class ZipCodeRejected extends BadRequestException {
+		private static final long serialVersionUID = 1L;
+
+		private ZipCodeRejected(@NonNull String message) {
+			super(message);
 		}
 	}
 

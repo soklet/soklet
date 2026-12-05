@@ -610,9 +610,9 @@ public class McpResourceProtocolTests {
 
 	@Test
 	public void ipv6AddressVariablesPreserveTheirWireSpelling() {
-		Assertions.assertEquals(Map.of("network", "Ab12", "node", "Cd", "port", "443"),
-				McpLevelOneUriTemplate.parse("http://[{network}::AB{node}]:{port}/resource")
-						.match("http://[Ab12::abCd]:443/resource").orElseThrow());
+		Assertions.assertEquals(Map.of("scheme", "http", "network", "Ab12", "node", "Cd", "port", "443"),
+				McpLevelOneUriTemplate.parse("{scheme}://[{network}::AB{node}]:{port}/resource")
+						.match("HTTP://[Ab12::abCd]:443/resource").orElseThrow());
 		Assertions.assertEquals(Map.of("octet", "42"),
 				McpLevelOneUriTemplate.parse("http://[::FFFF:192.0.2.{octet}]/resource")
 						.match("http://[::ffff:192.0.2.42]/resource").orElseThrow());
@@ -621,10 +621,83 @@ public class McpResourceProtocolTests {
 	}
 
 	@Test
-	public void schemeAndHostVariablesPreserveTheirWireSpelling() {
-		McpLevelOneUriTemplate template = McpLevelOneUriTemplate.parse("http{suffix}://{tenant}.Example.COM/{id}");
-		Assertions.assertEquals(Map.of("suffix", "S", "tenant", "AcMe", "id", "Case/One"),
-				template.match("HTTPS://AcMe.example.com/Case%2fOne").orElseThrow());
+	public void schemeAndDnsHostVariablesUseCanonicalCase() {
+		McpLevelOneUriTemplate template = McpLevelOneUriTemplate.parse("http{suffix}://{user}@{tenant}.Example.COM/{id}{?q}");
+		Map<String, String> expected = Map.of("suffix", "s", "user", "User", "tenant", "acme",
+				"id", "Case/One", "q", "Blue");
+		Assertions.assertEquals(expected, template.match("HTTPS://User@AcMe.example.com/Case%2fOne?q=Blue").orElseThrow());
+		Assertions.assertEquals(expected, template.match("https://User@acme.example.com/Case%2FOne?q=Blue").orElseThrow());
+	}
+
+	@Test
+	public void reservedExpansionBeginsInTheConcreteResourcePath() {
+		McpLevelOneUriTemplate rootless = McpLevelOneUriTemplate.parse("archive:{+path}");
+		McpLevelOneUriTemplate absolute = McpLevelOneUriTemplate.parse("archive:/{+path}");
+		McpLevelOneUriTemplate localTree = McpLevelOneUriTemplate.parse("archive:///{+path}");
+		McpLevelOneUriTemplate namedTree = McpLevelOneUriTemplate.parse("archive://{library}/{+path}");
+
+		Assertions.assertEquals(Map.of("path", "docs/index?rev=1#top"),
+				rootless.match("archive:docs/index?rev=1#top").orElseThrow());
+		Assertions.assertEquals(Map.of("path", "/docs/index"), rootless.match("archive:/docs/index").orElseThrow());
+		Assertions.assertEquals(Map.of("path", "docs/index"), absolute.match("archive:/docs/index").orElseThrow());
+		Assertions.assertEquals(Map.of("path", "docs/index"), localTree.match("archive:///docs/index").orElseThrow());
+		Assertions.assertEquals(Map.of("library", "main", "path", "docs/index?rev=1#top"),
+				namedTree.match("archive://main/docs/index?rev=1#top").orElseThrow());
+		for (McpLevelOneUriTemplate template : List.of(rootless, absolute)) {
+			Assertions.assertTrue(template.match("archive://main/docs/index").isEmpty());
+			Assertions.assertTrue(template.match("archive:///docs/index").isEmpty());
+			for (McpLevelOneUriTemplate withAuthority : List.of(localTree, namedTree)) {
+				Assertions.assertFalse(template.potentiallyOverlaps(withAuthority));
+				Assertions.assertFalse(withAuthority.potentiallyOverlaps(template));
+			}
+		}
+		Assertions.assertTrue(rootless.potentiallyOverlaps(absolute));
+	}
+
+	@Test
+	public void emptySimpleExpansionsCanExposeAnAuthorityDelimiter() {
+		McpLevelOneUriTemplate mixed = McpLevelOneUriTemplate.parse("archive:{segment}//{+path}");
+		McpLevelOneUriTemplate localTree = McpLevelOneUriTemplate.parse("archive:///{+entry}");
+		McpLevelOneUriTemplate rootless = McpLevelOneUriTemplate.parse("archive:{+entry}");
+		Assertions.assertEquals(Map.of("segment", "", "path", "/docs"),
+				mixed.match("archive:///docs").orElseThrow());
+		Assertions.assertTrue(localTree.match("archive:///docs").isPresent());
+		Assertions.assertTrue(mixed.potentiallyOverlaps(localTree));
+		Assertions.assertEquals(Map.of("segment", "catalog", "path", "docs"),
+				mixed.match("archive:catalog//docs").orElseThrow());
+		Assertions.assertTrue(rootless.match("archive:catalog//docs").isPresent());
+		Assertions.assertTrue(mixed.potentiallyOverlaps(rootless));
+		McpLevelOneUriTemplate namedTree = McpLevelOneUriTemplate.parse("archive://main/{+entry}");
+		McpLevelOneUriTemplate splitSlashes = McpLevelOneUriTemplate.parse("archive:/{section}/{+path}");
+		for (McpLevelOneUriTemplate optional : List.of(mixed, splitSlashes)) {
+			Assertions.assertFalse(optional.potentiallyOverlaps(namedTree));
+			Assertions.assertFalse(namedTree.potentiallyOverlaps(optional));
+			Assertions.assertTrue(optional.potentiallyOverlaps(localTree));
+		}
+		McpLevelOneUriTemplate sharedSegment = McpLevelOneUriTemplate.parse("archive:{part}//main/{+entry}");
+		Assertions.assertTrue(sharedSegment.match("archive:catalog//main/docs").isPresent());
+		Assertions.assertTrue(mixed.match("archive:catalog//main/docs").isPresent());
+		Assertions.assertTrue(sharedSegment.potentiallyOverlaps(mixed));
+	}
+
+	@Test
+	public void reservedCaptureCanStartAtTheEndOfAnAuthority() {
+		McpLevelOneUriTemplate mixed = McpLevelOneUriTemplate.parse("archive:{segment}//main{+path}");
+		for (Map.Entry<String, String> example : Map.of(
+				"archive://main{?q}", "", "archive://main?q={value}", "?q=blue",
+				"archive://main#{value}", "#top", "archive://main/{+entry}", "/src;v=2/@user").entrySet()) {
+			String uri = "archive://main" + example.getValue();
+			McpLevelOneUriTemplate other = McpLevelOneUriTemplate.parse(example.getKey());
+			Assertions.assertEquals(Map.of("segment", "", "path", example.getValue()), mixed.match(uri).orElseThrow());
+			Assertions.assertTrue(other.match(uri).isPresent(), uri);
+			Assertions.assertTrue(other.potentiallyOverlaps(mixed), example.getKey());
+			Assertions.assertTrue(mixed.potentiallyOverlaps(other), example.getKey());
+		}
+		for (String differentHost : List.of("archive://mainland/{+entry}", "archive://main%2Ftree/{+entry}")) {
+			McpLevelOneUriTemplate other = McpLevelOneUriTemplate.parse(differentHost);
+			Assertions.assertFalse(other.potentiallyOverlaps(mixed), differentHost);
+			Assertions.assertFalse(mixed.potentiallyOverlaps(other), differentHost);
+		}
 	}
 
 	@Test

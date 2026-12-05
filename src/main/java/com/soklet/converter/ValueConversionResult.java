@@ -27,6 +27,7 @@ import static java.util.Objects.requireNonNull;
  * The outcome of converting an input value. Callers can distinguish a converted
  * value, an intentionally empty result, and input outside the converter's domain.
  * The result is immutable. A converted value retains its own thread-safety contract.
+ * This is a closed domain; exhaustive switches are supported, and any new alternative requires an explicit reviewed contract amendment.
  *
  * @param <T> the target value type
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
