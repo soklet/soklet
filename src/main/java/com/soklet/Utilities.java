@@ -443,6 +443,10 @@ public final class Utilities {
 		if (s.isEmpty())
 			return "";
 
+		// Without escapes, decoding only checks surrogate pairing and copies the input.
+		if (s.indexOf('%') < 0 && !containsUnpairedSurrogate(s))
+			return decodedValueRequired ? s : "";
+
 		StringBuilder sb = decodedValueRequired ? new StringBuilder(s.length()) : null;
 		ByteArrayOutputStream bytes = new ByteArrayOutputStream();
 
@@ -791,6 +795,11 @@ public final class Utilities {
 			pathEnd = Math.min(pathEnd, fragmentStart);
 		url = url.substring(0, pathEnd);
 
+		// An origin-form target is already its raw path: parseUrl keeps every leading slash in the
+		// URI path, and when URI rejects the target, the fallback below uses it unchanged too.
+		if (url.startsWith("/"))
+			return performDecoding ? decodeAndNormalizePath(url) : url;
+
 		// Parse with java.net.URI to isolate raw path; then percent-decode only the path
 		try {
 			URI uri = parseUrl(url);
@@ -803,20 +812,7 @@ public final class Utilities {
 			if (!performDecoding)
 				return rawPath;
 
-			String decodedPath = percentDecode(rawPath, StandardCharsets.UTF_8);
-
-			// Sanitize path traversal (e.g. /a/../b -> /b)
-			decodedPath = removeDotSegments(decodedPath);
-
-			// Normalize trailing slashes like normalizedPathForUrl currently does
-			if (!decodedPath.startsWith("/"))
-				decodedPath = "/" + decodedPath;
-
-			if (!"/".equals(decodedPath))
-				while (decodedPath.endsWith("/"))
-					decodedPath = decodedPath.substring(0, decodedPath.length() - 1);
-
-			return decodedPath;
+			return decodeAndNormalizePath(rawPath);
 		} catch (URISyntaxException e) {
 			// If it's not an absolute URL, treat the whole string as a path and percent-decode
 			String path = url;
@@ -831,19 +827,7 @@ public final class Utilities {
 			if (!performDecoding)
 				return path;
 
-			String decodedPath = percentDecode(path, StandardCharsets.UTF_8);
-
-			// Sanitize path traversal (e.g. /a/../b -> /b)
-			decodedPath = removeDotSegments(decodedPath);
-
-			if (!decodedPath.startsWith("/"))
-				decodedPath = "/" + decodedPath;
-
-			if (!"/".equals(decodedPath))
-				while (decodedPath.endsWith("/"))
-					decodedPath = decodedPath.substring(0, decodedPath.length() - 1);
-
-			return decodedPath;
+			return decodeAndNormalizePath(path);
 		}
 	}
 
@@ -854,6 +838,24 @@ public final class Utilities {
 		// An HTTP origin-form target may start with multiple slashes. Supply an authority
 		// so URI keeps all of those components in the path instead of consuming the first as a host.
 		return new URI(url.startsWith("/") ? "http://soklet.invalid" + url : url);
+	}
+
+	@NonNull
+	private static String decodeAndNormalizePath(@NonNull String rawPath) {
+		String decodedPath = percentDecode(rawPath, StandardCharsets.UTF_8);
+
+		// Sanitize path traversal (e.g. /a/../b -> /b)
+		decodedPath = removeDotSegments(decodedPath);
+
+		// Normalize trailing slashes like normalizedPathForUrl currently does
+		if (!decodedPath.startsWith("/"))
+			decodedPath = "/" + decodedPath;
+
+		if (!"/".equals(decodedPath))
+			while (decodedPath.endsWith("/"))
+				decodedPath = decodedPath.substring(0, decodedPath.length() - 1);
+
+		return decodedPath;
 	}
 
 	/**
@@ -2187,6 +2189,9 @@ public final class Utilities {
 		}
 
 		// Percent-encoded control sequence checks
+		if (value.indexOf('%') < 0)
+			return;
+
 		Matcher m = HEADER_PERCENT_ENCODING_PATTERN.matcher(value);
 
 		while (m.find()) {
@@ -2653,9 +2658,44 @@ public final class Utilities {
 		return Optional.of(new HostPort(input, null));
 	}
 
+	// Is path "/" or "/" followed by nonempty segments other than "." and ".."? Then removeDotSegments
+	// would return it unchanged: no segment is dropped or popped, and there is no "//" or trailing '/'.
+	private static boolean hasOnlyPlainSegments(@NonNull String path) {
+		int length = path.length();
+
+		if (length == 0 || path.charAt(0) != '/')
+			return false;
+
+		if (length == 1)
+			return true;
+
+		int segmentStart = 1;
+
+		for (int i = 1; i <= length; i++) {
+			if (i < length && path.charAt(i) != '/')
+				continue;
+
+			int segmentLength = i - segmentStart;
+
+			if (segmentLength == 0)
+				return false;
+
+			if (path.charAt(segmentStart) == '.'
+					&& (segmentLength == 1 || (segmentLength == 2 && path.charAt(segmentStart + 1) == '.')))
+				return false;
+
+			segmentStart = i + 1;
+		}
+
+		return true;
+	}
+
 	@NonNull
 	private static String removeDotSegments(@NonNull String path) {
 		requireNonNull(path);
+
+		if (hasOnlyPlainSegments(path))
+			return path;
 
 		Deque<String> stack = new ArrayDeque<>();
 

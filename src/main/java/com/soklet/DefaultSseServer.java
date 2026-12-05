@@ -665,11 +665,11 @@ final class DefaultSseServer implements SseServer {
 
 			if (commentTypeSnapshot == null) {
 				safelyCollectMetrics(
-						format("An exception occurred while invoking %s::didBroadcastSseEvent", MetricsCollector.class.getSimpleName()),
+						"An exception occurred while invoking MetricsCollector::didBroadcastSseEvent",
 						(metricsCollector) -> metricsCollector.didBroadcastSseEvent(route, attempted, enqueued, dropped));
 			} else {
 				safelyCollectMetrics(
-						format("An exception occurred while invoking %s::didBroadcastSseComment", MetricsCollector.class.getSimpleName()),
+						"An exception occurred while invoking MetricsCollector::didBroadcastSseComment",
 						(metricsCollector) -> metricsCollector.didBroadcastSseComment(route, commentTypeSnapshot, attempted, enqueued, dropped));
 			}
 		}
@@ -689,7 +689,7 @@ final class DefaultSseServer implements SseServer {
 			Integer queueDepthSnapshot = queueDepth;
 
 			safelyCollectMetrics(
-					format("An exception occurred while invoking %s::didDropSseEvent", MetricsCollector.class.getSimpleName()),
+					"An exception occurred while invoking MetricsCollector::didDropSseEvent",
 					(metricsCollector) -> metricsCollector.didDropSseEvent(
 							connectionSnapshot,
 							sseEvent,
@@ -713,7 +713,7 @@ final class DefaultSseServer implements SseServer {
 			Integer queueDepthSnapshot = queueDepth;
 
 			safelyCollectMetrics(
-					format("An exception occurred while invoking %s::didDropSseComment", MetricsCollector.class.getSimpleName()),
+					"An exception occurred while invoking MetricsCollector::didDropSseComment",
 					(metricsCollector) -> metricsCollector.didDropSseComment(
 							connectionSnapshot,
 							sseComment,
@@ -2461,56 +2461,70 @@ final class DefaultSseServer implements SseServer {
 			if (t instanceof InterruptedException)
 				Thread.currentThread().interrupt();
 		} finally {
-			synchronized (handshakeContext.handlerThreadLock) {
-				handshakeContext.handlerThreadRef.compareAndSet(Thread.currentThread(), null);
-			}
-			if (!applicationPhaseQueued) {
-				cancelTimeout(handshakeContext.handshakeTimeoutFutureRef.getAndSet(null));
-
-				if (!connectionProcessingStarted) {
-					DefaultSseConnection connection = pendingConnection.get();
-					if (connection != null) {
-						connection.lifecycle.terminate(isStopping()
-								? StreamTerminationReason.SERVER_STOPPING : StreamTerminationReason.INTERNAL_ERROR, null);
-						if (acceptedResponseWritten.get()) {
-							notifyDidEstablishSseConnection(connection);
-							terminateConnection(connection, clientSocketChannelRegistration, channelLock, null);
-							clientSocketChannelRegistration = null;
-						}
-					}
-					// If a connection was registered but not handed off, unregister and release it.
-					if (clientSocketChannelRegistration != null) {
-						try {
-							clientSocketChannelRegistration.broadcaster().unregisterSseConnection(
-									clientSocketChannelRegistration.sseConnection(),
-									false);
-						} catch (Throwable t) {
-							safelyLog(LogEvent.with(LogEventType.SSE_SERVER_INTERNAL_ERROR, "Unable to de-register Server-Sent Event connection")
-									.throwable(t)
-									.build());
-						}
-
-						// Cleanup empty broadcaster
-						maybeCleanupBroadcaster(clientSocketChannelRegistration.broadcaster());
-					}
-
-					HandshakeResponseOwner responseOwner = handshakeContext.handshakeResponseOwner.get();
-					if (responseOwner != HandshakeResponseOwner.TIMEOUT
-							&& responseOwner != HandshakeResponseOwner.UNPARSED_RESPONSE)
-						closeSocketChannel(clientSocketChannel, channelLock);
-					releaseReservedSlot(connectionSlotReserved);
-				}
-				if (handshakeContext.handshakeResponseOwner.get() != HandshakeResponseOwner.UNPARSED_RESPONSE)
-					completeHandshake(clientSocketChannel);
-				if (pendingConnection.get() == null && pendingReservation.get() != null) {
-					pendingReservation.get().cancel(isStopping() ? StreamTerminationReason.SERVER_STOPPING
-							: StreamTerminationReason.INTERNAL_ERROR, null);
-					pendingReservation.get().complete();
-				}
-				if (handshakeWork.get() != null)
-					handshakeWork.get().close();
-			}
+			// Javac copies a finally block to every exit of the try, so the cleanup lives in its own method.
+			cleanUpAfterHandshakeAttempt(clientSocketChannel, handshakeContext, applicationPhaseQueued,
+					connectionProcessingStarted, clientSocketChannelRegistration, pendingConnection,
+					acceptedResponseWritten, connectionSlotReserved, pendingReservation, handshakeWork);
 		}
+	}
+
+	private void cleanUpAfterHandshakeAttempt(@NonNull SocketChannel clientSocketChannel,
+			@NonNull HandshakeContext handshakeContext, boolean applicationPhaseQueued, boolean connectionProcessingStarted,
+			@Nullable ClientSocketChannelRegistration clientSocketChannelRegistration,
+			@NonNull AtomicReference<@Nullable DefaultSseConnection> pendingConnection, @NonNull AtomicBoolean acceptedResponseWritten,
+			@NonNull AtomicBoolean connectionSlotReserved,
+			@NonNull AtomicReference<StreamLifecycleCoordinator.@Nullable Reservation> pendingReservation,
+			@NonNull AtomicReference<StreamLifecycleCoordinator.Reservation.@Nullable Work> handshakeWork) {
+		synchronized (handshakeContext.handlerThreadLock) {
+			handshakeContext.handlerThreadRef.compareAndSet(Thread.currentThread(), null);
+		}
+		if (applicationPhaseQueued)
+			return;
+		ReentrantLock channelLock = handshakeContext.channelLock;
+		cancelTimeout(handshakeContext.handshakeTimeoutFutureRef.getAndSet(null));
+
+		if (!connectionProcessingStarted) {
+			DefaultSseConnection connection = pendingConnection.get();
+			if (connection != null) {
+				connection.lifecycle.terminate(isStopping()
+						? StreamTerminationReason.SERVER_STOPPING : StreamTerminationReason.INTERNAL_ERROR, null);
+				if (acceptedResponseWritten.get()) {
+					notifyDidEstablishSseConnection(connection);
+					terminateConnection(connection, clientSocketChannelRegistration, channelLock, null);
+					clientSocketChannelRegistration = null;
+				}
+			}
+			// If a connection was registered but not handed off, unregister and release it.
+			if (clientSocketChannelRegistration != null) {
+				try {
+					clientSocketChannelRegistration.broadcaster().unregisterSseConnection(
+							clientSocketChannelRegistration.sseConnection(),
+							false);
+				} catch (Throwable t) {
+					safelyLog(LogEvent.with(LogEventType.SSE_SERVER_INTERNAL_ERROR, "Unable to de-register Server-Sent Event connection")
+							.throwable(t)
+							.build());
+				}
+
+				// Cleanup empty broadcaster
+				maybeCleanupBroadcaster(clientSocketChannelRegistration.broadcaster());
+			}
+
+			HandshakeResponseOwner responseOwner = handshakeContext.handshakeResponseOwner.get();
+			if (responseOwner != HandshakeResponseOwner.TIMEOUT
+					&& responseOwner != HandshakeResponseOwner.UNPARSED_RESPONSE)
+				closeSocketChannel(clientSocketChannel, channelLock);
+			releaseReservedSlot(connectionSlotReserved);
+		}
+		if (handshakeContext.handshakeResponseOwner.get() != HandshakeResponseOwner.UNPARSED_RESPONSE)
+			completeHandshake(clientSocketChannel);
+		if (pendingConnection.get() == null && pendingReservation.get() != null) {
+			pendingReservation.get().cancel(isStopping() ? StreamTerminationReason.SERVER_STOPPING
+					: StreamTerminationReason.INTERNAL_ERROR, null);
+			pendingReservation.get().complete();
+		}
+		if (handshakeWork.get() != null)
+			handshakeWork.get().close();
 	}
 
 	private void respondToUnparsedHandshake(@NonNull SocketChannel channel,
@@ -3131,7 +3145,7 @@ final class DefaultSseServer implements SseServer {
 		}
 
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::willTerminateSseConnection", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::willTerminateSseConnection",
 				connectionRequest,
 				connectionResourceMethod,
 				(metricsCollector) -> metricsCollector.willTerminateSseConnection(
@@ -3171,7 +3185,7 @@ final class DefaultSseServer implements SseServer {
 		}
 
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::didTerminateSseConnection", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::didTerminateSseConnection",
 				connectionRequest,
 				connectionResourceMethod,
 				(metricsCollector) -> metricsCollector.didTerminateSseConnection(
@@ -5248,7 +5262,7 @@ final class DefaultSseServer implements SseServer {
 					.throwable(throwable)
 					.build());
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::didRecordTransportFailure", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::didRecordTransportFailure",
 				null,
 				null,
 				(metricsCollector) -> metricsCollector.didRecordTransportFailure(ServerType.SSE, reason, throwable));
@@ -5288,7 +5302,7 @@ final class DefaultSseServer implements SseServer {
 
 		InetSocketAddress remoteAddressSnapshot = remoteAddress;
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::willAcceptConnection", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::willAcceptConnection",
 				null,
 				null,
 				(metricsCollector) -> metricsCollector.willAcceptConnection(ServerType.SSE, remoteAddressSnapshot));
@@ -5307,7 +5321,7 @@ final class DefaultSseServer implements SseServer {
 		InetSocketAddress remoteAddressSnapshot = remoteAddress;
 
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::didAcceptConnection", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::didAcceptConnection",
 				null,
 				null,
 				(metricsCollector) -> metricsCollector.didAcceptConnection(ServerType.SSE, remoteAddressSnapshot));
@@ -5332,7 +5346,7 @@ final class DefaultSseServer implements SseServer {
 		Throwable throwableSnapshot = throwable;
 
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::didFailToAcceptConnection", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::didFailToAcceptConnection",
 				null,
 				null,
 				(metricsCollector) -> metricsCollector.didFailToAcceptConnection(ServerType.SSE,
@@ -5356,7 +5370,7 @@ final class DefaultSseServer implements SseServer {
 		String requestTargetSnapshot = requestTarget;
 
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::willAcceptRequest", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::willAcceptRequest",
 				null,
 				null,
 				(metricsCollector) -> metricsCollector.willAcceptRequest(ServerType.SSE,
@@ -5379,7 +5393,7 @@ final class DefaultSseServer implements SseServer {
 		String requestTargetSnapshot = requestTarget;
 
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::didAcceptRequest", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::didAcceptRequest",
 				null,
 				null,
 				(metricsCollector) -> metricsCollector.didAcceptRequest(ServerType.SSE,
@@ -5408,7 +5422,7 @@ final class DefaultSseServer implements SseServer {
 		Throwable throwableSnapshot = throwable;
 
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::didFailToAcceptRequest", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::didFailToAcceptRequest",
 				null,
 				null,
 				(metricsCollector) -> metricsCollector.didFailToAcceptRequest(ServerType.SSE,
@@ -5433,7 +5447,7 @@ final class DefaultSseServer implements SseServer {
 		String requestTargetSnapshot = requestTarget;
 
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::willReadRequest", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::willReadRequest",
 				null,
 				null,
 				(metricsCollector) -> metricsCollector.willReadRequest(ServerType.SSE,
@@ -5456,7 +5470,7 @@ final class DefaultSseServer implements SseServer {
 		String requestTargetSnapshot = requestTarget;
 
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::didReadRequest", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::didReadRequest",
 				null,
 				null,
 				(metricsCollector) -> metricsCollector.didReadRequest(ServerType.SSE,
@@ -5485,7 +5499,7 @@ final class DefaultSseServer implements SseServer {
 		Throwable throwableSnapshot = throwable;
 
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::didFailToReadRequest", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::didFailToReadRequest",
 				null,
 				null,
 				(metricsCollector) -> metricsCollector.didFailToReadRequest(ServerType.SSE,
@@ -5527,7 +5541,7 @@ final class DefaultSseServer implements SseServer {
 		Throwable throwableSnapshot = throwable;
 
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::didFailToEstablishSseConnection", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::didFailToEstablishSseConnection",
 				failedRequest,
 				failedResourceMethod,
 				(metricsCollector) -> metricsCollector.didFailToEstablishSseConnection(

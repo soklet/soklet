@@ -92,6 +92,7 @@ public final class ResourcePathDeclaration {
 	private final String path;
 	@NonNull
 	private final List<@NonNull Component> components;
+	private final int hashCode;
 
 	/**
 	 * Vends an instance that represents a compile-time path declaration, for example {@code /users/{userId}}.
@@ -134,6 +135,8 @@ public static ResourcePathDeclaration fromPath(@NonNull String path) {
 			throw new IllegalArgumentException("Only one varargs placeholder is allowed in the path declaration");
 
 		this.components = unmodifiableList(components);
+		// Route matching hashes declarations often, and every input is immutable.
+		this.hashCode = Objects.hash(this.path, this.components);
 	}
 
 	/**
@@ -401,7 +404,7 @@ public static ResourcePathDeclaration fromPath(@NonNull String path) {
 
 	@Override
 	public int hashCode() {
-		return Objects.hash(getPath(), getComponents());
+		return this.hashCode;
 	}
 
 	/**

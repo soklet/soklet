@@ -64,6 +64,7 @@ public final class ResourceMethod {
 	private final MethodHandle inheritedInvoker;
 	@NonNull
 	private final Boolean sseEventSource;
+	private final int hashCode;
 	private volatile boolean bindingsValidated;
 
 	/**
@@ -93,6 +94,8 @@ public final class ResourceMethod {
 		this.resourceClass = requireNonNull(resourceClass);
 		this.resolvedParameterTypes = resolvedParameterTypes(resourceClass, this.bindingMethod);
 		this.inheritedInvoker = inheritedInvoker(resourceClass, method);
+		// Route matching collects resource methods in hash sets, and every hashed field is immutable.
+		this.hashCode = Objects.hash(this.httpMethod, this.resourcePathDeclaration, this.method, this.resourceClass, this.sseEventSource);
 	}
 
 	/**
@@ -218,7 +221,7 @@ public final class ResourceMethod {
 
 	@Override
 	public int hashCode() {
-		return Objects.hash(getHttpMethod(), getResourcePathDeclaration(), getMethod(), getResourceClass(), isSseEventSource());
+		return this.hashCode;
 	}
 
 	boolean hasValidatedBindings() {

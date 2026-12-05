@@ -208,10 +208,12 @@ public final class HttpDate {
 
 	@NonNull
 	public static String currentSecondHeaderValue() {
-		Long currentEpochSecond = Instant.now().getEpochSecond();
+		// The JDK documents that currentTimeMillis() reads Instant.now()'s clock at millisecond
+		// resolution; flooring keeps Instant#getEpochSecond semantics without the native call.
+		long currentEpochSecond = Math.floorDiv(System.currentTimeMillis(), 1_000L);
 		CachedValue cachedValue = requireNonNull(CURRENT_SECOND_HEADER_VALUE.get());
 
-		if (cachedValue.epochSecond().equals(currentEpochSecond))
+		if (cachedValue.epochSecond() == currentEpochSecond)
 			return cachedValue.headerValue();
 
 		CachedValue newValue = CachedValue.fromEpochSecond(currentEpochSecond);
@@ -235,7 +237,7 @@ public final class HttpDate {
 			throw new IllegalArgumentException("IMF-fixdate year must be between 0001 and 9999.");
 	}
 
-	private record CachedValue(@NonNull Long epochSecond,
+	private record CachedValue(long epochSecond,
 														 @NonNull String headerValue) {
 		@NonNull
 		static CachedValue fromInstant(@NonNull Instant instant) {
@@ -244,8 +246,7 @@ public final class HttpDate {
 		}
 
 		@NonNull
-		static CachedValue fromEpochSecond(@NonNull Long epochSecond) {
-			requireNonNull(epochSecond);
+		static CachedValue fromEpochSecond(long epochSecond) {
 			Instant instant = Instant.ofEpochSecond(epochSecond);
 			return new CachedValue(epochSecond, toHeaderValue(instant));
 		}

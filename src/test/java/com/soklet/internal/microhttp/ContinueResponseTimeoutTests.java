@@ -67,7 +67,8 @@ class ContinueResponseTimeoutTests {
                     : new int[]{scenario.firstWrite, scenario.nextWrite, Integer.MAX_VALUE};
             try (Fixture fixture = new Fixture(false, Duration.ofSeconds(3), writes)) {
                 fixture.beginContinue();
-                assertNotNull(field(fixture.connection, "requestReadTimeoutTask"));
+                assertEquals(true, field(fixture.connection, "requestReadTimeoutArmed"));
+                assertTrue(((Scheduler.Task) field(fixture.connection, "requestReadTimer")).isQueued());
                 assertEquals(true, field(fixture.connection, "requestReadTimeoutBodyPhase"));
                 if (scenario.finishBeforeTimeout) fixture.invoke("onWritable");
                 fixture.expireNextDeadline();

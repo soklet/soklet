@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master, develop, 'feature/**']
+    branches: [master, develop, 'feature/**', sse-audience-selection]
   pull_request:
   schedule:
     # Nightly coverage-guided fuzzing and soak tests. PR/push jobs replay the corpus deterministically.

@@ -218,7 +218,10 @@ public final class MarshaledResponse {
 		requireNonNull(builder);
 
 		this.statusCode = builder.statusCode;
-		this.headers = immutableHeaders(builder.headers);
+		Map<String, List<String>> builderHeaders = builder.headers;
+		// A snapshot taken from a response, or appended to one, is immutable and already validated.
+		this.headers = builderHeaders != null && sameInstance(builderHeaders, builder.validatedHeaders)
+				? builderHeaders : immutableHeaders(builderHeaders);
 		this.cookies = builder.cookies == null ? List.of() : List.copyOf(builder.cookies);
 		this.body = builder.body;
 		this.streamingResponseBody = builder.streamingResponseBody;
@@ -409,6 +412,29 @@ public final class MarshaledResponse {
 		return copier.finish();
 	}
 
+	// For distinct names this response lacks: the same result as copy().headers(headers -> headers.put(name,
+	// List.of(value))).finish() for each non-null value, in order. Only the appended fields need validation.
+	@NonNull MarshaledResponse appendingHeaders(@Nullable String firstName, @Nullable String firstValue,
+			@Nullable String secondName, @Nullable String secondValue) {
+		if (firstValue == null && secondValue == null) return this;
+		Map<String, List<String>> current = getHeaders();
+		Map<String, List<String>> appended = new LinkedCaseInsensitiveMap<>(current.size() + 2);
+		appended.putAll(current);
+		if (firstValue != null) appendHeader(appended, requireNonNull(firstName), firstValue);
+		if (secondValue != null) appendHeader(appended, requireNonNull(secondName), secondValue);
+		Map<String, List<String>> snapshot = Collections.unmodifiableMap(appended);
+		Copier copier = copy();
+		copier.builder.headers = snapshot;
+		copier.builder.validatedHeaders = snapshot;
+		return copier.finish();
+	}
+
+	private static void appendHeader(@NonNull Map<@NonNull String, @NonNull List<@NonNull String>> headers,
+			@NonNull String name, @NonNull String value) {
+		headers.put(name, List.of(value));
+		Utilities.validateHeaderNameAndValue(name, value);
+	}
+
 	private static @NonNull List<@NonNull FileChannel> retainedChannels(@NonNull List<@NonNull FileChannel> candidates,
 			@Nullable MarshaledResponseBody body) {
 		if (candidates.isEmpty()) return List.of();
@@ -499,6 +525,9 @@ public final class MarshaledResponse {
 		private List<@NonNull ResponseCookie> cookies;
 		@Nullable
 		private Map<@NonNull String, @NonNull List<@NonNull String>> headers;
+		// An immutable, already validated snapshot; build() keeps it without copying while headers is that same map.
+		@Nullable
+		private Map<@NonNull String, @NonNull List<@NonNull String>> validatedHeaders;
 		@Nullable
 		private MarshaledResponseBody body;
 		@Nullable
@@ -870,10 +899,12 @@ public final class MarshaledResponse {
 		Copier(@NonNull MarshaledResponse marshaledResponse) {
 			requireNonNull(marshaledResponse);
 
+			// Start from the response's immutable snapshots; each mutating entry point below copies before mutating.
 			this.builder = new Builder(marshaledResponse.getStatusCode())
-					.headers(Utilities.mutableValueLists(marshaledResponse.getHeaders(), true))
-					.cookies(new ArrayList<>(marshaledResponse.getCookies()));
+					.headers(marshaledResponse.getHeaders())
+					.cookies(marshaledResponse.getCookies());
 
+			this.builder.validatedHeaders = marshaledResponse.getHeaders();
 			this.builder.postProcessingToken = marshaledResponse.postProcessingToken;
 			this.builder.retainChannels(marshaledResponse.ownedChannels());
 			marshaledResponse.getBody().ifPresent(this.builder::body);

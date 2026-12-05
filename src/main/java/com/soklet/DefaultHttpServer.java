@@ -53,7 +53,6 @@ import java.util.Comparator;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -733,8 +732,10 @@ final class DefaultHttpServer implements HttpServer {
 									StreamLifecycleCoordinator terminationCoordinator = this.streamLifecycleCoordinator;
 									// Establish the admitted stream before source construction, which
 									// can already elect a terminal outcome before preparation is published.
-									Instant streamEstablishedAt = Instant.now();
-									long streamEstablishedNanos = System.nanoTime();
+									// Only a streaming MarshaledResponse yields a streaming transport response.
+									boolean streamCandidate = observation != null && requestResult.getMarshaledResponse().isStreaming();
+									Instant streamEstablishedAt = streamCandidate ? Instant.now() : null;
+									long streamEstablishedNanos = streamCandidate ? System.nanoTime() : 0L;
 									try {
 										microhttpResponse = toMicrohttpResponse(requestForResponse,
 												requestResult.getResourceMethod().orElse(null),
@@ -787,10 +788,15 @@ final class DefaultHttpServer implements HttpServer {
 										}
 									}
 
-									if (microhttpResponse.streaming() && observation != null)
+									if (microhttpResponse.streaming() && observation != null) {
+										// A streaming response implies a stream candidate, so the times were read above; the fallback
+										// only satisfies the type system.
+										Instant establishedAt = streamEstablishedAt != null ? streamEstablishedAt : Instant.now();
+										long establishedNanos = streamEstablishedAt != null ? streamEstablishedNanos : System.nanoTime();
 										observation.prepare(new DefaultStreamingResponseHandle(ServerType.HTTP, observation.getRequest(),
-												requestResult.getResourceMethod().orElse(null), requestResult.getMarshaledResponse(), streamEstablishedAt),
-												streamEstablishedNanos, this.metricsCollector, getLifecycleObserver(), this::safelyLog);
+												requestResult.getResourceMethod().orElse(null), requestResult.getMarshaledResponse(), establishedAt),
+												establishedNanos, this.metricsCollector, getLifecycleObserver(), this::safelyLog);
+									}
 									boolean replaced = !microhttpResponse.streaming()
 											&& (requestResult.getMarshaledResponse().isStreaming()
 													|| microhttpResponse.status() != requestResult.getMarshaledResponse().getStatusCode());
@@ -1216,6 +1222,8 @@ final class DefaultHttpServer implements HttpServer {
 		this.lifecyclePolicy = sokletConfig.getLifecyclePolicy();
 		this.metricsCollector = sokletConfig.getMetricsCollector();
 		this.responseMarshaler = sokletConfig.getResponseMarshaler();
+		this.preHandlingCallbacks = new PreHandlingCallbacks(sokletConfig.getAggregateLifecycleObserver(),
+				sokletConfig.getMetricsCollector());
 	}
 
 	private boolean submitUnparsedRequest(
@@ -1322,7 +1330,7 @@ final class DefaultHttpServer implements HttpServer {
 				.throwable(throwable)
 				.build());
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::didRecordTransportFailure", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::didRecordTransportFailure",
 				(metricsCollector) -> metricsCollector.didRecordTransportFailure(ServerType.HTTP, reason, throwable));
 	}
 
@@ -1457,7 +1465,7 @@ final class DefaultHttpServer implements HttpServer {
 
 		// Stable, case-insensitive ordering keeps occurrences of the same HTTP field
 		// in their original order, including raw and structured Set-Cookie values.
-		headers.sort(Comparator.comparing(Header::name, String.CASE_INSENSITIVE_ORDER));
+		headers.sort(RESPONSE_HEADER_NAME_ORDER);
 
 		String reasonPhrase = reasonPhraseForStatusCode(marshaledResponse.getStatusCode());
 		StreamingResponseBody streamingResponseBody = marshaledResponse.getStreamingResponseBody().orElse(null);
@@ -1670,33 +1678,53 @@ final class DefaultHttpServer implements HttpServer {
 		boolean upgradeRequired = statusCode == 426;
 		if (upgradeRequired)
 			Utilities.requireUpgradeProtocols(response);
-		Set<String> connectionNamedHeaders = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+		// Most responses carry no Connection field, so the set is created only when one is present.
+		Set<String> connectionNamedHeaders = null;
 		boolean close = false;
 		for (Header header : headers) {
 			if (!header.name().equalsIgnoreCase("Connection")) continue;
 			for (String token : header.value().split(",", -1)) {
 				String name = token.trim();
-				if (!name.isEmpty()) connectionNamedHeaders.add(name);
+				if (!name.isEmpty()) {
+					if (connectionNamedHeaders == null) connectionNamedHeaders = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+					connectionNamedHeaders.add(name);
+				}
 				if (name.equalsIgnoreCase("close")) close = true;
 			}
 		}
-		Set<String> transportOwned = Set.of("connection", "content-length", "keep-alive", "proxy-connection",
-				"te", "trailer", "transfer-encoding", "upgrade");
-		List<Header> lengths = headers.stream().filter(header -> header.name().equalsIgnoreCase("Content-Length")).toList();
-		boolean preserveHeadLength = head && statusCode != 204 && statusCode != 205 && lengths.size() == 1 && !lengths.get(0).value().isEmpty()
-				&& lengths.get(0).value().chars().allMatch(character -> character >= '0' && character <= '9');
+		boolean preserveHeadLength = false;
+		if (head && statusCode != 204 && statusCode != 205) {
+			List<Header> lengths = headers.stream().filter(header -> header.name().equalsIgnoreCase("Content-Length")).toList();
+			preserveHeadLength = lengths.size() == 1 && !lengths.get(0).value().isEmpty()
+					&& lengths.get(0).value().chars().allMatch(character -> character >= '0' && character <= '9');
+		}
 		List<Header> result = new ArrayList<>(headers.size());
 		for (Header header : headers) {
 			boolean representationLength = preserveHeadLength && header.name().equalsIgnoreCase("Content-Length");
 			boolean upgradeAdvertisement = upgradeRequired && header.name().equalsIgnoreCase("Upgrade");
 			if (representationLength || upgradeAdvertisement
-					|| (!transportOwned.contains(header.name().toLowerCase(Locale.ENGLISH)) && !connectionNamedHeaders.contains(header.name())))
+					|| (!TRANSPORT_OWNED_HEADER_NAMES.contains(header.name())
+					&& (connectionNamedHeaders == null || !connectionNamedHeaders.contains(header.name()))))
 				result.add(header);
 		}
 		if (upgradeRequired) result.add(new Header("Connection", close ? "Upgrade, close" : "Upgrade"));
 		else if (close) result.add(new Header("Connection", "close"));
-		result.sort(Comparator.comparing(Header::name, String.CASE_INSENSITIVE_ORDER));
+		result.sort(RESPONSE_HEADER_NAME_ORDER);
 		return result;
+	}
+
+	// Stable sorts in this order keep repeated fields, including Set-Cookie, in their original order.
+	@NonNull
+	private static final Comparator<@NonNull Header> RESPONSE_HEADER_NAME_ORDER = Comparator.comparing(Header::name, String.CASE_INSENSITIVE_ORDER);
+	// Response field names are validated ASCII tokens, so case-insensitive lookup matches lowercase comparison.
+	@NonNull
+	private static final Set<@NonNull String> TRANSPORT_OWNED_HEADER_NAMES;
+
+	static {
+		Set<String> transportOwnedHeaderNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+		transportOwnedHeaderNames.addAll(List.of("connection", "content-length", "keep-alive", "proxy-connection",
+				"te", "trailer", "transfer-encoding", "upgrade"));
+		TRANSPORT_OWNED_HEADER_NAMES = Collections.unmodifiableSet(transportOwnedHeaderNames);
 	}
 
 	@NonNull
@@ -1706,7 +1734,7 @@ final class DefaultHttpServer implements HttpServer {
 		if (statusCode == 205) {
 			List<Header> result = new ArrayList<>(headers);
 			result.add(new Header("Content-Length", "0"));
-			result.sort(Comparator.comparing(Header::name, String.CASE_INSENSITIVE_ORDER));
+			result.sort(RESPONSE_HEADER_NAME_ORDER);
 			return result;
 		}
 		boolean head = request != null && request.getHttpMethod() == HttpMethod.HEAD;
@@ -1715,7 +1743,7 @@ final class DefaultHttpServer implements HttpServer {
 		if (length == null) return headers;
 		List<Header> result = new ArrayList<>(headers);
 		result.add(new Header("Content-Length", Long.toString(length)));
-		result.sort(Comparator.comparing(Header::name, String.CASE_INSENSITIVE_ORDER));
+		result.sort(RESPONSE_HEADER_NAME_ORDER);
 		return result;
 	}
 
@@ -1784,7 +1812,7 @@ final class DefaultHttpServer implements HttpServer {
 		}
 		if (!updated)
 			result.add(new Header("Vary", "Accept-Encoding"));
-		result.sort(Comparator.comparing(Header::name, String.CASE_INSENSITIVE_ORDER));
+		result.sort(RESPONSE_HEADER_NAME_ORDER);
 		return result;
 	}
 
@@ -1799,7 +1827,7 @@ final class DefaultHttpServer implements HttpServer {
 					? new Header(header.name(), weakEntityTagHeaderValue(header.value())) : header);
 		}
 		result.add(new Header("Content-Encoding", contentEncoding));
-		result.sort(Comparator.comparing(Header::name, String.CASE_INSENSITIVE_ORDER));
+		result.sort(RESPONSE_HEADER_NAME_ORDER);
 		return result;
 	}
 
@@ -2078,8 +2106,12 @@ final class DefaultHttpServer implements HttpServer {
 		requireNonNull(message);
 		requireNonNull(metricsConsumer);
 
-		MetricsCollector metricsCollector = this.metricsCollector;
+		safelyCollectMetrics(this.metricsCollector, message, metricsConsumer);
+	}
 
+	private void safelyCollectMetrics(@Nullable MetricsCollector metricsCollector,
+																		@NonNull String message,
+																		@NonNull Consumer<@NonNull MetricsCollector> metricsConsumer) {
 		if (metricsCollector == null)
 			return;
 
@@ -2186,7 +2218,7 @@ final class DefaultHttpServer implements HttpServer {
 		InetSocketAddress remoteAddressSnapshot = remoteAddress;
 
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::willAcceptConnection", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::willAcceptConnection",
 				(metricsCollector) -> metricsCollector.willAcceptConnection(ServerType.HTTP, remoteAddressSnapshot));
 	}
 
@@ -2203,7 +2235,7 @@ final class DefaultHttpServer implements HttpServer {
 		InetSocketAddress remoteAddressSnapshot = remoteAddress;
 
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::didAcceptConnection", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::didAcceptConnection",
 				(metricsCollector) -> metricsCollector.didAcceptConnection(ServerType.HTTP, remoteAddressSnapshot));
 	}
 
@@ -2226,29 +2258,112 @@ final class DefaultHttpServer implements HttpServer {
 		Throwable throwableSnapshot = throwable;
 
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::didFailToAcceptConnection", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::didFailToAcceptConnection",
 				(metricsCollector) -> metricsCollector.didFailToAcceptConnection(ServerType.HTTP,
 						remoteAddressSnapshot,
 						reasonSnapshot,
 						throwableSnapshot));
 	}
 
+	// initialize() publishes the observer, collector and their override flags as one value, so a
+	// notification can never pair one configuration's flags with another configuration's callbacks.
+	@NonNull
+	private volatile PreHandlingCallbacks preHandlingCallbacks = PreHandlingCallbacks.DEFAULT;
+
+	/** Which per-request accept/read callbacks do anything beyond the interfaces' no-op defaults. */
+	private static final class PreHandlingCallbacks {
+		private static final int WILL_ACCEPT_REQUEST = 1;
+		private static final int DID_ACCEPT_REQUEST = 1 << 1;
+		private static final int WILL_READ_REQUEST = 1 << 2;
+		private static final int DID_READ_REQUEST = 1 << 3;
+		private static final int ALL = WILL_ACCEPT_REQUEST | DID_ACCEPT_REQUEST | WILL_READ_REQUEST | DID_READ_REQUEST;
+		@NonNull
+		private static final PreHandlingCallbacks DEFAULT = new PreHandlingCallbacks(LifecycleObserver.defaultInstance(), null);
+
+		@NonNull
+		private final LifecycleObserver lifecycleObserver;
+		@Nullable
+		private final MetricsCollector metricsCollector;
+		private final int observerCallbacks;
+		private final int metricsCallbacks;
+
+		private PreHandlingCallbacks(@NonNull LifecycleObserver lifecycleObserver,
+																 @Nullable MetricsCollector metricsCollector) {
+			this.lifecycleObserver = requireNonNull(lifecycleObserver);
+			this.metricsCollector = metricsCollector;
+			this.observerCallbacks = overriddenCallbacks(lifecycleObserver, LifecycleObserver.class);
+			this.metricsCallbacks = metricsCollector == null ? 0 : overriddenCallbacks(metricsCollector, MetricsCollector.class);
+		}
+
+		private boolean observes(int callback) {
+			return (this.observerCallbacks & callback) != 0;
+		}
+
+		private boolean collects(int callback) {
+			return (this.metricsCallbacks & callback) != 0;
+		}
+
+		private static int overriddenCallbacks(@NonNull Object target,
+																					 @NonNull Class<?> callbackType) {
+			// Only Soklet's own observers and collectors skip callbacks. Their classes are final and package-private,
+			// so a missing declaration really means the interface's no-op default. Every other implementation keeps
+			// every callback: a proxy, such as the multi-observer aggregate, may route any method, and a mock or other
+			// instrumented class can intercept a default method it doesn't declare (Mockito's inline mock maker does).
+			if (!isBuiltIn(target))
+				return ALL;
+
+			Class<?> type = target.getClass();
+
+			return (overrides(type, callbackType, "willAcceptRequest") ? WILL_ACCEPT_REQUEST : 0)
+					| (overrides(type, callbackType, "didAcceptRequest") ? DID_ACCEPT_REQUEST : 0)
+					| (overrides(type, callbackType, "willReadRequest") ? WILL_READ_REQUEST : 0)
+					| (overrides(type, callbackType, "didReadRequest") ? DID_READ_REQUEST : 0);
+		}
+
+		private static boolean isBuiltIn(@NonNull Object target) {
+			if (sameInstance(target, LifecycleObserver.defaultInstance()) || sameInstance(target, LifecycleObservers.aggregate(List.of())))
+				return true;
+
+			Class<?> type = target.getClass();
+			return type == DefaultMetricsCollector.class || type == DisabledMetricsCollector.class;
+		}
+
+		private static boolean overrides(@NonNull Class<?> type,
+																		 @NonNull Class<?> callbackType,
+																		 @NonNull String methodName) {
+			try {
+				return type.getMethod(methodName, ServerType.class, InetSocketAddress.class, String.class)
+						.getDeclaringClass() != callbackType;
+			} catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+				// Anything reflection cannot classify keeps its callback
+				return true;
+			}
+		}
+	}
+
 	private void notifyWillAcceptRequest(@Nullable InetSocketAddress remoteAddress,
 																			 @Nullable String requestTarget) {
-		try (LifecycleExecutionContext.Scope ignored = getLifecycleAdapter().enterCallbackExecution()) {
-			getLifecycleObserver().willAcceptRequest(ServerType.HTTP, remoteAddress, requestTarget);
-		} catch (Throwable t) {
-			safelyLog(LogEvent.with(LogEventType.LIFECYCLE_OBSERVER_WILL_ACCEPT_REQUEST_FAILED,
-							format("An exception occurred while invoking %s::willAcceptRequest", LifecycleObserver.class.getSimpleName()))
-					.throwable(t)
-					.build());
+		PreHandlingCallbacks callbacks = this.preHandlingCallbacks;
+
+		if (callbacks.observes(PreHandlingCallbacks.WILL_ACCEPT_REQUEST)) {
+			try (LifecycleExecutionContext.Scope ignored = getLifecycleAdapter().enterCallbackExecution()) {
+				callbacks.lifecycleObserver.willAcceptRequest(ServerType.HTTP, remoteAddress, requestTarget);
+			} catch (Throwable t) {
+				safelyLog(LogEvent.with(LogEventType.LIFECYCLE_OBSERVER_WILL_ACCEPT_REQUEST_FAILED,
+								format("An exception occurred while invoking %s::willAcceptRequest", LifecycleObserver.class.getSimpleName()))
+						.throwable(t)
+						.build());
+			}
 		}
+
+		if (!callbacks.collects(PreHandlingCallbacks.WILL_ACCEPT_REQUEST))
+			return;
 
 		InetSocketAddress remoteAddressSnapshot = remoteAddress;
 		String requestTargetSnapshot = requestTarget;
 
-		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::willAcceptRequest", MetricsCollector.class.getSimpleName()),
+		safelyCollectMetrics(callbacks.metricsCollector,
+				"An exception occurred while invoking MetricsCollector::willAcceptRequest",
 				(metricsCollector) -> metricsCollector.willAcceptRequest(ServerType.HTTP,
 						remoteAddressSnapshot,
 						requestTargetSnapshot));
@@ -2256,20 +2371,27 @@ final class DefaultHttpServer implements HttpServer {
 
 	private void notifyDidAcceptRequest(@Nullable InetSocketAddress remoteAddress,
 																			@Nullable String requestTarget) {
-		try (LifecycleExecutionContext.Scope ignored = getLifecycleAdapter().enterCallbackExecution()) {
-			getLifecycleObserver().didAcceptRequest(ServerType.HTTP, remoteAddress, requestTarget);
-		} catch (Throwable t) {
-			safelyLog(LogEvent.with(LogEventType.LIFECYCLE_OBSERVER_DID_ACCEPT_REQUEST_FAILED,
-							format("An exception occurred while invoking %s::didAcceptRequest", LifecycleObserver.class.getSimpleName()))
-					.throwable(t)
-					.build());
+		PreHandlingCallbacks callbacks = this.preHandlingCallbacks;
+
+		if (callbacks.observes(PreHandlingCallbacks.DID_ACCEPT_REQUEST)) {
+			try (LifecycleExecutionContext.Scope ignored = getLifecycleAdapter().enterCallbackExecution()) {
+				callbacks.lifecycleObserver.didAcceptRequest(ServerType.HTTP, remoteAddress, requestTarget);
+			} catch (Throwable t) {
+				safelyLog(LogEvent.with(LogEventType.LIFECYCLE_OBSERVER_DID_ACCEPT_REQUEST_FAILED,
+								format("An exception occurred while invoking %s::didAcceptRequest", LifecycleObserver.class.getSimpleName()))
+						.throwable(t)
+						.build());
+			}
 		}
+
+		if (!callbacks.collects(PreHandlingCallbacks.DID_ACCEPT_REQUEST))
+			return;
 
 		InetSocketAddress remoteAddressSnapshot = remoteAddress;
 		String requestTargetSnapshot = requestTarget;
 
-		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::didAcceptRequest", MetricsCollector.class.getSimpleName()),
+		safelyCollectMetrics(callbacks.metricsCollector,
+				"An exception occurred while invoking MetricsCollector::didAcceptRequest",
 				(metricsCollector) -> metricsCollector.didAcceptRequest(ServerType.HTTP,
 						remoteAddressSnapshot,
 						requestTargetSnapshot));
@@ -2296,7 +2418,7 @@ final class DefaultHttpServer implements HttpServer {
 		Throwable throwableSnapshot = throwable;
 
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::didFailToAcceptRequest", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::didFailToAcceptRequest",
 				(metricsCollector) -> metricsCollector.didFailToAcceptRequest(ServerType.HTTP,
 						remoteAddressSnapshot,
 						requestTargetSnapshot,
@@ -2306,20 +2428,27 @@ final class DefaultHttpServer implements HttpServer {
 
 	private void notifyWillReadRequest(@Nullable InetSocketAddress remoteAddress,
 																		 @Nullable String requestTarget) {
-		try (LifecycleExecutionContext.Scope ignored = getLifecycleAdapter().enterCallbackExecution()) {
-			getLifecycleObserver().willReadRequest(ServerType.HTTP, remoteAddress, requestTarget);
-		} catch (Throwable t) {
-			safelyLog(LogEvent.with(LogEventType.LIFECYCLE_OBSERVER_WILL_READ_REQUEST_FAILED,
-							format("An exception occurred while invoking %s::willReadRequest", LifecycleObserver.class.getSimpleName()))
-					.throwable(t)
-					.build());
+		PreHandlingCallbacks callbacks = this.preHandlingCallbacks;
+
+		if (callbacks.observes(PreHandlingCallbacks.WILL_READ_REQUEST)) {
+			try (LifecycleExecutionContext.Scope ignored = getLifecycleAdapter().enterCallbackExecution()) {
+				callbacks.lifecycleObserver.willReadRequest(ServerType.HTTP, remoteAddress, requestTarget);
+			} catch (Throwable t) {
+				safelyLog(LogEvent.with(LogEventType.LIFECYCLE_OBSERVER_WILL_READ_REQUEST_FAILED,
+								format("An exception occurred while invoking %s::willReadRequest", LifecycleObserver.class.getSimpleName()))
+						.throwable(t)
+						.build());
+			}
 		}
+
+		if (!callbacks.collects(PreHandlingCallbacks.WILL_READ_REQUEST))
+			return;
 
 		InetSocketAddress remoteAddressSnapshot = remoteAddress;
 		String requestTargetSnapshot = requestTarget;
 
-		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::willReadRequest", MetricsCollector.class.getSimpleName()),
+		safelyCollectMetrics(callbacks.metricsCollector,
+				"An exception occurred while invoking MetricsCollector::willReadRequest",
 				(metricsCollector) -> metricsCollector.willReadRequest(ServerType.HTTP,
 						remoteAddressSnapshot,
 						requestTargetSnapshot));
@@ -2327,20 +2456,27 @@ final class DefaultHttpServer implements HttpServer {
 
 	private void notifyDidReadRequest(@Nullable InetSocketAddress remoteAddress,
 																		@Nullable String requestTarget) {
-		try (LifecycleExecutionContext.Scope ignored = getLifecycleAdapter().enterCallbackExecution()) {
-			getLifecycleObserver().didReadRequest(ServerType.HTTP, remoteAddress, requestTarget);
-		} catch (Throwable t) {
-			safelyLog(LogEvent.with(LogEventType.LIFECYCLE_OBSERVER_DID_READ_REQUEST_FAILED,
-							format("An exception occurred while invoking %s::didReadRequest", LifecycleObserver.class.getSimpleName()))
-					.throwable(t)
-					.build());
+		PreHandlingCallbacks callbacks = this.preHandlingCallbacks;
+
+		if (callbacks.observes(PreHandlingCallbacks.DID_READ_REQUEST)) {
+			try (LifecycleExecutionContext.Scope ignored = getLifecycleAdapter().enterCallbackExecution()) {
+				callbacks.lifecycleObserver.didReadRequest(ServerType.HTTP, remoteAddress, requestTarget);
+			} catch (Throwable t) {
+				safelyLog(LogEvent.with(LogEventType.LIFECYCLE_OBSERVER_DID_READ_REQUEST_FAILED,
+								format("An exception occurred while invoking %s::didReadRequest", LifecycleObserver.class.getSimpleName()))
+						.throwable(t)
+						.build());
+			}
 		}
+
+		if (!callbacks.collects(PreHandlingCallbacks.DID_READ_REQUEST))
+			return;
 
 		InetSocketAddress remoteAddressSnapshot = remoteAddress;
 		String requestTargetSnapshot = requestTarget;
 
-		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::didReadRequest", MetricsCollector.class.getSimpleName()),
+		safelyCollectMetrics(callbacks.metricsCollector,
+				"An exception occurred while invoking MetricsCollector::didReadRequest",
 				(metricsCollector) -> metricsCollector.didReadRequest(ServerType.HTTP,
 						remoteAddressSnapshot,
 						requestTargetSnapshot));
@@ -2367,7 +2503,7 @@ final class DefaultHttpServer implements HttpServer {
 		Throwable throwableSnapshot = throwable;
 
 		safelyCollectMetrics(
-				format("An exception occurred while invoking %s::didFailToReadRequest", MetricsCollector.class.getSimpleName()),
+				"An exception occurred while invoking MetricsCollector::didFailToReadRequest",
 				(metricsCollector) -> metricsCollector.didFailToReadRequest(ServerType.HTTP,
 						remoteAddressSnapshot,
 						requestTargetSnapshot,

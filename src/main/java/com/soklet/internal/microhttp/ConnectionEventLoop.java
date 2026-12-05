@@ -331,8 +331,12 @@ class ConnectionEventLoop {
         MicrohttpResponse responseInDelivery;
         @Nullable
         ByteBuffer continueResponseBuffer;
-        @Nullable
-        Cancelable requestReadTimeoutTask;
+        // One reusable timer per connection carries the request-read deadline. Dispatching a request only disarms it, so
+        // the common keep-alive cycle neither allocates nor touches the timer queue; a timer that fires before the current
+        // deadline queues itself again for that deadline.
+        final Scheduler.@NonNull Task requestReadTimer;
+        boolean requestReadTimeoutArmed;
+        long requestReadTimeoutDeadline;
         @Nullable
         Cancelable responseWriteIdleTimeoutTask;
         @Nullable
@@ -370,13 +374,14 @@ class ConnectionEventLoop {
             closed = new AtomicBoolean(false);
             requestParser = new RequestParser(byteTokenizer, remoteAddress, options.maxRequestBodySize(),
                     options.maxHeaderCount(), options.maxHeadersSize(), options.maxRequestTargetLength());
+            requestReadTimer = timeoutQueue.newTask(this::onRequestReadTimer);
             scheduleRequestReadTimeoutForCurrentParserState();
         }
 
         private void onRequestReadTimeout() {
             // Policy: close quietly ONLY when no request data is in flight - nothing buffered (e.g. a
             // browser/LB preconnect or a clean idle keep-alive reap) AND no bytes arrived since this wait
-            // began (the tokenizer mark was captured when the timeout was scheduled). Anything else - body
+            // began (the tokenizer mark was captured when this wait was armed). Anything else - body
             // phase, buffered partial request bytes (including a stalled pipelined request), or bytes that
             // arrived during the wait - is a partial-request timeout and must be recorded; otherwise a
             // slow client could hold connection slots without ever appearing in transport-failure signals.
@@ -520,6 +525,12 @@ class ConnectionEventLoop {
             if (streamingResponseInputPolicy != Handler.StreamingResponseInputPolicy.NONE
                     && writableSource != null) {
                 doOnReadableDuringStreamingResponse();
+                return;
+            }
+            if (dispatch != null) {
+                // onParseRequest leaves a plain read registration in place. Reads stay suspended
+                // until a non-monitored response is ready; early input waits in the socket.
+                disableReadInterest();
                 return;
             }
 
@@ -756,10 +767,7 @@ class ConnectionEventLoop {
                 selectionKey.interestOps(0);
             }
 
-            if (requestReadTimeoutTask != null) {
-                requestReadTimeoutTask.cancel();
-                requestReadTimeoutTask = null;
-            }
+            cancelRequestReadTimeout();
 
             MicrohttpRequest request = requestParser.request();
 
@@ -855,10 +863,7 @@ class ConnectionEventLoop {
             if (selectionKey.isValid() && selectionKey.interestOps() != 0) {
                 selectionKey.interestOps(0);
             }
-            if (requestReadTimeoutTask != null) {
-                requestReadTimeoutTask.cancel();
-                requestReadTimeoutTask = null;
-            }
+            cancelRequestReadTimeout();
             cancelResponseWriteIdleTimeout();
             // An unsent interim response can be omitted once a final rejection
             // is ready. A prefix already on the wire must finish before the
@@ -881,13 +886,18 @@ class ConnectionEventLoop {
         }
 
         private void onParseRequest() {
-            if (selectionKey.isValid() && selectionKey.interestOps() != 0) {
-                selectionKey.interestOps(0);
+            if (selectionKey.isValid()) {
+                // A plain read registration survives the dispatch, avoiding a selector
+                // deregister/register pair per request. doOnReadable still suspends reads
+                // on the first readiness event while a non-monitored response is pending.
+                int interestOps = selectionKey.interestOps();
+                if (interestOps != 0 && interestOps != SelectionKey.OP_READ) {
+                    selectionKey.interestOps(0);
+                }
             }
-            if (requestReadTimeoutTask != null) {
-                requestReadTimeoutTask.cancel();
-                requestReadTimeoutTask = null;
-            }
+            // Leave the timer queued: it finds the deadline disarmed if it fires during the exchange, and the next wait
+            // reuses it.
+            requestReadTimeoutArmed = false;
             MicrohttpRequest request = requestParser.request();
             applyConnectionPolicy(request);
             if (inputHalfClosed && byteTokenizer.remaining() == 0) {
@@ -1174,7 +1184,6 @@ class ConnectionEventLoop {
 
                 preparedSource.writeReadyCallback(this::onWritableSourceReady);
                 preparedSource.start();
-                resetResponseWriteIdleTimeoutIfNeeded();
                 if (logger.enabled()) {
                     logger.log(
                             new LogEntry("event", "response_ready"),
@@ -1272,9 +1281,6 @@ class ConnectionEventLoop {
             }
 
             long numBytes = activeWritableSource.writeTo(socketChannel, MAX_RESPONSE_BYTES_PER_WRITE_TURN);
-            if (numBytes > 0) {
-                resetResponseWriteIdleTimeoutIfNeeded();
-            }
             if (!activeWritableSource.hasRemaining()) { // response fully written
                 // Capture before clearing streaming counters or parser state. A successful
                 // parse proves this request ended; any additional observed input still
@@ -1316,6 +1322,11 @@ class ConnectionEventLoop {
                     parseBufferedRequestAfterResponse(needsLingeringClose);
                 }
             } else { // response not fully written, switch to or remain in write mode
+                // The idle deadline is armed only while output remains: renewed by progress,
+                // or first armed here. A zero-byte turn keeps the deadline already running.
+                if (numBytes > 0 || responseWriteIdleTimeoutTask == null) {
+                    resetResponseWriteIdleTimeoutIfNeeded();
+                }
                 if (!selectionKey.isValid()) {
                     failSafeClose();
                     return;
@@ -1390,10 +1401,7 @@ class ConnectionEventLoop {
             // while their already-started upload is discarded. Never parse or
             // dispatch any bytes after this terminal response.
             socketChannel.shutdownOutput();
-            if (requestReadTimeoutTask != null) {
-                requestReadTimeoutTask.cancel();
-                requestReadTimeoutTask = null;
-            }
+            cancelRequestReadTimeout();
             byteTokenizer.clear();
             requestParser.reset();
             lingeringClose = true;
@@ -1463,7 +1471,9 @@ class ConnectionEventLoop {
             }
 
             int numBytes = SocketChannelIo.write(socketChannel, activeContinueResponseBuffer);
-            if (numBytes > 0 && writableSource != null)
+            // A final response queued behind this interim one needs a deadline even
+            // before its own first write; afterwards only progress renews it.
+            if (writableSource != null && (numBytes > 0 || responseWriteIdleTimeoutTask == null))
                 resetResponseWriteIdleTimeoutIfNeeded();
             if (activeContinueResponseBuffer.hasRemaining()) {
                 if (!selectionKey.isValid()) {
@@ -1686,10 +1696,7 @@ class ConnectionEventLoop {
                     cancelFailureObservation = cancelDispatch(
                             dispatch, effectiveReason, cause);
                 }
-                if (requestReadTimeoutTask != null) {
-                    requestReadTimeoutTask.cancel();
-                    requestReadTimeoutTask = null;
-                }
+                cancelRequestReadTimeout();
                 cancelResponseWriteIdleTimeout();
                 if (lingeringCloseTimeoutTask != null) {
                     lingeringCloseTimeoutTask.cancel();
@@ -1741,24 +1748,46 @@ class ConnectionEventLoop {
         private void scheduleRequestReadTimeoutForCurrentParserState() {
             boolean bodyPhase = requestParser.readingBody();
 
-            if (requestReadTimeoutTask != null && requestReadTimeoutBodyPhase == bodyPhase) {
+            if (requestReadTimeoutArmed && requestReadTimeoutBodyPhase == bodyPhase) {
                 return;
             }
 
             Duration timeout = bodyPhase
                     ? options.requestBodyTimeout()
                     : options.requestHeaderTimeout();
-
-            if (requestReadTimeoutTask != null) {
-                requestReadTimeoutTask.cancel();
-            }
-
+            // A phase change restarts the wait, as a fresh deadline in the other phase.
+            requestReadTimeoutArmed = true;
             requestReadTimeoutBodyPhase = bodyPhase;
             requestReadTimeoutTokenizerMark = byteTokenizer.totalBytesAdded();
-            requestReadTimeoutTask = timeoutQueue.schedule(() -> runConnectionTask(
-                    "request_timeout_error",
+            requestReadTimeoutDeadline = timeoutQueue.deadlineAfter(timeout);
+
+            // A timer still queued from an earlier wait may stay when it fires no later than the new deadline; it then
+            // queues itself again for the deadline. Otherwise queue it for the deadline now.
+            if (!requestReadTimer.isQueued() || requestReadTimer.time() > requestReadTimeoutDeadline) {
+                timeoutQueue.reschedule(requestReadTimer, requestReadTimeoutDeadline);
+            }
+        }
+
+        private void onRequestReadTimer() {
+            // Skip a run that is stale: the connection closed, the deadline was disarmed, or an earlier task in this
+            // timer batch queued the timer again.
+            if (closed.get() || !requestReadTimeoutArmed || requestReadTimer.isQueued()) {
+                return;
+            }
+
+            if (requestReadTimeoutDeadline > timeoutQueue.now()) {
+                timeoutQueue.reschedule(requestReadTimer, requestReadTimeoutDeadline);
+                return;
+            }
+
+            runConnectionTask("request_timeout_error",
                     TransportFailureReason.REQUEST_READ_TIMEOUT_ERROR,
-                    this::onRequestReadTimeout), timeout);
+                    this::onRequestReadTimeout);
+        }
+
+        private void cancelRequestReadTimeout() {
+            requestReadTimeoutArmed = false;
+            requestReadTimer.cancel();
         }
 
         private boolean shouldRecordReadFailure(@NonNull Throwable throwable) {
@@ -2143,8 +2172,10 @@ class ConnectionEventLoop {
                     it.remove();
                 }
             }
-            timeoutQueue.expired().forEach(task -> runLoopTask(task,
-                    "timeout_task_error", TransportFailureReason.TIMEOUT_TASK_ERROR));
+            // An indexed loop avoids a capturing lambda and an iterator on every turn.
+            List<Runnable> expiredTasks = timeoutQueue.expired();
+            for (int i = 0; i < expiredTasks.size(); i++)
+                runLoopTask(expiredTasks.get(i), "timeout_task_error", TransportFailureReason.TIMEOUT_TASK_ERROR);
             Runnable task;
             int tasksRun = 0;
             while (tasksRun < MAX_QUEUED_TASKS_PER_TURN

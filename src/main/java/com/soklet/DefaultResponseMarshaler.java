@@ -221,6 +221,13 @@ final class DefaultResponseMarshaler implements ResponseMarshaler {
 		return marshaledResponse;
 	}
 
+	// The default not-found text depends only on its fixed status code and this marshaler's final charset,
+	// so format it once instead of per response.
+	@NonNull
+	private static final String NOT_FOUND_BODY = format("HTTP %s: %s", 404, StatusCode.fromStatusCode(404).get().getReasonPhrase());
+	@Nullable
+	private volatile String notFoundContentType;
+
 	@NonNull
 	@Override
 	public MarshaledResponse forNotFound(@NonNull Request request) {
@@ -233,10 +240,16 @@ final class DefaultResponseMarshaler implements ResponseMarshaler {
 			marshaledResponse = notFoundHandler.handle(request);
 		} else {
 			Integer statusCode = 404;
+			String contentType = this.notFoundContentType;
+
+			if (contentType == null) {
+				contentType = format("text/plain; charset=%s", getCharset().name());
+				this.notFoundContentType = contentType;
+			}
 
 			marshaledResponse = MarshaledResponse.withStatusCode(statusCode)
-					.headers(Map.of("Content-Type", List.of(format("text/plain; charset=%s", getCharset().name()))))
-					.body(format("HTTP %s: %s", statusCode, StatusCode.fromStatusCode(statusCode).get().getReasonPhrase()).getBytes(getCharset()))
+					.headers(Map.of("Content-Type", List.of(contentType)))
+					.body(NOT_FOUND_BODY.getBytes(getCharset()))
 					.build();
 		}
 

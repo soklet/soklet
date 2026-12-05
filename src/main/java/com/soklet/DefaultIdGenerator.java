@@ -101,7 +101,7 @@ final class DefaultIdGenerator implements IdGenerator<String> {
 	@Override
 	public String generateId(@NonNull Request request) {
 		requireNonNull(request);
-		return format("%s%s", getIdPrefix(), getIdGenerator().getAndIncrement());
+		return getIdPrefix() + getIdGenerator().getAndIncrement();
 	}
 
 	@NonNull

@@ -138,7 +138,9 @@ public final class HostHeaderValidator {
 	}
 
 	private static boolean isValidHostName(@NonNull String host) {
-		return isValidIpv4Address(host) || isValidRegName(host);
+		// Every IPv4address is also a reg-name: it is nonempty and has only digits and dots,
+		// which are unreserved characters. So the reg-name check alone decides.
+		return isValidRegName(host);
 	}
 
 	private static boolean isValidPort(@NonNull String port) {

@@ -147,9 +147,34 @@
   the built-in authorizers echo the request's header names in the order
   received. Authorizers also see the available methods in declaration order.
   Order doesn't affect equality.
-- MCP request processing is split into smaller methods so HotSpot can
-  JIT-compile it. Its main method had exceeded the JIT's 8,000-byte limit, so
-  it ran in the interpreter on every MCP request.
+- MCP request processing and SSE handshake handling are split into smaller
+  methods so HotSpot can JIT-compile them. Their main methods had exceeded the
+  JIT's 8,000-byte limit, so they ran in the interpreter on every MCP request
+  and every SSE handshake.
+- The built-in HTTP server does less work per request. Responses are
+  byte-for-byte the same.
+  - It attempts to write the response head and a byte-array body together
+    when they fit in 32 KiB, reducing separate writes for small responses.
+  - Request paths that start with `/` are normalized without `java.net.URI`.
+    Percent-decoding and header validation skip their percent-escape work
+    for values with no `%`. With the built-in resolver, routing no longer
+    copies HEAD and unmatched requests, except for the `OPTIONS` lookup of a
+    cross-origin request.
+  - Response headers are copied less often, and metrics messages and the
+    default request ID no longer call `String.format`.
+  - The event loop reuses one request-read timer per connection instead of
+    creating and queueing one for each request, keeps read interest registered
+    while a request is handled, and schedules the write-idle timer only when
+    output remains after the first write. Timeout deadlines are unchanged.
+  - `MetricsCollector.defaultInstance()` no longer creates two sets per request.
+- Response write durations passed to `didWriteResponse` and
+  `didFailToWriteResponse` now come from `System.nanoTime()`, so a wall-clock
+  adjustment can no longer make one negative or very large.
+- The built-in HTTP server no longer calls `willAcceptRequest`,
+  `didAcceptRequest`, `willReadRequest` and `didReadRequest` on Soklet's own
+  lifecycle observer and metrics collectors, which do nothing in them. Custom
+  observers and collectors receive every call, as before. A Mockito spy of the
+  default collector no longer sees these four calls for HTTP requests.
 
 ## 4.0.0 (2026-11-13)
 

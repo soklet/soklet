@@ -546,6 +546,21 @@ public final class Soklet {
 		}
 	}
 
+	/**
+	 * {@link #handleRequest(Request, ServerType, Consumer)} for a caller that already holds
+	 * {@code executionOwner}'s execution scope on this thread. Entering this instance's own scope
+	 * again would only raise and restore that token's depth, so the owner of this instance skips it.
+	 */
+	void handleRequestWithinExecution(@NonNull SokletDirectLifecycle executionOwner,
+																		@NonNull Request request,
+																		@NonNull ServerType serverType,
+																		@NonNull Consumer<@NonNull HttpRequestResult> requestResultConsumer) {
+		if (sameInstance(executionOwner, this.directLifecycle))
+			handleRequestWithinLifecycle(request, serverType, requestResultConsumer);
+		else
+			handleRequest(request, serverType, requestResultConsumer);
+	}
+
 	private void handleRequestWithinLifecycle(@NonNull Request request,
 														 @NonNull ServerType serverType,
 														 @NonNull Consumer<@NonNull HttpRequestResult> requestResultConsumer) {
@@ -686,7 +701,7 @@ public final class Soklet {
 			}
 
 			safelyCollectMetrics.accept(
-					format("An exception occurred while invoking %s::didStartRequestHandling", MetricsCollector.class.getSimpleName()),
+					"An exception occurred while invoking MetricsCollector::didStartRequestHandling",
 					(metricsInvocation) -> metricsInvocation.didStartRequestHandling(serverType, request, resourceMethodHolder.get()));
 		};
 
@@ -902,10 +917,10 @@ public final class Soklet {
 						}
 
 						safelyCollectMetrics.accept(
-								format("An exception occurred while invoking %s::willWriteResponse", MetricsCollector.class.getSimpleName()),
+								"An exception occurred while invoking MetricsCollector::willWriteResponse",
 								(metricsInvocation) -> metricsInvocation.willWriteResponse(serverType, requestHolder.get(), resourceMethodHolder.get(), marshaledResponseHolder.get()));
 
-						Instant responseWriteStarted = Instant.now();
+						long responseWriteStartedNanos = System.nanoTime();
 
 						try {
 							HttpRequestResult requestResult = requestResultHolder.get();
@@ -918,8 +933,8 @@ public final class Soklet {
 										.resourceMethod(resourceMethodHolder.get())
 										.build());
 
-							Instant responseWriteFinished = Instant.now();
-							Duration responseWriteDuration = Duration.between(responseWriteStarted, responseWriteFinished);
+							long responseWriteFinishedNanos = System.nanoTime();
+							Duration responseWriteDuration = Duration.ofNanos(Math.max(0L, responseWriteFinishedNanos - responseWriteStartedNanos));
 
 							try {
 								lifecycleObserver.didWriteResponse(serverType, requestHolder.get(), resourceMethodHolder.get(), marshaledResponseHolder.get(), responseWriteDuration);
@@ -939,15 +954,15 @@ public final class Soklet {
 							}
 
 							safelyCollectMetrics.accept(
-									format("An exception occurred while invoking %s::didWriteResponse", MetricsCollector.class.getSimpleName()),
+									"An exception occurred while invoking MetricsCollector::didWriteResponse",
 									(metricsInvocation) -> metricsInvocation.didWriteResponse(serverType, requestHolder.get(), resourceMethodHolder.get(),
 											marshaledResponseHolder.get(), responseWriteDuration));
 						} catch (Throwable t) {
 							didFinishResponseWritingCompleted.set(true);
 							throwables.add(t);
 
-							Instant responseWriteFinished = Instant.now();
-							Duration responseWriteDuration = Duration.between(responseWriteStarted, responseWriteFinished);
+							long responseWriteFinishedNanos = System.nanoTime();
+							Duration responseWriteDuration = Duration.ofNanos(Math.max(0L, responseWriteFinishedNanos - responseWriteStartedNanos));
 
 							try {
 								lifecycleObserver.didFailToWriteResponse(serverType, requestHolder.get(), resourceMethodHolder.get(), marshaledResponseHolder.get(), responseWriteDuration, t);
@@ -965,7 +980,7 @@ public final class Soklet {
 							}
 
 							safelyCollectMetrics.accept(
-									format("An exception occurred while invoking %s::didFailToWriteResponse", MetricsCollector.class.getSimpleName()),
+									"An exception occurred while invoking MetricsCollector::didFailToWriteResponse",
 									(metricsInvocation) -> metricsInvocation.didFailToWriteResponse(serverType, requestHolder.get(), resourceMethodHolder.get(),
 											marshaledResponseHolder.get(), responseWriteDuration, t));
 						}
@@ -974,7 +989,7 @@ public final class Soklet {
 								System.nanoTime() - processingStartedNanos));
 
 						safelyCollectMetrics.accept(
-								format("An exception occurred while invoking %s::didFinishRequestHandling", MetricsCollector.class.getSimpleName()),
+								"An exception occurred while invoking MetricsCollector::didFinishRequestHandling",
 								(metricsInvocation) -> streamObservation.finishRequestMetrics(metricsInvocation, serverType, resourceMethodHolder.get(), marshaledResponseHolder.get(), processingDuration, Collections.unmodifiableList(throwables)));
 
 					MarshaledResponse finishedResponse = marshaledResponseHolder.get();
@@ -1063,12 +1078,12 @@ public final class Soklet {
 				}
 
 				safelyCollectMetrics.accept(
-						format("An exception occurred while invoking %s::willWriteResponse", MetricsCollector.class.getSimpleName()),
+						"An exception occurred while invoking MetricsCollector::willWriteResponse",
 						(metricsInvocation) -> metricsInvocation.willWriteResponse(serverType, requestHolder.get(), resourceMethodHolder.get(), marshaledResponseHolder.get()));
 			}
 
 			try {
-				Instant responseWriteStarted = Instant.now();
+				long responseWriteStartedNanos = System.nanoTime();
 
 				if (!didFinishResponseWritingCompleted.get()) {
 					try {
@@ -1082,8 +1097,8 @@ public final class Soklet {
 									.resourceMethod(resourceMethodHolder.get())
 									.build());
 
-						Instant responseWriteFinished = Instant.now();
-						Duration responseWriteDuration = Duration.between(responseWriteStarted, responseWriteFinished);
+						long responseWriteFinishedNanos = System.nanoTime();
+						Duration responseWriteDuration = Duration.ofNanos(Math.max(0L, responseWriteFinishedNanos - responseWriteStartedNanos));
 
 						try {
 							lifecycleObserver.didWriteResponse(serverType, requestHolder.get(), resourceMethodHolder.get(), marshaledResponseHolder.get(), responseWriteDuration);
@@ -1101,14 +1116,14 @@ public final class Soklet {
 						}
 
 						safelyCollectMetrics.accept(
-								format("An exception occurred while invoking %s::didWriteResponse", MetricsCollector.class.getSimpleName()),
+								"An exception occurred while invoking MetricsCollector::didWriteResponse",
 								(metricsInvocation) -> metricsInvocation.didWriteResponse(serverType, requestHolder.get(), resourceMethodHolder.get(),
 										marshaledResponseHolder.get(), responseWriteDuration));
 					} catch (Throwable t2) {
 						throwables.add(t2);
 
-						Instant responseWriteFinished = Instant.now();
-						Duration responseWriteDuration = Duration.between(responseWriteStarted, responseWriteFinished);
+						long responseWriteFinishedNanos = System.nanoTime();
+						Duration responseWriteDuration = Duration.ofNanos(Math.max(0L, responseWriteFinishedNanos - responseWriteStartedNanos));
 
 						try {
 							lifecycleObserver.didFailToWriteResponse(serverType, requestHolder.get(), resourceMethodHolder.get(), marshaledResponseHolder.get(), responseWriteDuration, t2);
@@ -1126,7 +1141,7 @@ public final class Soklet {
 						}
 
 						safelyCollectMetrics.accept(
-								format("An exception occurred while invoking %s::didFailToWriteResponse", MetricsCollector.class.getSimpleName()),
+								"An exception occurred while invoking MetricsCollector::didFailToWriteResponse",
 								(metricsInvocation) -> metricsInvocation.didFailToWriteResponse(serverType, requestHolder.get(), resourceMethodHolder.get(),
 										marshaledResponseHolder.get(), responseWriteDuration, t2));
 					}
@@ -1137,7 +1152,7 @@ public final class Soklet {
 							System.nanoTime() - processingStartedNanos));
 
 					safelyCollectMetrics.accept(
-							format("An exception occurred while invoking %s::didFinishRequestHandling", MetricsCollector.class.getSimpleName()),
+							"An exception occurred while invoking MetricsCollector::didFinishRequestHandling",
 							(metricsInvocation) -> streamObservation.finishRequestMetrics(metricsInvocation, serverType, resourceMethodHolder.get(), marshaledResponseHolder.get(), processingDuration, Collections.unmodifiableList(throwables)));
 
 					MarshaledResponse finishedResponse = marshaledResponseHolder.get();
@@ -1241,10 +1256,8 @@ public final class Soklet {
 				}
 			} else if (request.getHttpMethod() == HttpMethod.HEAD && serverType == ServerType.HTTP) {
 				// If there's a matching GET resource method for this HEAD request, then invoke it
-				Request headGetRequest = request.copy().httpMethod(HttpMethod.GET).finish();
 				ResourceMethod headGetResourceMethod =
-						validateResolvedResourceMethod(resourceMethodResolver
-								.resourceMethodForRequest(headGetRequest, serverType)
+						validateResolvedResourceMethod(resourceMethodForHttpMethod(request, HttpMethod.GET, resourceMethodResolver, serverType)
 								.orElse(null));
 
 				if (headGetResourceMethod != null)
@@ -1626,10 +1639,10 @@ public final class Soklet {
 		if (completedPostProcessingToken != null)
 			response = response.markPostProcessed(completedPostProcessingToken);
 		response = normalizeBodylessMarshaledResponse(request, response);
-		if (!suppressContentLength) response = applyContentLengthIfApplicable(request, response);
-		if (!response.getHeaders().containsKey("Date"))
-			response = response.copy().headers(headers -> headers.put("Date", List.of(HttpDate.currentSecondHeaderValue()))).finish();
-		return response;
+		// Content-Length, then a missing Date, are appended in one derivation.
+		String contentLength = suppressContentLength ? null : automaticContentLength(request, response);
+		String date = response.getHeaders().containsKey("Date") ? null : HttpDate.currentSecondHeaderValue();
+		return response.appendingHeaders("Content-Length", contentLength, "Date", date);
 	}
 
 	@NonNull
@@ -1655,26 +1668,24 @@ public final class Soklet {
 		requireNonNull(request);
 		requireNonNull(marshaledResponse);
 
+		return marshaledResponse.appendingHeaders("Content-Length", automaticContentLength(request, marshaledResponse), null, null);
+	}
+
+	// The automatic Content-Length value, or null when the response streams, already frames its body, or omits length.
+	@Nullable
+	private String automaticContentLength(@NonNull Request request, @NonNull MarshaledResponse marshaledResponse) {
 		if (marshaledResponse.isStreaming())
-			return marshaledResponse;
+			return null;
 
-		Set<String> normalizedHeaderNames = marshaledResponse.getHeaders().keySet().stream()
-				.map(headerName -> headerName.toLowerCase(Locale.US))
-				.collect(Collectors.toSet());
-
-		// If Content-Length is already specified, don't do anything
-		if (normalizedHeaderNames.contains("content-length") || normalizedHeaderNames.contains("transfer-encoding"))
-			return marshaledResponse;
+		// If Content-Length is already specified, don't do anything (header lookup ignores case)
+		if (marshaledResponse.getHeaders().containsKey("Content-Length") || marshaledResponse.getHeaders().containsKey("Transfer-Encoding"))
+			return null;
 
 		if (shouldOmitAutomaticContentLength(request, marshaledResponse))
-			return marshaledResponse;
+			return null;
 
 		// If Content-Length is not specified, specify as the number of bytes in the body
-		return marshaledResponse.copy()
-				.headers((mutableHeaders) -> {
-					String contentLengthHeaderValue = String.valueOf(marshaledResponse.getBodyLength());
-					mutableHeaders.put("Content-Length", List.of(contentLengthHeaderValue));
-				}).finish();
+		return String.valueOf(marshaledResponse.getBodyLength());
 	}
 
 	private boolean shouldOmitAutomaticContentLength(@NonNull Request request,
@@ -1733,11 +1744,9 @@ public final class Soklet {
 		Map<HttpMethod, ResourceMethod> matchingResourceMethodsByHttpMethod = new LinkedHashMap<>(HttpMethod.values().length);
 
 		for (HttpMethod httpMethod : HttpMethod.values()) {
-			// Make a quick copy of the request to see if other paths match
-			Request otherRequest = request.copy().httpMethod(httpMethod).finish();
+			// See if other paths match the request with this HTTP method
 			ResourceMethod resourceMethod =
-					validateResolvedResourceMethod(resourceMethodResolver
-							.resourceMethodForRequest(otherRequest, serverType)
+					validateResolvedResourceMethod(resourceMethodForHttpMethod(request, httpMethod, resourceMethodResolver, serverType)
 							.orElse(null));
 
 			if (resourceMethod != null)
@@ -1747,6 +1756,19 @@ public final class Soklet {
 		return matchingResourceMethodsByHttpMethod;
 	}
 
+	// Resolves the request as if it used httpMethod. The default resolver reads only the method and resource path,
+	// so it is probed without building a copy. Other resolvers get a real copy, as does an OPTIONS probe of a
+	// request with an Origin header: building that copy extracts a CORS preflight, which can throw.
+	@NonNull
+	private static Optional<@NonNull ResourceMethod> resourceMethodForHttpMethod(@NonNull Request request,
+			@NonNull HttpMethod httpMethod, @NonNull ResourceMethodResolver resourceMethodResolver, @NonNull ServerType serverType) {
+		if (resourceMethodResolver instanceof DefaultResourceMethodResolver defaultResourceMethodResolver
+				&& (httpMethod != HttpMethod.OPTIONS || (request.getCors().isEmpty() && request.getCorsPreflight().isEmpty())))
+			return defaultResourceMethodResolver.resourceMethodFor(httpMethod, request, serverType);
+
+		return resourceMethodResolver.resourceMethodForRequest(request.copy().httpMethod(httpMethod).finish(), serverType);
+	}
+
 	@Nullable
 	private static ResourceMethod resolveResourceMethodForRequest(@NonNull Request request,
 			@NonNull ResourceMethodResolver resourceMethodResolver, @NonNull ServerType serverType) {
@@ -1754,10 +1776,9 @@ public final class Soklet {
 				.resourceMethodForRequest(request, serverType).orElse(null));
 		if (resourceMethod == null && request.getHttpMethod() == HttpMethod.HEAD && serverType == ServerType.HTTP) {
 			// Resolve the GET fallback before observers/interceptors see routing metadata.
-			// Only the lookup copy becomes GET; the application still receives HEAD.
-			Request getRequest = request.copy().httpMethod(HttpMethod.GET).finish();
-			resourceMethod = validateResolvedResourceMethod(resourceMethodResolver
-					.resourceMethodForRequest(getRequest, serverType).orElse(null));
+			// Only the lookup becomes GET; the application still receives HEAD.
+			resourceMethod = validateResolvedResourceMethod(resourceMethodForHttpMethod(request, HttpMethod.GET,
+					resourceMethodResolver, serverType).orElse(null));
 		}
 		return resourceMethod;
 	}

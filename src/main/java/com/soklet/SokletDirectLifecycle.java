@@ -2626,7 +2626,7 @@ final class SokletDirectLifecycle {
 			}
 			try (AdmissionFence.Admission ignoredAdmission = admission;
 				 LifecycleExecutionContext.Scope ignoredExecution = enterExecution()) {
-				this.soklet.handleRequest(request, ServerType.HTTP, consumer);
+				this.soklet.handleRequestWithinExecution(this, request, ServerType.HTTP, consumer);
 			}
 		};
 	}
@@ -2643,7 +2643,7 @@ final class SokletDirectLifecycle {
 			}
 			try (AdmissionFence.Admission ignoredAdmission = admission;
 				 LifecycleExecutionContext.Scope ignoredExecution = enterExecution()) {
-				this.soklet.handleRequest(request, ServerType.SSE, consumer);
+				this.soklet.handleRequestWithinExecution(this, request, ServerType.SSE, consumer);
 			}
 		};
 	}

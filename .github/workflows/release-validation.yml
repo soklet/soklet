@@ -21,14 +21,12 @@ on:
         type: string
       toystore_ref:
         description: Git ref containing the combined Toy Store 4.1.0 port
-        required: false
+        required: true
         type: string
-        default: main
       barebones_ref:
-        description: Git ref for barebones
-        required: false
+        description: Git ref containing the Barebones app and the exact JDK 21 candidate JAR
+        required: true
         type: string
-        default: main
 
 concurrency:
   group: release-verification-${{ inputs.candidate_commit || github.ref }}
@@ -153,7 +151,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: soklet/soklet-servlet-javax
-          ref: ${{ matrix.adapters == 'candidate' && (inputs.javax_ref || '3df9d30b48216062e761ebfba359c6eab2133663') || matrix.adapters }}
+          ref: ${{ matrix.adapters == 'candidate' && (inputs.javax_ref || '8f373ce5a1ca69e074a799543a2c5d38b58ea08a') || matrix.adapters }}
           persist-credentials: false
           path: soklet-servlet-javax
 
@@ -161,7 +159,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: soklet/soklet-servlet-jakarta
-          ref: ${{ matrix.adapters == 'candidate' && (inputs.jakarta_ref || '017fb7b21cf74a6d8f46f9ef11666484a467406e') || matrix.adapters }}
+          ref: ${{ matrix.adapters == 'candidate' && (inputs.jakarta_ref || 'dc4ad1fb656483efdbb97962bf22ab4e0f65eb10') || matrix.adapters }}
           persist-credentials: false
           path: soklet-servlet-jakarta
 
@@ -169,7 +167,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: soklet/soklet-otel
-          ref: ${{ matrix.adapters == 'candidate' && (inputs.otel_ref || '645dee3bb0882af8a894d72c3e91280dddc6e381') || matrix.adapters }}
+          ref: ${{ matrix.adapters == 'candidate' && (inputs.otel_ref || '3f2ecce468b92b66f6c590a221cda77865761245') || matrix.adapters }}
           persist-credentials: false
           path: soklet-otel
 
@@ -178,7 +176,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: soklet/toystore-app
-          ref: ${{ inputs.toystore_ref || 'main' }}
+          ref: ${{ inputs.toystore_ref }}
           persist-credentials: false
           path: toystore-app
 
@@ -187,7 +185,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: soklet/barebones-app
-          ref: ${{ inputs.barebones_ref || 'main' }}
+          ref: ${{ inputs.barebones_ref }}
           persist-credentials: false
           path: barebones-app
 

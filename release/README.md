@@ -26,24 +26,31 @@ candidates against the selected core JAR. By default it uses the reviewed adapte
 commits pinned in the [workflow](../.github/workflows/release-validation.yml).
 Use `javax_ref`, `jakarta_ref`, and `otel_ref` to select subsequent commits or
 release tags. A second job builds the published `v2.0.0` adapter sources against
-the same JAR. Toy Store and Barebones both default to `main`. Select a Toy Store
-revision containing the combined 4.1 port and a Barebones revision containing
-the exact candidate JAR with `toystore_ref` and `barebones_ref` if needed.
+the same JAR. Supply `toystore_ref` for the Toy Store revision containing the
+combined 4.1 port and `barebones_ref` for the Barebones revision containing
+the exact candidate JAR. After committing the final core sources, refresh the
+bundled JAR from that revision's JDK 21 publication build and compare its SHA-256
+before committing the Barebones update.
+
+For example, dispatch **Release Verification** from `sse-audience-selection` with
+the full core commit SHA in `candidate_commit` and the corresponding full Toy
+Store and Barebones commit SHAs in `toystore_ref` and `barebones_ref`.
 
 The workflow resolves `candidate_commit` to one core commit at the start and
-checks out that core SHA in the build and consumer jobs. With no input,
-it uses the dispatch commit. Retrying a failed build or consumer reuses the
-successful resolver's SHA. Rerunning all jobs resolves an explicitly supplied
-branch again. Supply a commit SHA to keep that revision across full reruns.
+checks out that core SHA in the build and consumer jobs. If `candidate_commit`
+is omitted, it uses the dispatch commit. Retrying a failed build or consumer
+reuses the successful resolver's SHA. Rerunning all jobs resolves an explicitly
+supplied branch again. Supply a commit SHA to keep that revision across full reruns.
 
 Publication inputs use one artifact name per workflow run. Retrying a failed
 consumer reuses the successful JDK 21 build; rerunning that build replaces the
 artifact. Upload failure fails the producer so a failed-job retry can recover.
 Diagnostic test-result artifacts remain separate for each attempt.
 
-Normal CI retains static analysis, protocol conformance, documentation, packaged
-consumer, fuzz, and soak checks. The advisory API report compares the candidate
-with the published 4.0.0 JAR and lists removed or incompatible public and protected symbols.
+Pushes to `sse-audience-selection` run normal CI, which retains static analysis,
+protocol conformance, documentation, packaged consumer, fuzz, and soak checks.
+The advisory API report compares the candidate with the published 4.0.0 JAR
+and lists removed or incompatible public and protected symbols.
 Run it locally with `sh scripts/api-diff/verify.sh`.
 
 The standalone inventory and historical-evidence verifiers remain available for
@@ -143,10 +150,21 @@ deployment order, or G4/U9/G5 dependency. Website edits and deployments do not
 invalidate a library candidate or its receipts. Earlier website-gate records
 remain historical provenance, not current requirements.
 
-The site's own documentation, build, and source-link checks remain useful
-content-quality checks. The four packaged Javadoc sites retain their accepted
-artifact provenance, payload-parity, and publication contracts in the
-[G5 runbook](G5_RELEASE_RUNBOOK.md#9-import-and-deploy-all-four-packaged-javadoc-sites).
+The site's own documentation, build, and source-link checks remain useful.
+Before deploying pages that reference the 4.1 migration guide or new API
+members, check those destinations on the public core branch and Javadoc sites.
+
+Use the packaged Javadoc JARs for Soklet 4.1.0 and the javax, Jakarta, and
+OpenTelemetry adapters 2.1.0. Each Javadoc site checkout has an importer that
+verifies the JAR's SHA-256 and extracts it into a new directory for inspection:
+
+```sh
+python3 scripts/import-javadoc.py --jar /path/to/soklet-4.1.0-javadoc.jar \
+  --sha256 "$JAVADOC_SHA256" --output /path/to/new-preview
+```
+
+Run this from the corresponding Javadoc site checkout and use the checksum
+from the selected build. Verify the generated site before publishing it.
 
 ## Historical release notes (superseded 2026-11-12)
 

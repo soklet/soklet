@@ -2647,6 +2647,7 @@ public interface MetricsCollector {
 		private final RouteType routeType;
 		@Nullable
 		private final ResourcePathDeclaration resourcePathDeclaration;
+		private final int hash;
 
 		/**
 		 * Creates an HTTP route key.
@@ -2662,6 +2663,7 @@ public interface MetricsCollector {
 			validateRouteDimensions(routeType, resourcePathDeclaration);
 			this.routeType = routeType;
 			this.resourcePathDeclaration = resourcePathDeclaration;
+			this.hash = Objects.hash(this.method, this.routeType, this.resourcePathDeclaration);
 		}
 
 		/** @return HTTP method */
@@ -2696,7 +2698,7 @@ public interface MetricsCollector {
 		/** @return value-based hash code */
 		@Override
 		public int hashCode() {
-			return Objects.hash(this.method, this.routeType, this.resourcePathDeclaration);
+			return this.hash;
 		}
 
 		/** @return diagnostic rendering of the HTTP route dimensions */
@@ -2763,6 +2765,7 @@ public interface MetricsCollector {
 		private final ResourcePathDeclaration resourcePathDeclaration;
 		@NonNull
 		private final String statusClass;
+		private final int hash;
 
 		/**
 		 * Creates an HTTP route and status key.
@@ -2784,6 +2787,8 @@ public interface MetricsCollector {
 			this.routeType = routeType;
 			this.resourcePathDeclaration = resourcePathDeclaration;
 			this.statusClass = requireStatusClass(statusClass);
+			this.hash = Objects.hash(this.method, this.routeType, this.resourcePathDeclaration,
+					this.statusClass);
 		}
 
 		/** @return HTTP method */
@@ -2825,8 +2830,7 @@ public interface MetricsCollector {
 		/** @return value-based hash code */
 		@Override
 		public int hashCode() {
-			return Objects.hash(this.method, this.routeType, this.resourcePathDeclaration,
-					this.statusClass);
+			return this.hash;
 		}
 
 		/** @return diagnostic rendering of the HTTP route and status dimensions */

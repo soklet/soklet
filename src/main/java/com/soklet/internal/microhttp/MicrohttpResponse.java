@@ -288,6 +288,12 @@ public final class MicrohttpResponse {
     }
 
     @NonNull WritableSource writableSource(byte @NonNull [] serializedHead) throws IOException {
+        if (body != null && !streaming && (long) serializedHead.length + body.length <= 32 * 1024) {
+            byte[] combined = Arrays.copyOf(serializedHead, serializedHead.length + body.length);
+            System.arraycopy(body, 0, combined, serializedHead.length, body.length);
+            WritableSource single = new ByteBufferWritableSource(ByteBuffer.wrap(combined));
+            return bodyTerminationState == null ? single : new BodyTerminationWritableSource(single, bodyTerminationState);
+        }
         return new CompositeWritableSource(List.of(
                 new ByteBufferWritableSource(ByteBuffer.wrap(serializedHead)),
                 newBodySource()));

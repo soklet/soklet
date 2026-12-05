@@ -1414,7 +1414,13 @@ public final class Request {
 		requireNonNull(headers);
 
 		// Preserve duplicate traceparent occurrences for both physical and map-backed requests.
-		return TraceContext.fromHeaderValues(headers.values("traceparent"), headers.values("tracestate"));
+		List<String> traceparentHeaderValues = headers.values("traceparent");
+
+		// TraceContext ignores tracestate unless there is exactly one traceparent, so skip that lookup.
+		if (traceparentHeaderValues.size() != 1)
+			return Optional.empty();
+
+		return TraceContext.fromHeaderValues(traceparentHeaderValues, headers.values("tracestate"));
 	}
 
 	private interface RequestHeaders {

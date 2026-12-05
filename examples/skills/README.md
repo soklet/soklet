@@ -23,7 +23,7 @@ Run these commands from the Soklet repository root, replacing the candidate JAR
 path with the packaged candidate you want to exercise:
 
 ```sh
-export SOKLET_CANDIDATE_JAR=/absolute/path/to/soklet-4.0.0-candidate.jar
+export SOKLET_CANDIDATE_JAR=/absolute/path/to/soklet-4.1.0.jar
 SOKLET_SKILLS_CLASSES=$(mktemp -d)
 javac --release 21 -proc:none \
   -cp "$SOKLET_CANDIDATE_JAR" \

@@ -22,6 +22,8 @@ import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.Immutable;
 import javax.annotation.concurrent.ThreadSafe;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -602,22 +604,33 @@ final class LifecycleExecutionContext {
 	}
 
 	static final class Scope implements AutoCloseable {
+		// Closes at most once, like an AtomicBoolean, without a second allocation per scope.
+		@NonNull
+		private static final VarHandle CLOSED;
+
+		static {
+			try {
+				CLOSED = MethodHandles.lookup().findVarHandle(Scope.class, "closed", boolean.class);
+			} catch (ReflectiveOperationException e) {
+				throw new ExceptionInInitializerError(e);
+			}
+		}
+
 		@NonNull
 		private final Object ownerToken;
 		@Nullable
 		private final Object graphOwnerToken;
-		@NonNull
-		private final AtomicBoolean closed;
+		@SuppressWarnings("unused") // Accessed only through CLOSED
+		private volatile boolean closed;
 
 		private Scope(@NonNull Object ownerToken, @Nullable Object graphOwnerToken) {
 			this.ownerToken = requireNonNull(ownerToken);
 			this.graphOwnerToken = graphOwnerToken;
-			this.closed = new AtomicBoolean();
 		}
 
 		@Override
 		public void close() {
-			if (!this.closed.compareAndSet(false, true))
+			if (!CLOSED.compareAndSet(this, false, true))
 				return;
 			IdentityHashMap<Object, Integer> depths = DEPTHS.get();
 			if (depths == null)

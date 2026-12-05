@@ -3,7 +3,7 @@ package com.soklet.internal.microhttp;
 import org.jspecify.annotations.NonNull;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.SortedSet;
@@ -30,7 +30,11 @@ class Scheduler {
     Scheduler(@NonNull Clock clock) {
         this.clock = clock;
         this.clockOrigin = clock.nanoTime();
-        this.tasks = new TreeSet<>(Comparator.comparing((Task t) -> t.time).thenComparing(t -> t.id));
+        // Compare primitive fields directly; key-extractor comparators box both longs on every comparison.
+        this.tasks = new TreeSet<>((a, b) -> {
+            int c = Long.compare(a.time, b.time);
+            return c != 0 ? c : Long.compare(a.id, b.id);
+        });
     }
 
     int size() {
@@ -51,6 +55,37 @@ class Scheduler {
     }
 
     @NonNull Cancelable schedule(@NonNull Runnable task, @NonNull Duration duration) {
+        Task t = new Task(task);
+        reschedule(t, deadlineAfter(duration));
+        return t;
+    }
+
+    /**
+     * Creates a task that is not queued. Queue it with {@link #reschedule(Task, long)}; it can be queued again after it
+     * runs or is canceled, without allocating.
+     */
+    @NonNull Task newTask(@NonNull Runnable task) {
+        return new Task(task);
+    }
+
+    /** Queues the task to run at the deadline, first removing it from the queue if it is already queued. */
+    void reschedule(@NonNull Task task, long deadline) {
+        if (task.queued)
+            tasks.remove(task);
+        // The comparator reads time and id, so change them only while the task is out of the set.
+        task.time = deadline;
+        task.id = counter++;
+        tasks.add(task);
+        task.queued = true;
+    }
+
+    /** The current time on this scheduler's clock, comparable with deadlines. */
+    long now() {
+        return elapsedNanos();
+    }
+
+    /** The deadline that is the given duration from now, saturating at the end of the clock's range. */
+    long deadlineAfter(@NonNull Duration duration) {
         if (duration.isNegative())
             throw new IllegalArgumentException("Scheduled duration must not be negative");
         long delay;
@@ -60,24 +95,29 @@ class Scheduler {
             delay = Long.MAX_VALUE;
         }
         long now = elapsedNanos();
-        long deadline = delay > Long.MAX_VALUE - now ? Long.MAX_VALUE : now + delay;
-        Task t = new Task(task, deadline, counter++);
-        tasks.add(t);
-        return t;
+        return delay > Long.MAX_VALUE - now ? Long.MAX_VALUE : now + delay;
     }
 
-	    @NonNull List<@NonNull Runnable> expired() {
-	        long time = elapsedNanos();
-	        List<Runnable> result = new ArrayList<>();
-	        Iterator<Task> it = tasks.iterator();
-	        while (it.hasNext()) {
-	            Task item = it.next();
-	            if (item.time > time) {
-	                break;
-	            }
-	            result.add(item.task);
-	            it.remove();
-	        }
+    // Callers only read the result, so returning the shared empty list is safe.
+    @SuppressWarnings("MixedMutabilityReturnType")
+    @NonNull List<@NonNull Runnable> expired() {
+        // The event loop polls every turn; most turns have nothing due, so allocate nothing.
+        if (tasks.isEmpty())
+            return Collections.emptyList();
+        long time = elapsedNanos();
+        if (tasks.first().time > time)
+            return Collections.emptyList();
+        List<Runnable> result = new ArrayList<>();
+        Iterator<Task> it = tasks.iterator();
+        while (it.hasNext()) {
+            Task item = it.next();
+            if (item.time > time) {
+                break;
+            }
+            result.add(item.task);
+            it.remove();
+            item.queued = false;
+        }
         return result;
     }
 
@@ -91,18 +131,29 @@ class Scheduler {
 
     class Task implements Cancelable {
         final @NonNull Runnable task;
-        final long time;
-        final long id;
+        long time;
+        long id;
+        boolean queued;
 
-        Task(@NonNull Runnable task, long time, long id) {
+        Task(@NonNull Runnable task) {
             this.task = task;
-            this.time = time;
-            this.id = id;
+        }
+
+        /** Whether the task is waiting in the queue: false after it is returned by {@link #expired()} or canceled. */
+        boolean isQueued() {
+            return queued;
+        }
+
+        long time() {
+            return time;
         }
 
         @Override
         public void cancel() {
-            tasks.remove(this);
+            if (queued) {
+                tasks.remove(this);
+                queued = false;
+            }
         }
     }
 

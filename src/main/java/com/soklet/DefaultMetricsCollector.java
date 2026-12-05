@@ -307,33 +307,8 @@ final class DefaultMetricsCollector implements MetricsCollector {
 		}
 	}
 
-	@Override
-	public void willAcceptRequest(@NonNull ServerType serverType,
-																@Nullable InetSocketAddress remoteAddress,
-																@Nullable String requestTarget) {
-		requireNonNull(serverType);
-	}
-
-	@Override
-	public void didAcceptRequest(@NonNull ServerType serverType,
-															 @Nullable InetSocketAddress remoteAddress,
-															 @Nullable String requestTarget) {
-		requireNonNull(serverType);
-	}
-
-	@Override
-	public void willReadRequest(@NonNull ServerType serverType,
-															@Nullable InetSocketAddress remoteAddress,
-															@Nullable String requestTarget) {
-		requireNonNull(serverType);
-	}
-
-	@Override
-	public void didReadRequest(@NonNull ServerType serverType,
-														 @Nullable InetSocketAddress remoteAddress,
-														 @Nullable String requestTarget) {
-		requireNonNull(serverType);
-	}
+	// willAcceptRequest, didAcceptRequest, willReadRequest and didReadRequest record nothing here.
+	// Keeping the interface's no-op defaults lets built-in transports skip those callbacks.
 
 	@Override
 	public void didFailToReadRequest(@NonNull ServerType serverType,
@@ -2361,8 +2336,10 @@ final class DefaultMetricsCollector implements MetricsCollector {
 	private static final class RequestState {
 		@NonNull
 		private final IdentityKey<@NonNull Request> identityKey;
-		@NonNull
-		private final Set<@NonNull IdentityKey<@NonNull Request>> identityKeys;
+		// Keys added after construction. Almost every request has only its first key, so the set is created lazily.
+		// Guarded by this state's monitor.
+		@Nullable
+		private Set<@NonNull IdentityKey<@NonNull Request>> additionalIdentityKeys;
 		@NonNull
 		private final Object requestId;
 		private final long startedAtNanos;
@@ -2389,8 +2366,6 @@ final class DefaultMetricsCollector implements MetricsCollector {
 												 @NonNull RouteType routeType,
 												 @Nullable ResourcePathDeclaration route) {
 			this.identityKey = requireNonNull(identityKey);
-			this.identityKeys = new HashSet<>();
-			this.identityKeys.add(identityKey);
 			this.requestId = requireNonNull(requestId);
 			this.startedAtNanos = startedAtNanos;
 			this.method = requireNonNull(method);
@@ -2410,12 +2385,20 @@ final class DefaultMetricsCollector implements MetricsCollector {
 		}
 
 		void addIdentityKey(@NonNull IdentityKey<@NonNull Request> identityKey) {
-			this.identityKeys.add(requireNonNull(identityKey));
+			requireNonNull(identityKey);
+
+			if (identityKey.equals(this.identityKey))
+				return;
+
+			if (this.additionalIdentityKeys == null)
+				this.additionalIdentityKeys = new HashSet<>();
+
+			this.additionalIdentityKeys.add(identityKey);
 		}
 
 		@NonNull
-		Set<@NonNull IdentityKey<@NonNull Request>> getIdentityKeys() {
-			return this.identityKeys;
+		Set<@NonNull IdentityKey<@NonNull Request>> getAdditionalIdentityKeys() {
+			return this.additionalIdentityKeys == null ? Set.of() : this.additionalIdentityKeys;
 		}
 
 		@NonNull
@@ -2456,39 +2439,59 @@ final class DefaultMetricsCollector implements MetricsCollector {
 	}
 
 	private static final class RequestIdStateBucket {
-		@NonNull
-		private final Set<@NonNull RequestState> states;
+		// A bucket almost always holds one state, so the set is created only when a second state shares the request ID.
+		// RequestState uses identity equality, as the set did.
+		@Nullable
+		private RequestState singleState;
+		@Nullable
+		private Set<@NonNull RequestState> states;
 		private boolean collisionObserved;
 
-		private RequestIdStateBucket() {
-			this.states = new HashSet<>();
-		}
-
 		synchronized void add(@NonNull RequestState state) {
-			this.states.add(requireNonNull(state));
-			if (this.states.size() > 1)
+			requireNonNull(state);
+
+			if (this.states != null) {
+				this.states.add(state);
+			} else if (this.singleState == null) {
+				this.singleState = state;
+			} else if (this.singleState != state) {
+				this.states = new HashSet<>();
+				this.states.add(this.singleState);
+				this.states.add(state);
+				this.singleState = null;
+			}
+
+			if (size() > 1)
 				this.collisionObserved = true;
 		}
 
 		synchronized void remove(@NonNull RequestState state) {
-			this.states.remove(requireNonNull(state));
+			requireNonNull(state);
+
+			if (this.states != null)
+				this.states.remove(state);
+			else if (this.singleState == state)
+				this.singleState = null;
 		}
 
 		synchronized boolean isEmpty() {
-			return this.states.isEmpty();
+			return size() == 0;
 		}
 
 		synchronized int size() {
-			return this.states.size();
+			if (this.states != null)
+				return this.states.size();
+
+			return this.singleState == null ? 0 : 1;
 		}
 
 		@Nullable
 		synchronized RequestState uniqueState() {
-			if (this.collisionObserved || this.states.size() != 1)
+			if (this.collisionObserved || size() != 1)
 				return null;
 
-			RequestState state = this.states.iterator().next();
-			return state.isFinished() ? null : state;
+			RequestState state = this.states == null ? this.singleState : this.states.iterator().next();
+			return state == null || state.isFinished() ? null : state;
 		}
 	}
 
@@ -2628,7 +2631,8 @@ final class DefaultMetricsCollector implements MetricsCollector {
 				return null;
 			}
 
-			for (IdentityKey<Request> identityKey : state.getIdentityKeys())
+			this.requestsInFlightByIdentity.remove(state.getIdentityKey(), state);
+			for (IdentityKey<Request> identityKey : state.getAdditionalIdentityKeys())
 				this.requestsInFlightByIdentity.remove(identityKey, state);
 			this.requestsInFlightByIdentity.remove(currentIdentityKey, state);
 			unregisterRequestStateById(state);

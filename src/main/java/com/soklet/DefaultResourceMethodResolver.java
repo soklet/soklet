@@ -705,12 +705,25 @@ final class DefaultResourceMethodResolver implements ResourceMethodResolver {
 		requireNonNull(request);
 		requireNonNull(serverType);
 
+		return resourceMethodFor(request.getHttpMethod(), request, serverType);
+	}
+
+	// Resolves as if the request used httpMethod. Only the request's resource path is read, so callers can
+	// probe other methods without building request copies.
+	@NonNull
+	Optional<@NonNull ResourceMethod> resourceMethodFor(@NonNull HttpMethod httpMethod,
+																											@NonNull Request request,
+																											@NonNull ServerType serverType) {
+		requireNonNull(httpMethod);
+		requireNonNull(request);
+		requireNonNull(serverType);
+
 		DefaultResourceMethodResolver resolved = resolvedForPublicUse();
 		if (resolved != this)
-			return resolved.resourceMethodForRequest(request, serverType);
+			return resolved.resourceMethodFor(httpMethod, request, serverType);
 
 		ResourcePath resourcePath = request.getResourcePath();
-		Set<ResourceMethod> matchingResourceMethods = this.routeIndex.matchingResourceMethods(request.getHttpMethod(), serverType, resourcePath);
+		Set<ResourceMethod> matchingResourceMethods = this.routeIndex.matchingResourceMethods(httpMethod, serverType, resourcePath);
 
 		// Simple case - if exactly one resource method remains, use it.
 		if (matchingResourceMethods.size() == 1)
@@ -724,7 +737,7 @@ final class DefaultResourceMethodResolver implements ResourceMethodResolver {
 				return mostSpecific.stream().findFirst();
 
 			throw new RuntimeException(format("Multiple routes match '%s %s'. Ambiguous matches were:\n%s",
-					request.getHttpMethod().name(),
+					httpMethod.name(),
 					request.getResourcePath().getPath(),
 					matchingResourceMethods.stream()
 							.map(m -> m.getMethod().toString())
