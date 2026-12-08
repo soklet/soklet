@@ -3,7 +3,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { constants as osConstants, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -62,13 +62,12 @@ async function barebonesSmoke(checkout, candidateJar, env, run) {
   const classpath = `${candidateJar}${delimiter}${classes}`;
   // Use a locale with non-ASCII decimal digits to exercise JSON number formatting.
   const child = spawn('java', ['-Duser.language.format=ar', '-Duser.country.format=EG',
-    '-classpath', classpath, 'com.soklet.barebones.App', '0', '--stop-on-stdin-eof'], { cwd: checkout, env, stdio: 'pipe' });
+    '-classpath', classpath, 'com.soklet.barebones.App', '0'],
+    { cwd: checkout, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
   child.stderr.setEncoding('utf8').on('data', data => { stderr = `${stderr}${data}`.slice(-64 * 1024); });
-  const exit = new Promise((resolveExit, rejectExit) => {
-    child.once('error', rejectExit);
-    child.once('close', (code, signal) => resolveExit({ code, signal }));
-  });
+  const exit = new Promise(resolveExit => child.once('close', (code, signal) => resolveExit({ code, signal })));
+  const processError = new Promise((_, rejectError) => child.on('error', rejectError));
   const reader = createInterface({ input: child.stdout });
   let timer;
   try {
@@ -78,6 +77,7 @@ async function barebonesSmoke(checkout, candidateJar, env, run) {
         if (match) resolvePort(Number(match[1]));
       })),
       exit.then(result => { throw new Error(`barebones-app exited before readiness (${result.code ?? result.signal}): ${stderr}`); }),
+      processError,
       new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`barebones-app startup timed out: ${stderr}`)), 30_000); }),
     ]);
     clearTimeout(timer);
@@ -88,17 +88,24 @@ async function barebonesSmoke(checkout, candidateJar, env, run) {
     }
     if (child.exitCode !== null || child.signalCode !== null)
       throw new Error('barebones-app exited before the shutdown check');
-    child.stdin.end();
-    const result = await waitForExit(exit, 15_000, 'barebones-app shutdown timed out');
-    if (result.signal !== null || result.code !== 0)
+    if (!child.kill('SIGTERM'))
+      throw new Error('Could not send SIGTERM to barebones-app');
+    const result = await waitForExit(Promise.race([exit, processError]), 15_000, 'barebones-app shutdown timed out');
+    // Node can report the terminating signal directly. On POSIX, HotSpot handles
+    // SIGTERM and exits with the conventional numeric status instead.
+    const posixTermExit = process.platform !== 'win32' && result.signal === null
+      && result.code === 128 + osConstants.signals.SIGTERM;
+    if (result.signal !== 'SIGTERM' && !posixTermExit)
       throw new Error(`barebones-app failed (${result.code ?? result.signal}): ${stderr}`);
-    console.log('barebones-app: bundled JAR matched the candidate; App.main served both routes and shut down.');
+    console.log('barebones-app: bundled JAR matched the candidate; App.main served both routes and exited after SIGTERM.');
   } finally {
     clearTimeout(timer);
     reader.close();
     if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
-      if (!child.stdin.writableEnded) child.stdin.end();
-      const killTimer = setTimeout(() => child.kill('SIGKILL'), 2000);
+      if (!child.killed) child.kill('SIGTERM');
+      const killTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      }, 2000);
       try {
         await waitForExit(exit, 5000, 'barebones-app did not exit after forced cleanup');
       } finally {

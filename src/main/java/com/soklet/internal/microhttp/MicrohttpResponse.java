@@ -280,20 +280,38 @@ public final class MicrohttpResponse {
 
     private byte @NonNull [] serializeHead(@NonNull String version, @NonNull List<@NonNull Header> headers,
                                  int maximumSizeInBytes) {
+        return prepareHead(version, headers, maximumSizeInBytes).toByteArray();
+    }
+
+    @NonNull HeadWriter prepareHead(@NonNull String version, @NonNull List<@NonNull Header> headers,
+                                    int maximumSizeInBytes) {
         HeadWriter writer = new HeadWriter(
                 initialHeadCapacity((long) headers.size() + this.headers.size()),
                 maximumSizeInBytes);
         appendHead(version, headers, writer);
-        return writer.toByteArray();
+        return writer;
     }
 
     @NonNull WritableSource writableSource(byte @NonNull [] serializedHead) throws IOException {
-        if (body != null && !streaming && (long) serializedHead.length + body.length <= 32 * 1024) {
-            byte[] combined = Arrays.copyOf(serializedHead, serializedHead.length + body.length);
-            System.arraycopy(body, 0, combined, serializedHead.length, body.length);
-            WritableSource single = new ByteBufferWritableSource(ByteBuffer.wrap(combined));
+        return writableSource(serializedHead, serializedHead.length, false);
+    }
+
+    @NonNull WritableSource writableSource(@NonNull HeadWriter head) throws IOException {
+        return writableSource(head.bytes, head.size(), true);
+    }
+
+    private @NonNull WritableSource writableSource(byte @NonNull [] headBytes, int headSize,
+                                                    boolean ownsHeadBytes) throws IOException {
+        if (body != null && !streaming && (long) headSize + body.length <= 32 * 1024) {
+            int length = headSize + body.length;
+            byte[] combined = ownsHeadBytes && headBytes.length >= length
+                    ? headBytes : Arrays.copyOf(headBytes, length);
+            System.arraycopy(body, 0, combined, headSize, body.length);
+            WritableSource single = new ByteBufferWritableSource(ByteBuffer.wrap(combined, 0, length));
             return bodyTerminationState == null ? single : new BodyTerminationWritableSource(single, bodyTerminationState);
         }
+        // A long-lived stream or file response should retain only the exact head.
+        byte[] serializedHead = headSize == headBytes.length ? headBytes : Arrays.copyOf(headBytes, headSize);
         return new CompositeWritableSource(List.of(
                 new ByteBufferWritableSource(ByteBuffer.wrap(serializedHead)),
                 newBodySource()));
@@ -406,7 +424,7 @@ public final class MicrohttpResponse {
         return (int) Math.min(8192L, 96L + (Math.max(0L, headerCount) * 32L));
     }
 
-    private static final class HeadWriter {
+    static final class HeadWriter {
         private byte @NonNull [] bytes;
         private int size;
         private final int maximumSize;
@@ -478,6 +496,10 @@ public final class MicrohttpResponse {
             }
 
             this.bytes = Arrays.copyOf(this.bytes, newCapacity);
+        }
+
+        int size() {
+            return size;
         }
 
         private byte @NonNull [] toByteArray() {

@@ -1162,7 +1162,7 @@ class ConnectionEventLoop {
                 if (!microhttpResponse.hasHeader("Date")) {
                     headers.add(new Header("Date", HttpDate.currentSecondHeaderValue()));
                 }
-                byte[] serializedHead = microhttpResponse.serializeHead(version, headers);
+                MicrohttpResponse.HeadWriter serializedHead = microhttpResponse.prepareHead(version, headers, Integer.MAX_VALUE);
                 disableReadInterest();
                 bodyOwnershipAttempted = true;
                 WritableSource preparedSource = microhttpResponse.writableSource(serializedHead);
@@ -1188,7 +1188,7 @@ class ConnectionEventLoop {
                     logger.log(
                             new LogEntry("event", "response_ready"),
                             new LogEntry("id", id),
-                            new LogEntry("num_bytes", Long.toString((long) serializedHead.length + microhttpResponse.bodyLength())));
+                            new LogEntry("num_bytes", Long.toString((long) serializedHead.size() + microhttpResponse.bodyLength())));
                 }
                 // Ownership is committed before the first socket write. Route that write through
                 // the same failure classifier as later selector- and callback-driven writes so a

@@ -94,9 +94,11 @@ node scripts/verify-sibling-projects.mjs "target/soklet-$(sh scripts/soklet-vers
 The runner snapshots those source trees into temporary directories, installs the
 selected JAR under a hash-specific local version in an isolated Maven repository,
 and verifies the JAR actually used by the tests. It runs the javax/Jakarta
-adapters and OpenTelemetry on Java 21, ToyStore on Java 25, and compiles/runs the
-barebones app through its documented main class on an ephemeral port. The check verifies its bundled JAR against the selected candidate, requests both example routes, and stops the process. The original checkouts
-and the usual Maven repository are not modified. Use `--project NAME` to select
+adapters and OpenTelemetry on Java 21 and ToyStore on Java 25. It compiles the
+Barebones app, verifies its bundled JAR against the selected candidate, and runs
+its documented main class with port `0`. It requests both example routes, sends
+`SIGTERM`, and waits for the process to exit. The original checkouts and the
+usual Maven repository are not modified. Use `--project NAME` to select
 projects. An optional `--maven-cache /path/to/cache --offline` seeds the temporary
 repository from an existing dependency cache; no cached Soklet release can replace
 the selected JAR.

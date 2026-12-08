@@ -852,19 +852,21 @@ public class MicrohttpInternalTests {
 				ascii("body"));
 		List<Header> connectionHeaders = List.of(new Header("Content-Length", "4"));
 		byte[] serializedHead = response.serializeHead("HTTP/1.1", connectionHeaders);
-		WritableSource source = response.writableSource(serializedHead);
-		PartialWriteSocketChannel channel = new PartialWriteSocketChannel(3);
+		MicrohttpResponse.HeadWriter preparedHead = response.prepareHead("HTTP/1.1", connectionHeaders, Integer.MAX_VALUE);
+		for (WritableSource source : List.of(response.writableSource(serializedHead), response.writableSource(preparedHead))) {
+			PartialWriteSocketChannel channel = new PartialWriteSocketChannel(3);
 
-		while (source.hasRemaining()) {
-			source.writeTo(channel, 1024L);
+			while (source.hasRemaining()) {
+				source.writeTo(channel, 1024L);
+			}
+
+			Assertions.assertArrayEquals(
+					response.serialize("HTTP/1.1", connectionHeaders),
+					channel.getWrittenBytes());
+			Assertions.assertEquals(
+					"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-Test: one\r\n\r\nbody",
+					ascii(channel.getWrittenBytes()));
 		}
-
-		Assertions.assertArrayEquals(
-				response.serialize("HTTP/1.1", connectionHeaders),
-				channel.getWrittenBytes());
-		Assertions.assertEquals(
-				"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-Test: one\r\n\r\nbody",
-				ascii(channel.getWrittenBytes()));
 	}
 
 	@Test

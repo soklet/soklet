@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.1.1-SNAPSHOT
+
+### Performance
+
+- The built-in HTTP server reuses its response header buffer for small byte-array responses when the body fits, reducing allocation per response.
+
 ## 4.1.0 (2026-12-07)
 
 [Migrating from Soklet 4.0.0 to 4.1.0](MIGRATING_TO_4_1.md)
