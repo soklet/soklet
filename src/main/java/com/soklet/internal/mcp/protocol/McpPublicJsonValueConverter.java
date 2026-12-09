@@ -52,6 +52,15 @@ public final class McpPublicJsonValueConverter {
 	private McpPublicJsonValueConverter() {
 	}
 
+	/** Internal result projection with the canonical text already needed by the compatibility mirror. */
+	record CanonicalProjection(@NonNull McpJsonValue value, @NonNull String text) {}
+
+	static @NonNull CanonicalProjection projectWithCanonicalText(com.soklet.@NonNull McpJsonValue value) {
+		nodeCount(requireNonNull(value), PRODUCTION_LIMITS);
+		McpJsonValue projected = convert(value);
+		return new CanonicalProjection(projected, PRODUCTION_CODEC.toJson(projected));
+	}
+
 	/** Encodes a public JSON document under the same limits as the wire protocol. */
 	public static @NonNull String toJson(com.soklet.@NonNull McpJsonValue value) {
 		nodeCount(requireNonNull(value), PRODUCTION_LIMITS);
@@ -261,7 +270,7 @@ public final class McpPublicJsonValueConverter {
 			@NonNull McpJsonLimits limits, @NonNull McpJsonCodec codec) {
 		nodeCount(value, limits);
 		McpJsonValue converted = convert(value);
-		codec.toUtf8Bytes(converted);
+		codec.validateEncodable(converted);
 		return converted;
 	}
 

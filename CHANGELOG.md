@@ -5,6 +5,8 @@
 ### Performance
 
 - The built-in HTTP server reuses its response header buffer for small byte-array responses when the body fits, reducing allocation per response.
+- HTTP responses with few headers use a compact representation that reduces allocation and preserves header order and case-insensitive lookup.
+- MCP reuses encoded JSON when building text mirrors for typed tool results and writing finite responses, reducing CPU time and allocation for structured results.
 
 ## 4.1.0 (2026-12-07)
 

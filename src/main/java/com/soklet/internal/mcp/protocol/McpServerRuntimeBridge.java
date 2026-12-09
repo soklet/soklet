@@ -4533,17 +4533,24 @@ public final class McpServerRuntimeBridge {
 							(com.soklet.internal.mcp.protocol.McpJsonObject)
 									toInternal(complete.resultFields()),
 							(com.soklet.internal.mcp.protocol.McpJsonObject)
-									toInternal(complete.metadata())));
+									toInternal(complete.metadata()), null));
 			case ToolInvocationResult.Structured structured -> {
 				Map<String, com.soklet.internal.mcp.protocol.McpJsonValue> fields =
 						new LinkedHashMap<>();
 				fields.put("content",
 						new com.soklet.internal.mcp.protocol.McpJsonArray(List.of()));
-				fields.put("structuredContent", toInternal(structured.structuredContent()));
+				String mirrorText = null;
+				if (toolPlan.structuredContentMirroredAsText()) {
+					var projected = McpPublicJsonValueConverter.projectWithCanonicalText(structured.structuredContent());
+					fields.put("structuredContent", projected.value());
+					mirrorText = projected.text();
+				} else {
+					fields.put("structuredContent", toInternal(structured.structuredContent()));
+				}
 				yield McpApplicationDispatchOutcome.completed(toolResult(toolPlan,
 						new com.soklet.internal.mcp.protocol.McpJsonObject(fields),
 						(com.soklet.internal.mcp.protocol.McpJsonObject)
-								toInternal(structured.metadata())));
+								toInternal(structured.metadata()), mirrorText));
 			}
 		};
 	}
@@ -4551,7 +4558,8 @@ public final class McpServerRuntimeBridge {
 	@NonNull
 	private static McpWireResult toolResult(@NonNull ToolPlan toolPlan,
 			com.soklet.internal.mcp.protocol.@NonNull McpJsonObject resultFields,
-			com.soklet.internal.mcp.protocol.@NonNull McpJsonObject resultMetadata) {
+			com.soklet.internal.mcp.protocol.@NonNull McpJsonObject resultMetadata,
+			@Nullable String mirrorText) {
 		McpResultMetadata metadata = new McpResultMetadata(
 				Optional.empty(), resultMetadata);
 		Optional<McpResultMetadata> optionalMetadata = metadata.isEmpty()
@@ -4561,7 +4569,7 @@ public final class McpServerRuntimeBridge {
 		com.soklet.internal.mcp.protocol.McpJsonObject unmirroredFields =
 				resultFields;
 		com.soklet.internal.mcp.protocol.McpJsonObject mirroredFields =
-				withStructuredContentTextMirror(unmirroredFields);
+				withStructuredContentTextMirror(unmirroredFields, mirrorText);
 		if (mirroredFields.equals(unmirroredFields))
 			return McpWireResult.complete(unmirroredFields, optionalMetadata);
 		return McpWireResult.completeWithCompatibilityMirror(mirroredFields,
@@ -4873,6 +4881,13 @@ public final class McpServerRuntimeBridge {
 	private static com.soklet.internal.mcp.protocol.@NonNull McpJsonObject
 	withStructuredContentTextMirror(
 			com.soklet.internal.mcp.protocol.@NonNull McpJsonObject resultFields) {
+		return withStructuredContentTextMirror(resultFields, null);
+	}
+
+	private static com.soklet.internal.mcp.protocol.@NonNull McpJsonObject
+	withStructuredContentTextMirror(
+			com.soklet.internal.mcp.protocol.@NonNull McpJsonObject resultFields,
+			@Nullable String canonicalText) {
 		com.soklet.internal.mcp.protocol.McpJsonValue structuredContent =
 				resultFields.members().get("structuredContent");
 		if (structuredContent == null)
@@ -4887,7 +4902,7 @@ public final class McpServerRuntimeBridge {
 
 		String mirrorText;
 		try {
-			mirrorText = CANONICAL_JSON_CODEC.toJson(structuredContent);
+			mirrorText = canonicalText == null ? CANONICAL_JSON_CODEC.toJson(structuredContent) : canonicalText;
 		} catch (IllegalArgumentException exception) {
 			return resultFields;
 		}
@@ -4912,7 +4927,7 @@ public final class McpServerRuntimeBridge {
 		com.soklet.internal.mcp.protocol.McpJsonObject mirrored =
 				new com.soklet.internal.mcp.protocol.McpJsonObject(fields);
 		try {
-			CANONICAL_JSON_CODEC.toUtf8Bytes(mirrored);
+			CANONICAL_JSON_CODEC.validateEncodable(mirrored);
 		} catch (IllegalArgumentException exception) {
 			return resultFields;
 		}

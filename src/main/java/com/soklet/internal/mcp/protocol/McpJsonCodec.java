@@ -82,6 +82,11 @@ public final class McpJsonCodec {
 		return writer.toByteArray();
 	}
 
+	/** Checks all writer limits without retaining a second byte representation. */
+	void validateEncodable(@NonNull McpJsonValue value) {
+		new JsonWriter(new CountingUtf8Writer(limits.maximumOutputBytes())).write(requireNonNull(value));
+	}
+
 	@NonNull
 	public String toJson(@NonNull McpJsonValue value) {
 		return new String(toUtf8Bytes(value), StandardCharsets.UTF_8);
@@ -539,10 +544,10 @@ public final class McpJsonCodec {
 	@NotThreadSafe
 	private final class JsonWriter {
 		@NonNull
-		private final BoundedUtf8Writer output;
+		private final Utf8Sink output;
 		private int nodeCount;
 
-		private JsonWriter(@NonNull BoundedUtf8Writer output) {
+		private JsonWriter(@NonNull Utf8Sink output) {
 			this.output = output;
 		}
 
@@ -787,8 +792,52 @@ public final class McpJsonCodec {
 		return character >= '0' && character <= '9';
 	}
 
+	private interface Utf8Sink {
+		void writeAscii(char character);
+		void writeAscii(@NonNull String value);
+		void writeCodePoint(int codePoint);
+	}
+
 	@NotThreadSafe
-	private static final class BoundedUtf8Writer {
+	private static final class CountingUtf8Writer implements Utf8Sink {
+		private final int maximumBytes;
+		private int count;
+
+		private CountingUtf8Writer(int maximumBytes) {
+			this.maximumBytes = maximumBytes;
+		}
+
+		private void add(int bytes) {
+			if (bytes > maximumBytes - count)
+				throw new IllegalArgumentException("JSON output exceeds the configured UTF-8 byte limit.");
+			count += bytes;
+		}
+
+		@Override
+		public void writeAscii(char character) {
+			add(1);
+		}
+
+		@Override
+		public void writeAscii(@NonNull String value) {
+			add(value.length());
+		}
+
+		@Override
+		public void writeCodePoint(int codePoint) {
+			if (codePoint <= 0x7F)
+				add(1);
+			else if (codePoint <= 0x7FF)
+				add(2);
+			else if (codePoint <= 0xFFFF)
+				add(3);
+			else
+				add(4);
+		}
+	}
+
+	@NotThreadSafe
+	private static final class BoundedUtf8Writer implements Utf8Sink {
 		private final int maximumBytes;
 		private byte @NonNull [] bytes;
 		private int size;
@@ -798,19 +847,22 @@ public final class McpJsonCodec {
 			this.bytes = new byte[Math.min(maximumBytes, 256)];
 		}
 
-		private void writeAscii(char character) {
+		@Override
+		public void writeAscii(char character) {
 			ensureCapacity(1);
 			bytes[size++] = (byte) character;
 		}
 
-		private void writeAscii(@NonNull String value) {
+		@Override
+		public void writeAscii(@NonNull String value) {
 			ensureCapacity(value.length());
 
 			for (int index = 0; index < value.length(); ++index)
 				bytes[size++] = (byte) value.charAt(index);
 		}
 
-		private void writeCodePoint(int codePoint) {
+		@Override
+		public void writeCodePoint(int codePoint) {
 			if (codePoint <= 0x7F) {
 				ensureCapacity(1);
 				bytes[size++] = (byte) codePoint;

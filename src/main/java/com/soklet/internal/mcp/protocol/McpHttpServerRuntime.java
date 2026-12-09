@@ -7824,10 +7824,18 @@ final class McpHttpServerRuntime implements AutoCloseable {
 		try {
 			if (response.message().isPresent()) {
 				McpJsonRpcMessage message = response.message().orElseThrow();
-				byte[] encodedMessage = message instanceof McpJsonRpcMessage.ResultResponse result
-						&& McpLegacyHttpWire.isLegacyRevision(protocolProfile.revision())
-						? McpLegacyResponseWire.encode(jsonCodec, result)
-						: envelopeCodec.encode(message);
+				byte[] encodedMessage;
+				try {
+					encodedMessage = McpRequestSseStream.encodeMessage(envelopeCodec, jsonCodec, protocolProfile, message);
+				} catch (IllegalArgumentException encodingFailure) {
+					// An optional mirror can exceed the composed envelope budget even if the fields fit.
+					Optional<McpApplicationResponse> fallback = response.withoutCompatibilityMirror();
+					if (fallback.isEmpty())
+						throw encodingFailure;
+					response = fallback.orElseThrow();
+					message = response.message().orElseThrow();
+					encodedMessage = McpRequestSseStream.encodeMessage(envelopeCodec, jsonCodec, protocolProfile, message);
+				}
 				if (message instanceof McpJsonRpcMessage.ErrorResponse errorResponse)
 					recordProtocolErrorAfterSuccessfulEncoding(
 							errorResponse.error().code(), requestContext);
@@ -15499,12 +15507,9 @@ final class McpHttpServerRuntime implements AutoCloseable {
 							== McpRequestOutcome.DEADLINE_EXCEEDED;
 				}
 			}
-			McpApplicationResponse effectiveResponse =
-					omitCompatibilityMirrorIfNecessary(response);
-
 			if (stream == null) {
 				ApplicationResponseRendering rendering = renderApplicationResponse(
-						protocolProfile(), effectiveResponse, requestId, additionalHeaders,
+						protocolProfile(), response, requestId, additionalHeaders,
 						publicRequestContext().orElse(null));
 				planRequestObservation(rendering.observationResult());
 				boolean trackBody = tracksLifecycleResponseBody();
@@ -15529,6 +15534,7 @@ final class McpHttpServerRuntime implements AutoCloseable {
 				}
 				return true;
 			}
+			McpApplicationResponse effectiveResponse = omitCompatibilityMirrorIfNecessary(response);
 			planRequestObservation(requestObservationResult(effectiveResponse));
 
 			if (effectiveResponse.message().isEmpty())

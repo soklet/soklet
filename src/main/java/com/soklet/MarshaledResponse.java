@@ -312,6 +312,9 @@ public final class MarshaledResponse {
 		if (headers == null || headers.isEmpty())
 			return Map.of();
 
+		Map<String, List<String>> compact = SmallResponseHeaders.snapshot(headers);
+		if (compact != null) return compact;
+
 		Map<String, List<String>> copiedHeaders = Utilities.immutableValueLists(headers, true);
 
 		for (Entry<String, List<String>> entry : copiedHeaders.entrySet()) {
@@ -418,11 +421,14 @@ public final class MarshaledResponse {
 			@Nullable String secondName, @Nullable String secondValue) {
 		if (firstValue == null && secondValue == null) return this;
 		Map<String, List<String>> current = getHeaders();
-		Map<String, List<String>> appended = new LinkedCaseInsensitiveMap<>(current.size() + 2);
-		appended.putAll(current);
-		if (firstValue != null) appendHeader(appended, requireNonNull(firstName), firstValue);
-		if (secondValue != null) appendHeader(appended, requireNonNull(secondName), secondValue);
-		Map<String, List<String>> snapshot = Collections.unmodifiableMap(appended);
+		Map<String, List<String>> snapshot = SmallResponseHeaders.append(current, firstName, firstValue, secondName, secondValue);
+		if (snapshot == null) {
+			Map<String, List<String>> appended = new LinkedCaseInsensitiveMap<>(current.size() + 2);
+			appended.putAll(current);
+			if (firstValue != null) appendHeader(appended, requireNonNull(firstName), firstValue);
+			if (secondValue != null) appendHeader(appended, requireNonNull(secondName), secondValue);
+			snapshot = Collections.unmodifiableMap(appended);
+		}
 		Copier copier = copy();
 		copier.builder.headers = snapshot;
 		copier.builder.validatedHeaders = snapshot;
