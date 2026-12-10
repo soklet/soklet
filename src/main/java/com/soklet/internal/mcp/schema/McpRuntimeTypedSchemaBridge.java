@@ -28,6 +28,7 @@ import com.soklet.internal.mcp.protocol.McpJsonLimits;
 import com.soklet.internal.mcp.protocol.McpMirroredHeaderPlan;
 import com.soklet.internal.mcp.protocol.McpPublicJsonValueConverter;
 import org.jspecify.annotations.NonNull;
+import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.ThreadSafe;
 import java.lang.reflect.Type;
@@ -239,6 +240,45 @@ public final class McpRuntimeTypedSchemaBridge<T> {
 	@NonNull
 	public McpJsonValue encodeForDeferredValidation(@NonNull T value) {
 		return toPublic(this.compiledSchema.toJson(value));
+	}
+
+
+	/** Immutable pair born from a single typed binding, retaining public identity and exact protocol member order. */
+	public static final class OutputProjection {
+		private final @NonNull McpJsonValue value;
+		private final com.soklet.internal.mcp.protocol.@NonNull McpJsonValue tree;
+
+		private OutputProjection(@NonNull McpJsonValue value,
+				com.soklet.internal.mcp.protocol.@NonNull McpJsonValue tree) {
+			this.value = value;
+			this.tree = tree;
+		}
+
+		public @NonNull McpJsonValue value() {
+			return value;
+		}
+
+		public com.soklet.internal.mcp.protocol.@Nullable McpJsonValue protocolTreeFor(@NonNull McpJsonValue current) {
+			return value == current ? tree : null;
+		}
+	}
+
+	/** Binds once and exposes both views for the current invocation. */
+	public @NonNull OutputProjection projectForDeferredValidation(@NonNull T value) {
+		var tree = this.compiledSchema.toJson(value);
+		return new OutputProjection(toPublic(tree), tree);
+	}
+
+	/** A typed binder checks binding limits. The final sanitized result must also meet production JSON writer limits. */
+	public boolean isValidOutput(@NonNull McpJsonValue value,
+			com.soklet.internal.mcp.protocol.@Nullable McpJsonValue retainedTree) {
+		if (retainedTree == null) return isValid(value);
+		try {
+			McpPublicJsonValueConverter.validateRetainedOutput(retainedTree);
+		} catch (IllegalArgumentException exception) {
+			return false;
+		}
+		return validationOutcome(retainedTree) instanceof McpSchemaValidationOutcome.Valid;
 	}
 
 	@NonNull

@@ -30,8 +30,7 @@ import java.lang.reflect.Type;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
-import java.util.function.Function;
-import java.util.function.Predicate;
+import java.util.function.BiFunction;
 import java.util.regex.Pattern;
 
 import static java.util.Objects.requireNonNull;
@@ -84,7 +83,7 @@ public final class McpToolRegistration<A> {
 	@Nullable
 	private final McpToolSchema outputSchema;
 	@Nullable
-	private final Predicate<@NonNull McpJsonValue> outputValidator;
+	private final OutputValidator outputValidator;
 	@Nullable
 	private final McpToolAnnotations toolAnnotations;
 	@Nullable
@@ -402,9 +401,48 @@ public final class McpToolRegistration<A> {
 	 * schema accept every structured JSON value here.
 	 */
 	boolean isStructuredOutputValid(@NonNull McpJsonValue structuredOutput) {
+		return isStructuredOutputValid(structuredOutput, null);
+	}
+
+	boolean isStructuredOutputValid(@NonNull McpJsonValue structuredOutput,
+			com.soklet.internal.mcp.protocol.@Nullable McpJsonValue retainedTree) {
 		requireNonNull(structuredOutput);
 		return this.outputValidator == null
-				|| this.outputValidator.test(structuredOutput);
+				|| this.outputValidator.isValid(structuredOutput, retainedTree);
+	}
+
+	@FunctionalInterface
+	private interface OutputValidator {
+		boolean isValid(@NonNull McpJsonValue publicValue,
+				com.soklet.internal.mcp.protocol.@Nullable McpJsonValue retainedTree);
+	}
+
+	/** Holds only the last binding from this operation. A retained feature handle cannot publish after detach. */
+	@ThreadSafe
+	static final class TypedResultCapture implements McpInvocationFeatures {
+		private final @NonNull McpInvocationFeatures features;
+		private McpRuntimeTypedSchemaBridge.@Nullable OutputProjection projection;
+		private boolean detached;
+
+		TypedResultCapture(@NonNull McpInvocationFeatures features) {
+			this.features = requireNonNull(features);
+		}
+
+		@Override
+		public <T> @NonNull Optional<@NonNull T> find(@NonNull Class<@NonNull T> featureType) {
+			return features.find(featureType);
+		}
+
+		private synchronized void remember(McpRuntimeTypedSchemaBridge.@NonNull OutputProjection projection) {
+			if (!detached) this.projection = projection;
+		}
+
+		synchronized McpRuntimeTypedSchemaBridge.@Nullable OutputProjection detach() {
+			detached = true;
+			var result = projection;
+			projection = null;
+			return result;
+		}
 	}
 
 	/**
@@ -609,7 +647,7 @@ public final class McpToolRegistration<A> {
 					McpRuntimeToolOutputSchemaBridge.compileToolOutput(outputSchema);
 			return new CompleteHandlerStage<>(this.name, this.protocolVersions, McpJsonObject.class,
 					new McpToolSchema(inputSchema), input.getMirroredHeaderPlan(), input::decode,
-					null, new McpToolSchema(outputSchema), output::isValid, value -> value);
+					null, new McpToolSchema(outputSchema), (value, retained) -> output.isValid(value), (value, features) -> value);
 		}
 
 		@NonNull
@@ -625,7 +663,14 @@ public final class McpToolRegistration<A> {
 					new McpToolSchema(inputBridge.getSchemaDocument()),
 					inputBridge.getMirroredHeaderPlan(), inputBridge::decode,
 					outputType, new McpToolSchema(outputBridge.getSchemaDocument()),
-					outputBridge::isValid, outputBridge::encodeForDeferredValidation);
+					outputBridge::isValidOutput, (value, features) -> {
+						if (features instanceof TypedResultCapture capture) {
+							var projection = outputBridge.projectForDeferredValidation(value);
+							capture.remember(projection);
+							return projection.value();
+						}
+						return outputBridge.encodeForDeferredValidation(value);
+					});
 		}
 
 		@NonNull
@@ -676,17 +721,17 @@ public final class McpToolRegistration<A> {
 		@NonNull
 		private final McpToolSchema outputSchema;
 		@NonNull
-		private final Predicate<@NonNull McpJsonValue> outputValidator;
+		private final OutputValidator outputValidator;
 		@NonNull
-		private final Function<@NonNull R, @NonNull McpJsonValue> outputEncoder;
+		private final BiFunction<@NonNull R, @NonNull McpInvocationFeatures, @NonNull McpJsonValue> outputEncoder;
 
 		private CompleteHandlerStage(@NonNull String name,
 				@NonNull Set<@NonNull McpProtocolVersion> protocolVersions,
 				@NonNull Type argumentType, @NonNull McpToolSchema inputSchema,
 				@NonNull McpMirroredHeaderPlan mirroredHeaderPlan, @NonNull ArgumentDecoder<A> argumentDecoder,
 				@Nullable Type outputType, @NonNull McpToolSchema outputSchema,
-				@NonNull Predicate<@NonNull McpJsonValue> outputValidator,
-				@NonNull Function<@NonNull R, @NonNull McpJsonValue> outputEncoder) {
+				@NonNull OutputValidator outputValidator,
+				@NonNull BiFunction<@NonNull R, @NonNull McpInvocationFeatures, @NonNull McpJsonValue> outputEncoder) {
 			this.name = name;
 			this.protocolVersions = protocolVersions;
 			this.argumentType = argumentType;
@@ -714,7 +759,7 @@ public final class McpToolRegistration<A> {
 						handler.handle(request, arguments, features),
 						"The MCP complete tool handler returned null.");
 				McpJsonValue structuredContent =
-						this.outputEncoder.apply(result);
+						this.outputEncoder.apply(result, features);
 				return McpCompleteResult.fromToolStructuredContent(
 						structuredContent);
 			};
@@ -1244,7 +1289,7 @@ public final class McpToolRegistration<A> {
 		@Nullable
 		private final McpToolSchema outputSchema;
 		@Nullable
-		private final Predicate<@NonNull McpJsonValue> outputValidator;
+		private final OutputValidator outputValidator;
 		@NonNull
 		private final McpToolHandler<A> handler;
 		@NonNull
@@ -1278,7 +1323,7 @@ public final class McpToolRegistration<A> {
 				@NonNull Type argumentType, @NonNull McpToolSchema inputSchema,
 				@NonNull McpMirroredHeaderPlan mirroredHeaderPlan,
 				@Nullable Type outputType, @Nullable McpToolSchema outputSchema,
-				@Nullable Predicate<@NonNull McpJsonValue> outputValidator,
+				@Nullable OutputValidator outputValidator,
 				@NonNull McpToolHandler<A> handler,
 				@NonNull ArgumentDecoder<A> argumentDecoder,
 				boolean taskRequired) {

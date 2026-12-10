@@ -26,6 +26,7 @@ import com.soklet.internal.mcp.protocol.McpLocalizationContextUnavailableExcepti
 import com.soklet.internal.mcp.protocol.McpPublicJsonValueConverter;
 import com.soklet.internal.mcp.protocol.McpRuntimeCatalogLocalizer;
 import com.soklet.internal.mcp.protocol.McpServerRuntimeBridge;
+import com.soklet.internal.mcp.schema.McpRuntimeTypedSchemaBridge.OutputProjection;
 import com.soklet.internal.mcp.protocol.McpServerRuntimeBridge.AdmissionInput;
 import com.soklet.internal.mcp.protocol.McpServerRuntimeBridge.CachePlan;
 import com.soklet.internal.mcp.protocol.McpServerRuntimeBridge.CacheScope;
@@ -2289,7 +2290,7 @@ final class DefaultMcpServer implements McpServer {
 		McpRequestContext requestContext = invocation.requestContext();
 		Optional<DefaultMcpTaskCreationContext<A>> taskCreationContext = taskCreationContext(tool,
 				requestContext, invocation.rawArguments());
-		McpInvocationFeatures invocationFeatures = invocationFeatures(
+		McpInvocationFeatures baseFeatures = invocationFeatures(
 				requestContext, invocation.endpoint(), invocation.jsonRpcMethod(),
 				invocation.cancelationToken(), invocation.progressEmitter(),
 				invocation.pastDeadline(), invocation.continuationLocale(),
@@ -2298,6 +2299,10 @@ final class DefaultMcpServer implements McpServer {
 				invocation.localizationContext());
 		taskCreationContext.ifPresent(context -> context.pinSelectedLocale(
 				invocation.selectedLocaleSlot().get()));
+		McpToolRegistration.TypedResultCapture capture = tool.getOutputType().isPresent()
+				? new McpToolRegistration.TypedResultCapture(baseFeatures) : null;
+		McpInvocationFeatures invocationFeatures = capture == null ? baseFeatures : capture;
+		OutputProjection projection;
 		McpOperationResult result;
 		try {
 			result = interceptHandler(requestContext,
@@ -2312,6 +2317,8 @@ final class DefaultMcpServer implements McpServer {
 			return invalidToolArgumentsResult(tool, invocation);
 		} catch (McpTaskOriginBoundaryException exception) {
 			return ToolInvocationResult.invalidInput();
+		} finally {
+			projection = capture == null ? null : capture.detach();
 		}
 		if (result instanceof McpProtocolErrorResult errorResult) {
 			McpJsonRpcError error = errorResult.getError();
@@ -2363,7 +2370,7 @@ final class DefaultMcpServer implements McpServer {
 		if (!(completeResult.getPayload() instanceof McpToolOutput))
 			throw new IllegalArgumentException(
 					"An MCP tool handler must return tool output.");
-		return completeToolResult(tool, invocation, completeResult);
+		return completeToolResult(tool, invocation, completeResult, projection);
 	}
 
 	@NonNull
@@ -2379,14 +2386,14 @@ final class DefaultMcpServer implements McpServer {
 		// and output-budget boundaries, including for interceptor-created tasks.
 		return completeToolResult(tool, invocation,
 				McpCompleteResult.fromToolErrorText(
-						"Arguments do not match the tool's inputSchema."));
+						"Arguments do not match the tool's inputSchema."), null);
 	}
 
 	@NonNull
 	private ToolInvocationResult completeToolResult(
 			@NonNull McpToolRegistration<?> tool,
 			@NonNull ToolInvocation invocation,
-			@NonNull McpCompleteResult completeResult) {
+			@NonNull McpCompleteResult completeResult, @Nullable OutputProjection projection) {
 		McpCompleteResult sanitizedResult = sanitizeToolResult(invocation.requestContext(),
 				tool.getName(), invocation.rawArguments(), completeResult);
 		McpToolOutput sanitizedOutput =
@@ -2401,15 +2408,17 @@ final class DefaultMcpServer implements McpServer {
 				&& structuredContent.isEmpty())
 			throw new IllegalArgumentException(
 					"A successful MCP tool result with an output schema must include structured content.");
+		var retained = projection != null && structuredContent.isPresent()
+				? projection.protocolTreeFor(structuredContent.orElseThrow()) : null;
 		if (structuredContent.isPresent()
-				&& !tool.isStructuredOutputValid(structuredContent.orElseThrow()))
+				&& !tool.isStructuredOutputValid(structuredContent.orElseThrow(), retained))
 			throw new IllegalArgumentException(
 					"MCP structured tool output does not satisfy its output schema.");
 		if (structuredContent.isPresent()
 				&& sanitizedOutput.getContent().isEmpty()
 				&& !sanitizedOutput.isError())
-			return ToolInvocationResult.structured(structuredContent.orElseThrow(),
-					sanitizedResult.getMetadata());
+			return new ToolInvocationResult.Structured(structuredContent.orElseThrow(),
+					sanitizedResult.getMetadata(), retained);
 
 		return ToolInvocationResult.complete(toolOutputFields(sanitizedOutput),
 				sanitizedResult.getMetadata());

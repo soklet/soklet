@@ -52,6 +52,11 @@ public final class McpPublicJsonValueConverter {
 	private McpPublicJsonValueConverter() {
 	}
 
+	/** Enforces the writer's depth, node, Unicode, token and UTF-8 size limits on retained typed output. */
+	public static void validateRetainedOutput(@NonNull McpJsonValue value) {
+		PRODUCTION_CODEC.validateEncodable(value);
+	}
+
 	/** Internal result projection with the canonical text already needed by the compatibility mirror. */
 	record CanonicalProjection(@NonNull McpJsonValue value, @NonNull String text) {}
 

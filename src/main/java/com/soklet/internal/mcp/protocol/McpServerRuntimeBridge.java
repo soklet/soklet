@@ -3650,7 +3650,12 @@ public final class McpServerRuntimeBridge {
 		 */
 		@ThreadSafe
 		record Structured(@NonNull McpJsonValue structuredContent,
-				@NonNull McpJsonObject metadata) implements ToolInvocationResult {
+				@NonNull McpJsonObject metadata,
+				com.soklet.internal.mcp.protocol.@Nullable McpJsonValue retainedTree) implements ToolInvocationResult {
+			public Structured(@NonNull McpJsonValue structuredContent, @NonNull McpJsonObject metadata) {
+				this(structuredContent, metadata, null);
+			}
+
 			public Structured {
 				requireNonNull(structuredContent);
 				requireNonNull(metadata);
@@ -4540,7 +4545,10 @@ public final class McpServerRuntimeBridge {
 				fields.put("content",
 						new com.soklet.internal.mcp.protocol.McpJsonArray(List.of()));
 				String mirrorText = null;
-				if (toolPlan.structuredContentMirroredAsText()) {
+				if (structured.retainedTree() != null) {
+					// The exact sanitized result already passed the writer and schema checks.
+					fields.put("structuredContent", structured.retainedTree());
+				} else if (toolPlan.structuredContentMirroredAsText()) {
 					var projected = McpPublicJsonValueConverter.projectWithCanonicalText(structured.structuredContent());
 					fields.put("structuredContent", projected.value());
 					mirrorText = projected.text();
