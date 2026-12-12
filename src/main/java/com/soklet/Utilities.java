@@ -37,6 +37,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
@@ -611,6 +612,9 @@ public final class Utilities {
 	private static String percentDecodeCookieValue(@NonNull String cookieValue) {
 		requireNonNull(cookieValue);
 
+		if (cookieValue.indexOf('%') < 0 && !containsUnpairedSurrogate(cookieValue))
+			return cookieValue;
+
 		ByteArrayOutputStream out = new ByteArrayOutputStream(cookieValue.length());
 
 		for (int i = 0; i < cookieValue.length(); ) {
@@ -1010,73 +1014,121 @@ public final class Utilities {
 	public static List<@NonNull Locale> extractLocalesFromAcceptLanguageHeaderValue(@NonNull String acceptLanguageHeaderValue) {
 		requireNonNull(acceptLanguageHeaderValue);
 
-		try {
-			List<LanguageRange> languageRanges = extractLanguageRangesFromAcceptLanguageHeaderValue(acceptLanguageHeaderValue);
-			List<Locale> locales = new ArrayList<>(languageRanges.size());
+		return localesForLanguageRanges(extractLanguageRanges(List.of(acceptLanguageHeaderValue)));
+	}
 
-			for (LanguageRange languageRange : languageRanges) {
-				if (!(languageRange.getWeight() > 0.0))
+	@NonNull
+	static List<@NonNull Locale> localesForLanguageRanges(@NonNull List<@NonNull LanguageRange> languageRanges) {
+		List<Locale> locales = new ArrayList<>(languageRanges.size());
+
+		for (LanguageRange languageRange : languageRanges) {
+			if (!(languageRange.getWeight() > 0.0))
+				continue;
+
+			String range = languageRange.getRange();
+			String languageTag = range;
+
+			if (range.indexOf('*') != -1) {
+				int wildcardIndex = range.indexOf('*');
+
+				if (wildcardIndex == 0)
 					continue;
 
-				String range = languageRange.getRange();
-				String languageTag = range;
+				int languageEndIndex = range.indexOf('-');
 
-				if (range.indexOf('*') != -1) {
-					int wildcardIndex = range.indexOf('*');
+				if (languageEndIndex == -1 || languageEndIndex > wildcardIndex)
+					languageEndIndex = wildcardIndex;
 
-					if (wildcardIndex == 0)
-						continue;
-
-					int languageEndIndex = range.indexOf('-');
-
-					if (languageEndIndex == -1 || languageEndIndex > wildcardIndex)
-						languageEndIndex = wildcardIndex;
-
-					languageTag = range.substring(0, languageEndIndex);
-				}
-
-				if (languageTag.isBlank())
-					continue;
-
-				Locale locale = Locale.forLanguageTag(languageTag);
-
-				if (!locale.getLanguage().isBlank() && !locales.contains(locale))
-					locales.add(locale);
+				languageTag = range.substring(0, languageEndIndex);
 			}
 
-			return Collections.unmodifiableList(locales);
-		} catch (Exception ignored) {
+			if (languageTag.isBlank())
+				continue;
+
+			Locale locale = Locale.forLanguageTag(languageTag);
+
+			if (!locale.getLanguage().isBlank() && !locales.contains(locale))
+				locales.add(locale);
+		}
+
+		return Collections.unmodifiableList(locales);
+	}
+
+	@NonNull
+	static List<@NonNull LanguageRange> extractLanguageRanges(@NonNull Collection<@NonNull String> values) {
+		return extractLanguageRanges(values, 4_096, 32);
+	}
+
+	// Count physical field boundaries as commas, even for empty fields. HTTP
+	// bounds raw members, while MCP applies its range bound after JDK expansion.
+	@NonNull
+	static List<@NonNull LanguageRange> extractLanguageRanges(@NonNull Collection<@NonNull String> values,
+			int maximumCodeUnits, int maximumMembers) {
+		StringBuilder normalized = new StringBuilder();
+		int members = 0;
+		long rawLength = 0;
+		for (String value : values) {
+			if (value == null)
+				continue;
+			rawLength += value.length() + (members == 0 ? 0L : 1L);
+			if (rawLength > maximumCodeUnits)
+				return List.of();
+
+			int start = 0;
+			for (int index = 0; index <= value.length(); index++) {
+				if (index < value.length() && value.charAt(index) != ',')
+					continue;
+				if (++members > maximumMembers)
+					return List.of();
+				String member = trimHeaderWhitespace(value.substring(start, index));
+				start = index + 1;
+				if (member.isEmpty())
+					continue;
+				int separator = member.indexOf(';');
+				String range = separator < 0 ? member : trimHeaderWhitespace(member.substring(0, separator));
+				// LanguageRange.parse silently removes embedded spaces and accepts a
+				// header-name prefix. Let it validate subtag structure only.
+				if (range.isEmpty())
+					return List.of();
+				for (int i = 0; i < range.length(); ++i) {
+					char ch = range.charAt(i);
+					if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+							|| (ch >= '0' && ch <= '9') || ch == '-' || ch == '*'))
+						return List.of();
+				}
+				if (!normalized.isEmpty())
+					normalized.append(',');
+				normalized.append(range);
+				if (separator >= 0) {
+					String weight = trimHeaderWhitespace(member.substring(separator + 1));
+					if (!validLanguageWeight(weight))
+						return List.of();
+					normalized.append(';').append(weight);
+				}
+			}
+		}
+		try {
+			return normalized.isEmpty() ? List.of() : List.copyOf(LanguageRange.parse(normalized.toString()));
+		} catch (IllegalArgumentException ignored) {
 			return List.of();
 		}
 	}
 
-	@NonNull
-	static List<@NonNull LanguageRange> extractLanguageRangesFromAcceptLanguageHeaderValue(@NonNull String value) {
-		// Bound the quadratic JDK parser before it sees attacker-controlled input.
-		if (value.length() > 4_096)
-			return List.of();
-		int members = 0;
-		int start = 0;
-		StringBuilder normalized = new StringBuilder(value.length());
-		for (int index = 0; index <= value.length(); index++) {
-			if (index < value.length() && value.charAt(index) != ',')
-				continue;
-			if (++members > 32)
-				return List.of();
-			int end = index;
-			while (start < end && (value.charAt(start) == ' ' || value.charAt(start) == '\t'))
-				start++;
-			while (end > start && (value.charAt(end - 1) == ' ' || value.charAt(end - 1) == '\t'))
-				end--;
-			// HTTP list recipients ignore a bounded number of empty members (RFC 9110, 5.6.1.2).
-			if (start < end) {
-				if (!normalized.isEmpty())
-					normalized.append(',');
-				normalized.append(value, start, end);
-			}
-			start = index + 1;
+	// The JDK accepts Java floating-point literals here. HTTP weights have at
+	// most three fractional digits, all zero for a weight of one.
+	private static boolean validLanguageWeight(@NonNull String weight) {
+		if (weight.length() < 3 || weight.length() > 7
+				|| (weight.charAt(0) != 'q' && weight.charAt(0) != 'Q') || weight.charAt(1) != '=')
+			return false;
+		char whole = weight.charAt(2);
+		if ((whole != '0' && whole != '1') || (weight.length() > 3 && weight.charAt(3) != '.'))
+			return false;
+		for (int index = 4; index < weight.length(); ++index) {
+			char digit = weight.charAt(index);
+			if (digit < '0' || digit > '9' || (whole == '1' && digit != '0'))
+				return false;
 		}
-		return normalized.isEmpty() ? List.of() : List.copyOf(LanguageRange.parse(normalized.toString()));
+		return true;
 	}
 
 	/**

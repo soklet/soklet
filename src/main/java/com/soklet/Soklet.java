@@ -681,6 +681,13 @@ public final class Soklet {
 			}
 		};
 
+		// The built-in collector uses the request only to find the dispatch it
+		// started. A replacement's application ID may belong to another request.
+		// Custom collectors still observe the effective request at write time.
+		Consumer<MetricsCollector> willWriteMetrics = collector -> collector.willWriteResponse(serverType,
+				collector instanceof DefaultMetricsCollector ? request : requestHolder.get(),
+				resourceMethodHolder.get(), marshaledResponseHolder.get());
+
 		AtomicBoolean didStartRequestHandling = new AtomicBoolean();
 		Runnable startRequestHandling = () -> {
 			if (!didStartRequestHandling.compareAndSet(false, true))
@@ -918,7 +925,7 @@ public final class Soklet {
 
 						safelyCollectMetrics.accept(
 								"An exception occurred while invoking MetricsCollector::willWriteResponse",
-								(metricsInvocation) -> metricsInvocation.willWriteResponse(serverType, requestHolder.get(), resourceMethodHolder.get(), marshaledResponseHolder.get()));
+								willWriteMetrics);
 
 						long responseWriteStartedNanos = System.nanoTime();
 
@@ -1079,7 +1086,7 @@ public final class Soklet {
 
 				safelyCollectMetrics.accept(
 						"An exception occurred while invoking MetricsCollector::willWriteResponse",
-						(metricsInvocation) -> metricsInvocation.willWriteResponse(serverType, requestHolder.get(), resourceMethodHolder.get(), marshaledResponseHolder.get()));
+						willWriteMetrics);
 			}
 
 			try {
@@ -3672,22 +3679,16 @@ public final class Soklet {
 	static class MockSseBroadcaster implements SseBroadcaster {
 		@NonNull
 		private final ResourcePath resourcePath;
-		private final @NonNull Map<@NonNull SseConnection, @NonNull HandshakeAccepted> connections = new ConcurrentHashMap<>();
-		@NonNull
-		private final AtomicReference<@Nullable Consumer<@NonNull Throwable>> broadcastErrorHandler;
-		@NonNull
-		private final Consumer<@NonNull LogEvent> logEventConsumer;
+		private final @NonNull MockSseServer server;
 
-		public MockSseBroadcaster(@NonNull ResourcePath resourcePath,
-															@NonNull AtomicReference<@Nullable Consumer<@NonNull Throwable>> broadcastErrorHandler,
-															@NonNull Consumer<@NonNull LogEvent> logEventConsumer) {
-			requireNonNull(resourcePath);
-			requireNonNull(broadcastErrorHandler);
-			requireNonNull(logEventConsumer);
+		MockSseBroadcaster(@NonNull ResourcePath resourcePath, @NonNull MockSseServer server) {
+			this.resourcePath = requireNonNull(resourcePath);
+			this.server = requireNonNull(server);
+		}
 
-			this.resourcePath = resourcePath;
-			this.broadcastErrorHandler = broadcastErrorHandler;
-			this.logEventConsumer = logEventConsumer;
+		// Handles may outlive an audience and must follow subsequent registrations.
+		private @NonNull Map<@NonNull SseConnection, @NonNull HandshakeAccepted> connections() {
+			return this.server.connectionsByResourcePath.getOrDefault(this.resourcePath, Map.of());
 		}
 
 		@NonNull
@@ -3699,7 +3700,7 @@ public final class Soklet {
 		@NonNull
 		@Override
 		public Long getClientCount() {
-			return (long) this.connections.size();
+			return (long) connections().size();
 		}
 
 		@Override
@@ -3716,7 +3717,7 @@ public final class Soklet {
 				@NonNull BiConsumer<@NonNull HandshakeAccepted, @NonNull P> deliver) {
 			requireNonNull(payload);
 
-			for (HandshakeAccepted connection : this.connections.values()) {
+			for (HandshakeAccepted connection : connections().values()) {
 				if (!connection.isOpen())
 					continue;
 				try {
@@ -3748,7 +3749,7 @@ public final class Soklet {
 			requireNonNull(payloadProvider);
 			Map<T, SseBroadcastPayload<P>> payloadCache = new HashMap<>();
 
-			this.connections.forEach((snapshot, connection) -> {
+			connections().forEach((snapshot, connection) -> {
 				if (!connection.isOpen())
 					return;
 				P payload;
@@ -3777,18 +3778,6 @@ public final class Soklet {
 							generation.getFailedClientCount(), getResourcePath())));
 		}
 
-		void registerConnection(@NonNull HandshakeAccepted connection) {
-			this.connections.put(connection.getConnectionSnapshot(), connection);
-		}
-
-		void unregisterConnection(@NonNull HandshakeAccepted connection) {
-			this.connections.remove(connection.getConnectionSnapshot());
-		}
-
-		void releaseSimulationScopeState() {
-			this.connections.clear();
-		}
-
 		void handleBroadcastError(@NonNull Throwable throwable) {
 			handleBroadcastError(throwable, LogEventType.SSE_SERVER_INTERNAL_ERROR,
 					"SSE simulator broadcast consumer failed");
@@ -3797,7 +3786,7 @@ public final class Soklet {
 		private void handleBroadcastError(@NonNull Throwable throwable,
 				@NonNull LogEventType logEventType, @NonNull String message) {
 			requireNonNull(throwable);
-			Consumer<Throwable> handler = this.broadcastErrorHandler.get();
+			Consumer<Throwable> handler = this.server.broadcastErrorHandler.get();
 			if (handler != null) {
 				try {
 					handler.accept(throwable);
@@ -3806,18 +3795,9 @@ public final class Soklet {
 					// Fall through to default behavior.
 				}
 			}
-			safelyLog(LogEvent.with(logEventType, message).throwable(throwable).build());
+			this.server.safelyLog(LogEvent.with(logEventType, message).throwable(throwable).build());
 		}
 
-		void safelyLog(@NonNull LogEvent logEvent) {
-			requireNonNull(logEvent);
-
-			try {
-				this.logEventConsumer.accept(logEvent);
-			} catch (Throwable ignored) {
-				// No safe fallback sink is available here.
-			}
-		}
 	}
 
 	/**
@@ -3840,7 +3820,7 @@ public final class Soklet {
 				resourcePathDeclarations;
 		private volatile boolean started;
 		@NonNull
-		private final ConcurrentHashMap<@NonNull ResourcePath, @NonNull MockSseBroadcaster> broadcastersByResourcePath;
+		private final ConcurrentHashMap<@NonNull ResourcePath, @NonNull Map<@NonNull SseConnection, @NonNull HandshakeAccepted>> connectionsByResourcePath;
 		private final @NonNull SseTerminationRegistry terminationRegistry;
 		@NonNull
 		private final AtomicReference<@Nullable Consumer<@NonNull Throwable>> broadcastErrorHandler;
@@ -3863,7 +3843,7 @@ public final class Soklet {
 				this.connectionQueueCapacity = 128;
 			}
 			this.transportIdentity = TransportIdentity.create();
-			this.broadcastersByResourcePath = new ConcurrentHashMap<>();
+			this.connectionsByResourcePath = new ConcurrentHashMap<>();
 			this.terminationRegistry = new SseTerminationRegistry(this::safelyLog);
 			this.broadcastErrorHandler = new AtomicReference<>();
 			this.unicastErrorHandler = new AtomicReference<>();
@@ -3934,10 +3914,7 @@ public final class Soklet {
 					declaration -> declaration.matches(resourcePath)))
 				return Optional.empty();
 
-			MockSseBroadcaster broadcaster = getBroadcastersByResourcePath()
-					.computeIfAbsent(resourcePath, rp -> new MockSseBroadcaster(rp, broadcastErrorHandler, this::safelyLog));
-
-			return Optional.of(broadcaster);
+			return Optional.of(new MockSseBroadcaster(resourcePath, this));
 		}
 
 		@Override
@@ -3956,15 +3933,20 @@ public final class Soklet {
 		}
 
 		void registerConnection(@NonNull HandshakeAccepted connection, @NonNull ResourcePath resourcePath) {
-			this.broadcastersByResourcePath.computeIfAbsent(resourcePath,
-					rp -> new MockSseBroadcaster(rp, this.broadcastErrorHandler, this::safelyLog))
-					.registerConnection(connection);
+			SseConnection snapshot = connection.getConnectionSnapshot();
+			this.connectionsByResourcePath.compute(resourcePath, (path, existing) -> {
+				Map<SseConnection, HandshakeAccepted> audience = existing == null ? new ConcurrentHashMap<>() : existing;
+				audience.put(snapshot, connection);
+				return audience;
+			});
 		}
 
 		void unregisterConnection(@NonNull HandshakeAccepted connection, @NonNull ResourcePath resourcePath) {
-			MockSseBroadcaster broadcaster = this.broadcastersByResourcePath.get(resourcePath);
-			if (broadcaster != null)
-				broadcaster.unregisterConnection(connection);
+			SseConnection snapshot = connection.getConnectionSnapshot();
+			this.connectionsByResourcePath.computeIfPresent(resourcePath, (path, audience) -> {
+				audience.remove(snapshot, connection);
+				return audience.isEmpty() ? null : audience;
+			});
 		}
 
 		public synchronized void initialize(@NonNull SokletConfig sokletConfig,
@@ -3986,10 +3968,8 @@ public final class Soklet {
 			this.sokletConfig = null;
 			this.requestHandler = null;
 			this.resourcePathDeclarations = Set.of();
-			for (MockSseBroadcaster broadcaster
-					: this.broadcastersByResourcePath.values())
-				broadcaster.releaseSimulationScopeState();
-			this.broadcastersByResourcePath.clear();
+			this.connectionsByResourcePath.values().forEach(Map::clear);
+			this.connectionsByResourcePath.clear();
 			this.broadcastErrorHandler.set(null);
 			this.unicastErrorHandler.set(null);
 		}
@@ -4049,8 +4029,8 @@ public final class Soklet {
 		}
 
 		@NonNull
-		ConcurrentHashMap<@NonNull ResourcePath, @NonNull MockSseBroadcaster> getBroadcastersByResourcePath() {
-			return this.broadcastersByResourcePath;
+		ConcurrentHashMap<@NonNull ResourcePath, @NonNull Map<@NonNull SseConnection, @NonNull HandshakeAccepted>> getConnectionsByResourcePath() {
+			return this.connectionsByResourcePath;
 		}
 
 		@NonNull

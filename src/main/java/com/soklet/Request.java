@@ -55,7 +55,6 @@ import java.util.stream.Collectors;
 import static com.soklet.Utilities.trimAggressivelyToEmpty;
 import static com.soklet.Utilities.trimAggressivelyToNull;
 import static java.lang.String.format;
-import static java.util.Collections.unmodifiableList;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -992,7 +991,7 @@ public final class Request {
 	/**
 	 * Locale information for this request as specified by {@code Accept-Language} header value[s] and ordered by weight as defined by <a href="https://www.rfc-editor.org/rfc/rfc7231#section-5.3.5">RFC 7231, Section 5.3.5</a>.
 	 * <p>
-	 * This method will lazily parse {@code Accept-Language} header values into to an ordered {@link List} of {@link Locale} when first invoked.  This representation is then cached and re-used for subsequent invocations.
+	 * This method will lazily parse {@code Accept-Language} header values into an ordered {@link List} of {@link Locale} when first invoked.  This representation is then cached and re-used for subsequent invocations.
 	 * <p>
 	 * This method is threadsafe.
 	 * <p>
@@ -1016,24 +1015,7 @@ public final class Request {
 				result = this.locales;
 
 				if (result == null) {
-					List<String> acceptLanguageHeaderValues = getHeaderValues("Accept-Language").orElse(null);
-
-					if (acceptLanguageHeaderValues != null && !acceptLanguageHeaderValues.isEmpty()) {
-						// Support data spread across multiple header lines, which spec allows
-						String acceptLanguageHeaderValue = acceptLanguageHeaderValues.stream()
-								.filter(value -> trimAggressivelyToEmpty(value).length() > 0)
-								.collect(Collectors.joining(","));
-
-						try {
-							result = unmodifiableList(Utilities.extractLocalesFromAcceptLanguageHeaderValue(acceptLanguageHeaderValue));
-						} catch (Exception ignored) {
-							// Malformed Accept-Language header; ignore it
-							result = List.of();
-						}
-					} else {
-						result = List.of();
-					}
-
+					result = Utilities.localesForLanguageRanges(getLanguageRanges());
 					this.locales = result;
 				}
 			} finally {
@@ -1047,7 +1029,7 @@ public final class Request {
 	/**
 	 * {@link LanguageRange} information for this request as specified by {@code Accept-Language} header value[s].
 	 * <p>
-	 * This method will lazily parse {@code Accept-Language} header values into to an ordered {@link List} of {@link LanguageRange} when first invoked.  This representation is then cached and re-used for subsequent invocations.
+	 * This method will lazily parse {@code Accept-Language} header values into an ordered {@link List} of {@link LanguageRange} when first invoked.  This representation is then cached and re-used for subsequent invocations.
 	 * <p>
 	 * This method is threadsafe.
 	 * <p>
@@ -1070,24 +1052,7 @@ public final class Request {
 				result = this.languageRanges;
 
 				if (result == null) {
-					List<String> acceptLanguageHeaderValues = getHeaderValues("Accept-Language").orElse(null);
-
-					if (acceptLanguageHeaderValues != null && !acceptLanguageHeaderValues.isEmpty()) {
-						// Support data spread across multiple header lines, which spec allows
-						String acceptLanguageHeaderValue = acceptLanguageHeaderValues.stream()
-								.filter(value -> trimAggressivelyToEmpty(value).length() > 0)
-								.collect(Collectors.joining(","));
-
-						try {
-							result = Utilities.extractLanguageRangesFromAcceptLanguageHeaderValue(acceptLanguageHeaderValue);
-						} catch (Exception ignored) {
-							// Malformed Accept-Language header; ignore it
-							result = List.of();
-						}
-					} else {
-						result = List.of();
-					}
-
+					result = Utilities.extractLanguageRanges(getHeaderValues("Accept-Language").orElse(List.of()));
 					this.languageRanges = result;
 				}
 			} finally {
@@ -2206,8 +2171,12 @@ public final class Request {
 				}
 			}
 
-			if (!this.headersModified && !this.traceContextModified)
-				this.builder.traceContext(this.originalTraceContext);
+			// A previous finish may have preserved the original trace. Re-evaluate
+			// header inference on every finish unless the caller explicitly overrode it.
+			if (!this.traceContextModified) {
+				this.builder.traceContextSpecified = !this.headersModified;
+				this.builder.traceContext = this.headersModified ? null : this.originalTraceContext;
+			}
 
 			return this.builder.build();
 		}

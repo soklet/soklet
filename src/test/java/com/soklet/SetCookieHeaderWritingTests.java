@@ -45,6 +45,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @ThreadSafe
 public class SetCookieHeaderWritingTests {
 	@Test
+	void setCookieRoundTripUsesTheSameNameAndValueRulesAsTheBuilder() {
+		for (String name : List.of("state", "$preferences")) {
+			for (String value : List.of("'green'", "''", "x=y==", "", "5%20off")) {
+				ResponseCookie cookie = ResponseCookie.with(name, value).path("/").secure(true).httpOnly(true)
+						.domain("example.com").maxAge(Duration.ofMinutes(1)).sameSite(ResponseCookie.SameSite.LAX).build();
+				assertEquals(cookie, ResponseCookie.fromSetCookieHeaderRepresentation(
+						"Set-Cookie: " + cookie.toSetCookieHeaderRepresentation()).orElseThrow());
+			}
+		}
+		assertEquals("n=v", ResponseCookie.fromSetCookieHeaderRepresentation("name=\"n=v\"; Path=/")
+				.orElseThrow().getValue().orElseThrow());
+		assertThrows(IllegalArgumentException.class, () -> ResponseCookie.with("", "empty").build());
+		assertThrows(IllegalArgumentException.class, () -> ResponseCookie.fromSetCookieHeaderRepresentation("=empty"));
+	}
+
+	@Test
 	public void multipleCookiesAreSeparateHeaders() throws Exception {
 		int port = findFreePort();
 		Soklet.run(config(port, Set.of(CookieResource.class)), () -> {

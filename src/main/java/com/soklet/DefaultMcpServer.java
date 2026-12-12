@@ -952,7 +952,8 @@ final class DefaultMcpServer implements McpServer {
 					request, features, base.pastDeadline());
 			if (registration.isEmpty()) return ResourceListInvocationResult.jsonRpcError(-32602, "Skill unavailable.", Optional.empty());
 			McpSkillRegistration skill = registration.orElseThrow();
-			return skillResult(skill.runtimeRegistration().getResult(), effectiveSkillCachePlan(endpoint, skill.getCachePolicy()));
+			return skillResult((McpJsonObject) McpPublicJsonValueConverter.toPublic(skill.runtimeRegistration().getResult()),
+					effectiveSkillCachePlan(endpoint, skill.getCachePolicy()));
 		}
 		Optional<McpSkillEndpointIndex.File> file = evaluator.findAccessibleFile(invocation.uri().orElseThrow(),
 				request, features, base.pastDeadline());
@@ -961,6 +962,18 @@ final class DefaultMcpServer implements McpServer {
 		McpJsonObject canonicalFields = (McpJsonObject) McpPublicJsonValueConverter.toPublic(canonicalFile.readResult());
 		McpJsonArray canonicalContents = (McpJsonArray) canonicalFields.getMembers().get("contents");
 		McpJsonObject content = (McpJsonObject) canonicalContents.getElements().get(0);
+		if (sameInstance(this.handlerInterceptor, McpHandlerInterceptor.passThroughInstance())
+				&& content.getMembers().get("blob") instanceof McpJsonString blob) {
+			// Registration preflights exactly one immutable content object. The default
+			// continuation cannot replace it, so check the same output budgets directly
+			// on the canonical tree instead of decoding and re-encoding its Base64.
+			base.handlerEntryGuard().requireEntry();
+			resourceResultBudget().add(content);
+			int encodedLength = blob.getValue().length();
+			requireAggregateBinaryDataFitsOutput(encodedLength);
+			requireEncodedBinaryDataFitsOutput(encodedLength);
+			return skillResult(canonicalFields, effectiveSkillCachePlan(endpoint, canonicalFile.cachePolicy()));
+		}
 		String mimeType = ((McpJsonString) content.getMembers().get("mimeType")).getValue();
 		McpResourceContents contents = content.getMembers().get("text") instanceof McpJsonString text
 				? McpTextResourceContents.withUriAndText(canonicalFile.uri(), text.getValue()).mimeType(mimeType).build()
@@ -987,9 +1000,8 @@ final class DefaultMcpServer implements McpServer {
 	}
 
 	private static @NonNull ResourceListInvocationResult skillResult(
-			com.soklet.internal.mcp.protocol.@NonNull McpJsonObject result, @NonNull CachePlan cache) {
-		Map<String, McpJsonValue> fields = new LinkedHashMap<>(
-				((McpJsonObject) McpPublicJsonValueConverter.toPublic(result)).getMembers());
+			@NonNull McpJsonObject result, @NonNull CachePlan cache) {
+		Map<String, McpJsonValue> fields = new LinkedHashMap<>(result.getMembers());
 		fields.remove("resultType");
 		fields.put("ttlMs", McpJsonNumber.fromValue(java.math.BigDecimal.valueOf(cache.timeToLiveMilliseconds())));
 		fields.put("cacheScope", McpJsonString.fromValue(cache.scope() == CacheScope.PUBLIC ? "public" : "private"));
@@ -3446,10 +3458,14 @@ final class DefaultMcpServer implements McpServer {
 		addMetadataNodes(budget, metadata);
 	}
 
+	private static @NonNull JsonNodeBudget resourceResultBudget() {
+		return new JsonNodeBudget("MCP resource result", 8L);
+	}
+
 	private static void requireResourceResultFitsJsonNodeBudget(
 			@NonNull McpResourceOutput output, @NonNull McpJsonObject metadata) {
 		requireNonNull(output);
-		JsonNodeBudget budget = new JsonNodeBudget("MCP resource result", 8L);
+		JsonNodeBudget budget = resourceResultBudget();
 		for (McpResourceContents contents : output.getContents())
 			addResourceContentsNodes(budget, contents);
 		addMetadataNodes(budget, metadata);
@@ -3979,7 +3995,10 @@ final class DefaultMcpServer implements McpServer {
 	}
 
 	private static void requireBinaryDataFitsOutput(int dataLength) {
-		long encodedLength = base64EncodedLength(dataLength);
+		requireEncodedBinaryDataFitsOutput(base64EncodedLength(dataLength));
+	}
+
+	private static void requireEncodedBinaryDataFitsOutput(long encodedLength) {
 		if (encodedLength > MAXIMUM_BASE64_CHARACTERS)
 			throw new IllegalArgumentException(
 					"Base64-encoded MCP binary data cannot fit within the JSON output bound.");

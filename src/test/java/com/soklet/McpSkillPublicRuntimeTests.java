@@ -523,6 +523,71 @@ public class McpSkillPublicRuntimeTests {
 	}
 
 	@Test
+	public void skillLanguageExclusionsDiscardMalformedPreferencesBeforeSelection() throws Exception {
+		McpSkillRegistration english = registration("skill://languages/en/greet/SKILL.md",
+				Map.of("SKILL.md", skillDocument("greet", "Hello")), Locale.ENGLISH);
+		McpSkillGroup group = McpSkillGroup.fromKeyAndSkillRegistrations("greeting", List.of(english));
+		McpServer server = serverBuilder(endpointBuilder().skillGroups(List.of(group)).build()).build();
+		Soklet.run(managedSokletConfig(server), () -> {
+			int port = port(server);
+			for (String malformed : List.of("e n;q=0", "en;q=0 0")) {
+				HttpResponse<String> fallback = send(port, "fallback", "skills/list", "", null, malformed);
+				assertSuccess(fallback, "fallback");
+				assertContains(fallback.body(), english.getUri().toString());
+			}
+			HttpResponse<String> excluded = send(port, "excluded", "skills/list", "", null, "en ; q=0");
+			assertSuccess(excluded, "excluded");
+			assertContains(excluded.body(), "\"skills\":[]");
+		});
+	}
+
+	@Test
+	public void binarySkillReadMatchesInterceptorWireBytesAndHonorsOwnerPolicy() throws Exception {
+		URI asset = URI.create("skill://binary/example/image.png");
+		byte[] data = new byte[64 * 1024];
+		new java.util.Random(7).nextBytes(data);
+		McpSkillRegistration skill = McpSkillRegistration.withUriAndSkillBundle(
+				URI.create("skill://binary/example/SKILL.md"),
+				McpSkillBundle.fromFiles(Map.of("SKILL.md", skillDocument("example", "An image"), "image.png", data)),
+				Set.of(McpProtocolVersion.V2026_07_28)).cachePolicy(McpCachePolicy.fromPublicTimeToLive(Duration.ofSeconds(3))).build();
+		McpEndpoint endpoint = endpointBuilder().skillRegistrations(List.of(skill)).build();
+		McpServer direct = serverBuilder(endpoint).build();
+		AtomicReference<String> expected = new AtomicReference<>();
+		Soklet.run(managedSokletConfig(direct), () -> {
+			HttpResponse<String> response = resourceRead(port(direct), "image", asset);
+			assertSuccess(response, "image");
+			assertContains(response.body(), "\"blob\":\"" + java.util.Base64.getEncoder().encodeToString(data) + "\"");
+			assertContains(response.body(), "\"ttlMs\":3000");
+			assertContains(response.body(), "\"cacheScope\":\"public\"");
+			expected.set(response.body());
+		});
+
+		AtomicInteger calls = new AtomicInteger();
+		McpServer intercepted = serverBuilder(endpoint).handlerInterceptor((context, features, continuation) -> {
+			calls.incrementAndGet();
+			return continuation.proceed();
+		}).build();
+		Soklet.run(managedSokletConfig(intercepted), () -> {
+			HttpResponse<String> response = resourceRead(port(intercepted), "image", asset);
+			assertSuccess(response, "image");
+			Assertions.assertEquals(1, calls.get());
+			Assertions.assertEquals(expected.get(), response.body());
+		});
+
+		AtomicBoolean allowed = new AtomicBoolean(true);
+		McpServer restricted = serverBuilder(endpoint).skillAccessPolicy(McpSkillAccessPolicy.fromEvaluators(
+				(request, candidate, features) -> allowed.get(), (request, candidate, features) -> true)).build();
+		Soklet.run(managedSokletConfig(restricted), () -> {
+			HttpResponse<String> response = resourceRead(port(restricted), "image", asset);
+			assertSuccess(response, "image");
+			assertContains(response.body(), "\"ttlMs\":0");
+			assertContains(response.body(), "\"cacheScope\":\"private\"");
+			allowed.set(false);
+			assertError(resourceRead(port(restricted), "denied", asset), 400, -32602, "denied");
+		});
+	}
+
+	@Test
 	public void skillFileInterceptionRunsAfterAuthorizationAndCannotChangeCanonicalContents() throws Exception {
 		byte[] root = skillDocument("intercepted-skill", "Canonical description");
 		String canonicalText = new String(root, StandardCharsets.UTF_8);

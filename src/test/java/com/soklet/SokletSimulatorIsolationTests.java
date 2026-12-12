@@ -528,6 +528,32 @@ public class SokletSimulatorIsolationTests {
 	}
 
 	@Test
+	void retainedBroadcasterFollowsNewAudiencesWithoutKeepingIdlePaths() {
+		SimulatorConfig config = SimulatorConfig.builder().sseServer()
+				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(SimulatorEventResource.class)))
+				.build();
+		SokletSimulator.run(config, simulator -> {
+			Soklet.MockSseServer server = config.simulatedSseServer();
+			for (int i = 0; i < 1_000; ++i)
+				server.acquireBroadcaster(ResourcePath.fromPath("/events/" + i)).orElseThrow();
+			SseBroadcaster handle = server.acquireBroadcaster(ResourcePath.fromPath("/events/1")).orElseThrow();
+			Assertions.assertTrue(server.getConnectionsByResourcePath().isEmpty());
+			AtomicInteger deliveries = new AtomicInteger();
+			for (int round = 1; round <= 2; ++round) {
+				try (var client = Assertions.assertInstanceOf(SseRequestResult.HandshakeAccepted.class,
+						simulator.performSseRequest(Request.withPath(HttpMethod.GET, "/events/1").build()))) {
+					client.registerEventConsumer(ignored -> deliveries.incrementAndGet());
+					Assertions.assertEquals(1L, handle.getClientCount());
+					handle.broadcastEvent(SseEvent.withData("ready").build());
+					Assertions.assertEquals(round, deliveries.get());
+				}
+				Assertions.assertEquals(0L, handle.getClientCount());
+				Assertions.assertTrue(server.getConnectionsByResourcePath().isEmpty());
+			}
+		});
+	}
+
+	@Test
 	public void completedRunReleasesConfigOwnedTransportState() {
 		ResourcePath resourcePath = ResourcePath.fromPath("/events");
 		AtomicInteger eventDeliveries = new AtomicInteger();
@@ -567,7 +593,7 @@ public class SokletSimulatorIsolationTests {
 		Assertions.assertTrue(httpServer.getRequestHandler().isEmpty());
 		Assertions.assertTrue(sseServer.getSokletConfig().isEmpty());
 		Assertions.assertTrue(sseServer.getRequestHandler().isEmpty());
-		Assertions.assertTrue(sseServer.getBroadcastersByResourcePath().isEmpty());
+		Assertions.assertTrue(sseServer.getConnectionsByResourcePath().isEmpty());
 		Assertions.assertNull(sseServer.getBroadcastErrorHandler().get());
 		Assertions.assertNull(sseServer.getUnicastErrorHandler().get());
 		Assertions.assertEquals(0L,
@@ -1685,6 +1711,7 @@ public class SokletSimulatorIsolationTests {
 
 	public static class SimulatorEventResource {
 		@SseEventSource("/events")
+		@SseEventSource("/events/{id}")
 		public SseHandshakeResult events() {
 			return SseHandshakeResult.accept();
 		}

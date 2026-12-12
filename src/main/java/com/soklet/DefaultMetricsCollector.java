@@ -81,7 +81,7 @@ final class DefaultMetricsCollector implements MetricsCollector {
 
 
 	private final @NonNull ConcurrentHashMap<@NonNull IdentityKey<@NonNull Request>, @NonNull RequestState> requestsInFlightByIdentity;
-	private final @NonNull ConcurrentHashMap<@NonNull Object, @NonNull RequestIdStateBucket> requestsInFlightById;
+	private final @NonNull ConcurrentHashMap<@NonNull Integer, @NonNull RequestIdStateBucket> requestsInFlightById;
 	private final @NonNull ThreadLocal<@Nullable RequestState> requestStateByThread;
 	private final @NonNull ConcurrentLruMap<@NonNull RequestReadFailureKey, @NonNull LongAdder> httpRequestReadFailuresByReason;
 	private final @NonNull ConcurrentLruMap<@NonNull RequestRejectionKey, @NonNull LongAdder> httpRequestRejectionsByReason;
@@ -2342,6 +2342,11 @@ final class DefaultMetricsCollector implements MetricsCollector {
 		private Set<@NonNull IdentityKey<@NonNull Request>> additionalIdentityKeys;
 		@NonNull
 		private final Object requestId;
+		// A caller-supplied ID can change its hash while the request is in flight.
+		// Use the same immutable key at registration and retirement.
+		private final @NonNull Integer registrationHash;
+		// Guarded by the ID bucket. Ambiguity lasts until this registration retires.
+		private boolean ambiguousId;
 		private final long startedAtNanos;
 		@NonNull
 		private final HttpMethod method;
@@ -2367,6 +2372,7 @@ final class DefaultMetricsCollector implements MetricsCollector {
 												 @Nullable ResourcePathDeclaration route) {
 			this.identityKey = requireNonNull(identityKey);
 			this.requestId = requireNonNull(requestId);
+			this.registrationHash = requestId.hashCode();
 			this.startedAtNanos = startedAtNanos;
 			this.method = requireNonNull(method);
 			this.routeType = requireNonNull(routeType);
@@ -2439,30 +2445,36 @@ final class DefaultMetricsCollector implements MetricsCollector {
 	}
 
 	private static final class RequestIdStateBucket {
-		// A bucket almost always holds one state, so the set is created only when a second state shares the request ID.
+		// A bucket almost always holds one state, so the set is created only when a second state shares the hash.
 		// RequestState uses identity equality, as the set did.
 		@Nullable
 		private RequestState singleState;
 		@Nullable
 		private Set<@NonNull RequestState> states;
-		private boolean collisionObserved;
 
 		synchronized void add(@NonNull RequestState state) {
 			requireNonNull(state);
 
-			if (this.states != null) {
-				this.states.add(state);
-			} else if (this.singleState == null) {
-				this.singleState = state;
-			} else if (this.singleState != state) {
+			if (this.states == null) {
+				if (this.singleState == null || this.singleState == state) {
+					this.singleState = state;
+					return;
+				}
 				this.states = new HashSet<>();
 				this.states.add(this.singleState);
-				this.states.add(state);
 				this.singleState = null;
 			}
 
-			if (size() > 1)
-				this.collisionObserved = true;
+			// Different IDs can have the same hash. Only equal IDs make an
+			// ID-only callback ambiguous, even after one of the pair finishes.
+			for (RequestState other : this.states) {
+				if (state.getRequestId().equals(other.getRequestId())) {
+					state.ambiguousId = true;
+					other.ambiguousId = true;
+					break;
+				}
+			}
+			this.states.add(state);
 		}
 
 		synchronized void remove(@NonNull RequestState state) {
@@ -2486,12 +2498,17 @@ final class DefaultMetricsCollector implements MetricsCollector {
 		}
 
 		@Nullable
-		synchronized RequestState uniqueState() {
-			if (this.collisionObserved || size() != 1)
-				return null;
+		synchronized RequestState uniqueState(@NonNull Object id) {
+			RequestState match = this.singleState;
+			if (this.states == null)
+				return match != null && !match.isFinished() && id.equals(match.getRequestId()) ? match : null;
 
-			RequestState state = this.states == null ? this.singleState : this.states.iterator().next();
-			return state == null || state.isFinished() ? null : state;
+			for (RequestState state : this.states) {
+				if (!id.equals(state.getRequestId())) continue;
+				if (state.ambiguousId || state.isFinished() || match != null) return null;
+				match = state;
+			}
+			return match;
 		}
 	}
 
@@ -2644,7 +2661,7 @@ final class DefaultMetricsCollector implements MetricsCollector {
 
 	private void registerRequestStateById(@NonNull RequestState state) {
 		requireNonNull(state);
-		this.requestsInFlightById.compute(state.getRequestId(), (requestId, bucket) -> {
+		this.requestsInFlightById.compute(state.registrationHash, (hash, bucket) -> {
 			RequestIdStateBucket effectiveBucket = bucket == null
 					? new RequestIdStateBucket() : bucket;
 			effectiveBucket.add(state);
@@ -2654,8 +2671,8 @@ final class DefaultMetricsCollector implements MetricsCollector {
 
 	private void unregisterRequestStateById(@NonNull RequestState state) {
 		requireNonNull(state);
-		this.requestsInFlightById.computeIfPresent(state.getRequestId(),
-				(requestId, bucket) -> {
+		this.requestsInFlightById.computeIfPresent(state.registrationHash,
+				(hash, bucket) -> {
 					bucket.remove(state);
 					return bucket.isEmpty() ? null : bucket;
 				});
@@ -2664,8 +2681,8 @@ final class DefaultMetricsCollector implements MetricsCollector {
 	@Nullable
 	private RequestState uniqueRequestStateForId(@NonNull Object requestId) {
 		requireNonNull(requestId);
-		RequestIdStateBucket bucket = this.requestsInFlightById.get(requestId);
-		return bucket == null ? null : bucket.uniqueState();
+		RequestIdStateBucket bucket = this.requestsInFlightById.get(requestId.hashCode());
+		return bucket == null ? null : bucket.uniqueState(requestId);
 	}
 
 	@Nullable

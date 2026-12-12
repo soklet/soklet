@@ -60,4 +60,44 @@ class CloseoutLanguageRangeTests {
 		assertTrue(Utilities.extractLocalesFromAcceptLanguageHeaderValue(",".repeat(32) + "en").isEmpty());
 		assertTrue(Utilities.extractLocalesFromAcceptLanguageHeaderValue(" ".repeat(4_096) + "en").isEmpty());
 	}
+
+	@Test
+	void blankPhysicalFieldsCountTowardBothHttpBounds() {
+		List<String> fields = new java.util.ArrayList<>(java.util.Collections.nCopies(31, ""));
+		fields.add("en");
+		Request accepted = request(fields);
+		assertEquals(List.of(new Locale.LanguageRange("en")), accepted.getLanguageRanges());
+		assertEquals(List.of(Locale.ENGLISH), accepted.getLocales());
+		fields.add("");
+		for (List<String> tooMany : List.of(fields, List.of(String.join(",", fields)),
+				List.of("", "en" + " ".repeat(4_090) + ";q=1"))) {
+			Request request = request(tooMany);
+			assertTrue(request.getLocales().isEmpty());
+			assertTrue(request.getLanguageRanges().isEmpty());
+		}
+		assertEquals(List.of(Locale.ENGLISH), request(List.of("", "en" + " ".repeat(4_089) + ";q=1")).getLocales());
+	}
+
+	@Test
+	void optionalWhitespaceAndWeightsAreHandledConsistentlyAcrossTransports() {
+		List<String> fields = List.of("fr\t;\tq=0.75, de; Q=1.000", "en;q=0.");
+		Request request = request(fields);
+		assertEquals(List.of(Locale.GERMAN, Locale.FRENCH), request.getLocales());
+		assertEquals(List.of(new Locale.LanguageRange("de"), new Locale.LanguageRange("fr", 0.75),
+				new Locale.LanguageRange("en", 0)), request.getLanguageRanges());
+		assertEquals(request.getLanguageRanges(), McpLocaleSupport.boundedLanguageRanges(fields));
+
+		for (String malformed : List.of("e n", "e\tn", "en;q=0 1", "en; q= 1", "en;q =0.5",
+				"en;q=1.001", "en;q=0.0000", "en;q=.5", "en;q=0.1e1", "en;q=0x1.0p0")) {
+			List<String> values = List.of("fr", malformed);
+			assertTrue(request(values).getLanguageRanges().isEmpty(), malformed);
+			assertTrue(request(values).getLocales().isEmpty(), malformed);
+			assertTrue(McpLocaleSupport.boundedLanguageRanges(values).isEmpty(), malformed);
+			assertTrue(Utilities.extractLocalesFromAcceptLanguageHeaderValue(String.join(",", values)).isEmpty(), malformed);
+		}
+	}
+
+	private static Request request(List<String> values) {
+		return Request.withPath(HttpMethod.GET, "/").headers(Map.of("Accept-Language", values)).build();
+	}
 }

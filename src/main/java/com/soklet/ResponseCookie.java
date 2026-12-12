@@ -21,11 +21,11 @@ import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.NotThreadSafe;
 import javax.annotation.concurrent.ThreadSafe;
-import java.net.HttpCookie;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.stream.Collectors;
@@ -135,34 +135,23 @@ public final class ResponseCookie {
 			return Optional.empty();
 
 		List<String> components = List.of(normalizedSetCookieHeaderRepresentation.split(";", -1));
+		// The first '=' separates the pair. Apostrophes and subsequent '='
+		// characters are literal cookie data, and '$' is valid in a name.
+		String pair = components.get(0);
+		int separator = pair.indexOf('=');
+		if (separator < 0)
+			throw new IllegalArgumentException("Expected a cookie name and value separated by '='.");
+		String name = pair.substring(0, separator).trim();
+		String value = stripOptionalQuotes(pair.substring(separator + 1).trim());
 		ParsedSetCookieAttributes attributes = parseSetCookieAttributes(components);
-		// HttpCookie throws on malformed Max-Age and uses different expiry-date
-		// rules. Parse explicit expiry attributes ourselves while retaining its
-		// existing handling of the cookie pair and other standard attributes.
-		List<String> httpCookieComponents = new ArrayList<>();
-		httpCookieComponents.add(components.get(0));
-		for (int i = 1; i < components.size(); i++) {
-			String component = components.get(i);
-			int equalsIndex = component.indexOf('=');
-			String name = trimSetCookieComponent(equalsIndex == -1 ? component : component.substring(0, equalsIndex));
-			if (!"max-age".equalsIgnoreCase(name))
-				httpCookieComponents.add(component);
-		}
-		List<HttpCookie> cookies = HttpCookie.parse(String.join(";", httpCookieComponents));
 
-		if (cookies.size() == 0)
-			return Optional.empty();
-
-		// Folded headers are unsupported; preserve the existing first-cookie selection.
-		HttpCookie httpCookie = cookies.get(0);
-
-		return Optional.of(ResponseCookie.with(httpCookie.getName(), httpCookie.getValue())
+		return Optional.of(ResponseCookie.with(name, value)
 				.maxAge(attributes.maxAge)
 				.expires(attributes.getExpires().orElse(null))
-				.domain(httpCookie.getDomain())
-				.httpOnly(httpCookie.isHttpOnly())
-				.secure(httpCookie.getSecure())
-				.path(httpCookie.getPath())
+				.domain(attributes.domain)
+				.httpOnly(attributes.httpOnly)
+				.secure(attributes.secure)
+				.path(attributes.path)
 				.sameSite(attributes.getSameSite().orElse(null))
 				.priority(attributes.getPriority().orElse(null))
 				.partitioned(attributes.getPartitioned())
@@ -207,9 +196,26 @@ public final class ResponseCookie {
 
 			String attributeValue = equalsIndex == -1 ? null : trimSetCookieComponent(component.substring(equalsIndex + 1));
 
-			// Preserve explicit Max-Age only: HttpCookie also synthesizes it from
-			// Expires using different date rules. That can incorrectly override a
-			// valid cookie expiry. Nonpositive Max-Age means immediate expiry.
+			if ("secure".equalsIgnoreCase(attributeName)) {
+				attributes.secure = true;
+				continue;
+			}
+			if ("httponly".equalsIgnoreCase(attributeName)) {
+				attributes.httpOnly = true;
+				continue;
+			}
+			if ("domain".equalsIgnoreCase(attributeName)) {
+				if (attributes.domain == null && attributeValue != null)
+					attributes.domain = stripOptionalQuotes(attributeValue).toLowerCase(Locale.ROOT);
+				continue;
+			}
+			if ("path".equalsIgnoreCase(attributeName)) {
+				if (attributes.path == null && attributeValue != null)
+					attributes.path = stripOptionalQuotes(attributeValue);
+				continue;
+			}
+
+			// Preserve explicit Max-Age independently of Expires.
 			if ("max-age".equalsIgnoreCase(attributeName)) {
 				if (attributes.maxAge == null && attributeValue != null)
 					attributes.maxAge = parseMaxAge(stripOptionalQuotes(attributeValue));
@@ -994,6 +1000,12 @@ public final class ResponseCookie {
 	@ThreadSafe
 	private static final class ParsedSetCookieAttributes {
 		@Nullable
+		private String domain;
+		@Nullable
+		private String path;
+		private boolean secure;
+		private boolean httpOnly;
+		@Nullable
 		private Duration maxAge;
 		@Nullable
 		private Instant expires;
@@ -1059,6 +1071,8 @@ public final class ResponseCookie {
 
 		public static void validateCookieName(@NonNull String name) {
 			requireNonNull(name);
+			if (name.isEmpty())
+				throw new IllegalArgumentException("Cookie name must not be empty.");
 
 			for (int i = 0; i < name.length(); i++) {
 				char c = name.charAt(i);

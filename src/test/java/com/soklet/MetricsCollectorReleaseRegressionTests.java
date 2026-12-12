@@ -16,15 +16,24 @@
 
 package com.soklet;
 
+import com.soklet.annotation.GET;
+import com.soklet.annotation.POST;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * Regression coverage for the metrics findings accepted from the 4.0 release
@@ -35,6 +44,83 @@ import java.util.Optional;
 public class MetricsCollectorReleaseRegressionTests {
 	private static final String ENDPOINT_PATH = "/mcp/metrics-regression";
 	private static final String JSON_RPC_METHOD = "tools/call";
+
+	@Test
+	void completedRequestsRetireEvenIfTheirIdentifierChangesHash() {
+		DefaultMetricsCollector collector = DefaultMetricsCollector.defaultInstance();
+		ByteBuffer id = ByteBuffer.allocate(Long.BYTES).putLong(42).flip().asReadOnlyBuffer();
+		Request request = Request.withPath(HttpMethod.POST, "/orders").id(id).body(new byte[65536]).build();
+		collector.didStartRequestHandling(ServerType.HTTP, request, null);
+		Assertions.assertEquals(42, id.getLong());
+		collector.didFinishRequestHandling(ServerType.HTTP, request, null, MarshaledResponse.fromStatusCode(200),
+				Duration.ZERO, List.of());
+		Assertions.assertEquals(0, collector.getActiveRequests());
+		Assertions.assertEquals(0, collector.getRequestsInFlightByIdentityCount());
+		Assertions.assertEquals(0, collector.getRequestsInFlightByIdCount());
+	}
+
+	@Test
+	void equalHashesKeepDistinctIdsAvailableForCrossThreadCallbacks() throws Exception {
+		DefaultMetricsCollector collector = DefaultMetricsCollector.defaultInstance();
+		Request a = Request.withPath(HttpMethod.GET, "/a").id("Aa").build();
+		Request b = Request.withPath(HttpMethod.POST, "/b").id("BB").build();
+		Assertions.assertEquals(a.getId().hashCode(), b.getId().hashCode());
+		collector.didStartRequestHandling(ServerType.HTTP, a, null);
+		collector.didStartRequestHandling(ServerType.HTTP, b, null);
+		try (var worker = Executors.newSingleThreadExecutor()) {
+			for (Request request : List.of(a, b)) {
+				worker.submit(() -> collector.didFinishRequestHandling(ServerType.HTTP, request.copy().finish(), null,
+						MarshaledResponse.fromStatusCode(200), Duration.ZERO, List.of())).get(5, TimeUnit.SECONDS);
+			}
+		}
+		Assertions.assertEquals(0, collector.getActiveRequests());
+		Assertions.assertEquals(0, collector.getRequestsInFlightByIdCount());
+	}
+
+	@Test
+	void interceptorReplacementCannotConsumeAnotherRequestsTimingSample() throws Exception {
+		DefaultMetricsCollector collector = DefaultMetricsCollector.defaultInstance();
+		CountDownLatch entered = new CountDownLatch(1);
+		CountDownLatch release = new CountDownLatch(1);
+		RequestInterceptor interceptor = new RequestInterceptor() {
+			@Override public void wrapRequest(ServerType type, Request request, Consumer<Request> process) {
+				process.accept(request.copy().id("A").finish());
+			}
+
+			@Override public void interceptRequest(ServerType type, Request request, ResourceMethod method,
+					Function<Request, MarshaledResponse> generate, Consumer<MarshaledResponse> write) {
+				if (request.getHttpMethod() == HttpMethod.GET) {
+					entered.countDown();
+					try {
+						Assertions.assertTrue(release.await(5, TimeUnit.SECONDS));
+					} catch (InterruptedException interrupted) {
+						throw new AssertionError(interrupted);
+					}
+				}
+				write.accept(MarshaledResponse.fromStatusCode(200));
+			}
+		};
+		SokletSimulator.run(SimulatorConfig.builder().httpServer().metricsCollector(collector)
+				.requestInterceptor(interceptor).resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(TimingResource.class)))
+				.build(), simulator -> {
+			try (var worker = Executors.newSingleThreadExecutor()) {
+				var first = worker.submit(() -> simulator.performHttpRequest(
+						Request.withPath(HttpMethod.GET, "/first").id("A").build()));
+				try {
+					Assertions.assertTrue(entered.await(5, TimeUnit.SECONDS));
+					Assertions.assertEquals(200, simulator.performHttpRequest(
+							Request.withPath(HttpMethod.POST, "/second").id("B").build()).getMarshaledResponse().getStatusCode());
+				} finally {
+					release.countDown();
+				}
+				Assertions.assertEquals(200, first.get(5, TimeUnit.SECONDS).getMarshaledResponse().getStatusCode());
+			}
+		});
+		MetricsCollector.Snapshot snapshot = collector.snapshot().orElseThrow();
+		Assertions.assertEquals(2, snapshot.getHttpHandlerDurations().size());
+		Assertions.assertEquals(2, snapshot.getHttpTimeToFirstByte().size());
+		Assertions.assertEquals(0, collector.getRequestsInFlightByIdCount());
+	}
 
 	@Test
 	public void httpStatusClassKeysAcceptOnlyBoundedClasses() {
@@ -422,6 +508,14 @@ public class MetricsCollectorReleaseRegressionTests {
 		} catch (NoSuchMethodException e) {
 			throw new AssertionError(e);
 		}
+	}
+
+	public static final class TimingResource {
+		@GET("/first")
+		public void first() {}
+
+		@POST("/second")
+		public void second() {}
 	}
 
 	private static final class TestResource {

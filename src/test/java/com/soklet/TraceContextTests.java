@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import javax.annotation.concurrent.ThreadSafe;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.time.Duration;
 
@@ -31,6 +32,22 @@ import java.time.Duration;
 @ThreadSafe
 public class TraceContextTests {
 	private static final String TRACEPARENT = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+
+	@Test
+	void reusableRequestCopierInfersTraceFromCurrentHeadersUnlessOverridden() {
+		Request original = Request.withPath(HttpMethod.GET, "/")
+				.headers(Map.of("traceparent", List.of(TRACEPARENT))).build();
+		String replacement = "00-33333333333333333333333333333333-4444444444444444-01";
+		Request.Copier copier = original.copy();
+		Assertions.assertEquals(original.getTraceContext(), copier.finish().getTraceContext());
+		copier.headers(Map.of("traceparent", List.of(replacement)));
+		Assertions.assertEquals(replacement, copier.finish().getTraceContext().orElseThrow().toTraceparentHeaderValue());
+		copier.headers(headers -> headers.clear());
+		Assertions.assertTrue(copier.finish().getTraceContext().isEmpty());
+		copier.traceContext(original.getTraceContext().orElseThrow()).headers(Map.of("traceparent", List.of(replacement)));
+		Assertions.assertEquals(original.getTraceContext(), copier.finish().getTraceContext());
+		Assertions.assertTrue(copier.traceContext(null).finish().getTraceContext().isEmpty());
+	}
 
 	@Test
 	public void traceparentParsesW3cExample() {

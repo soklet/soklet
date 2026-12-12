@@ -61,7 +61,7 @@ public final class ResourceMethod {
 	@NonNull
 	private final Class<?> resourceClass;
 	@Nullable
-	private final MethodHandle inheritedInvoker;
+	private final MethodHandle invocationHandle;
 	@NonNull
 	private final Boolean sseEventSource;
 	private final int hashCode;
@@ -93,7 +93,7 @@ public final class ResourceMethod {
 		this.sseEventSource = requireNonNull(sseEventSource);
 		this.resourceClass = requireNonNull(resourceClass);
 		this.resolvedParameterTypes = resolvedParameterTypes(resourceClass, this.bindingMethod);
-		this.inheritedInvoker = inheritedInvoker(resourceClass, method);
+		this.invocationHandle = invocationHandle(resourceClass, method);
 		// Route matching collects resource methods in hash sets, and every hashed field is immutable.
 		this.hashCode = Objects.hash(this.httpMethod, this.resourcePathDeclaration, this.method, this.resourceClass, this.sseEventSource);
 	}
@@ -166,30 +166,41 @@ public final class ResourceMethod {
 
 	// A public receiver may expose a public default method from a hidden interface.
 	// Reflective invocation checks the declaration, whereas Java can call it through the receiver.
-	private static @Nullable MethodHandle inheritedInvoker(@NonNull Class<?> resourceClass, @NonNull Method method) {
-		if (resourceClass == method.getDeclaringClass() || Modifier.isStatic(method.getModifiers()))
+	private static @Nullable MethodHandle invocationHandle(@NonNull Class<?> resourceClass, @NonNull Method method) {
+		if (!Modifier.isPublic(method.getModifiers()) || Modifier.isStatic(method.getModifiers()))
 			return null;
 		MethodHandles.Lookup lookup = MethodHandles.lookup();
 		try {
 			lookup.accessClass(method.getDeclaringClass());
 			return null;
 		} catch (IllegalAccessException hiddenDeclaration) {
+			MethodHandle handle;
 			try {
 				MethodType signature = MethodType.methodType(method.getReturnType(), method.getParameterTypes());
-				return lookup.findVirtual(resourceClass, method.getName(), signature).asFixedArity()
-						.asSpreader(Object[].class, method.getParameterCount())
-						.asType(MethodType.methodType(Object.class, Object.class, Object[].class));
+				handle = lookup.findVirtual(resourceClass, method.getName(), signature);
 			} catch (NoSuchMethodException | IllegalAccessException inaccessibleReceiver) {
-				// Preserve ordinary reflection for a Method made accessible by the caller.
-				return null;
+				// Explicit discovery can supply a non-public receiver through an
+				// InstanceProvider. Resolve access once, without mutating the caller's Method.
+				try {
+					handle = lookup.unreflect(method);
+				} catch (IllegalAccessException inaccessibleMethod) {
+					try {
+						handle = MethodHandles.privateLookupIn(method.getDeclaringClass(), lookup).unreflect(method);
+					} catch (IllegalAccessException failure) {
+						throw new IllegalArgumentException("Cannot access resource method " + method
+								+ ". Make the resource class public or open its package to Soklet.", failure);
+					}
+				}
 			}
+			return handle.asFixedArity().asSpreader(Object[].class, method.getParameterCount())
+					.asType(MethodType.methodType(Object.class, Object.class, Object[].class));
 		}
 	}
 
 	@Nullable
 	Object invoke(@NonNull Object receiver, @Nullable Object @NonNull [] arguments) throws Throwable {
-		if (this.inheritedInvoker != null)
-			return this.inheritedInvoker.invokeExact(receiver, arguments);
+		if (this.invocationHandle != null)
+			return this.invocationHandle.invokeExact(receiver, arguments);
 		try {
 			return this.method.invoke(receiver, arguments);
 		} catch (InvocationTargetException failure) {

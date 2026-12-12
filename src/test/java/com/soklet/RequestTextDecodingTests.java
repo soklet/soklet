@@ -34,6 +34,21 @@ class RequestTextDecodingTests {
 			"%E0%80%AF", "%ED%A0%80", "%F4%90%80%80", "%C3x%A9");
 
 	@Test
+	void plainCookieValuesKeepLiteralCharactersAndStrictUnicodeValidation() {
+		String plain = "A+b_=-".repeat(160) + "café🍐";
+		Request request = Request.withPath(HttpMethod.GET, "/")
+				.headers(Map.of("Cookie", List.of("prefs=" + plain + "; theme=\"a;b\"; extra=%2B%25")))
+				.build();
+		assertEquals(plain, request.getCookie("prefs").orElseThrow());
+		assertEquals("a;b", request.getCookie("theme").orElseThrow());
+		assertEquals("+%", request.getCookie("extra").orElseThrow());
+		assertEquals(List.of(plain), request.getCookies().get("prefs"));
+		for (String surrogate : List.of("\uD800", "\uDC00"))
+			assertThrows(IllegalRequestException.class, () ->
+					Utilities.extractCookiesFromHeaders(Map.of("Cookie", List.of("prefs=x" + surrogate))));
+	}
+
+	@Test
 	void malformedPathAndEveryQueryComponentAreRejectedBeforeLazySelection() {
 		for (String encoded : INVALID_UTF8) {
 			assertRedactedUrl(() -> Request.fromRawUrl(HttpMethod.GET, "/secret-" + encoded));

@@ -11,6 +11,9 @@
 - The HTTP server reduces copying for fragmented fixed-length uploads and chunked request bodies. Canceled timeouts release their references to requests immediately.
 - MCP JSON parsing and encoding allocate less temporary storage for strings. Typed binding shares common path prefixes, and schema validation skips unnecessary reference tracking and property sorting.
 - MCP tool registration builds a JSON Pointer index only for schemas that use local pointer references and skips mirrored-header checks when no headers are declared.
+- Reading plain request cookies skips an unnecessary UTF-8 round trip. Percent-encoded values still use the full decoder.
+- MCP Skills reuse the encoded binary content of registered files when the default handler interceptor is in use.
+- The SSE simulator retains connection state only for paths with subscribers. Previously acquired broadcasters still reach clients that connect later.
 
 ### Fixes
 
@@ -18,6 +21,11 @@
 - The built-in HTTP and SSE handler pools reclaim queue capacity when waiting requests time out. SSE keeps the handshake registered until both the handler and the timeout response writer finish.
 - HTTP chunked uploads receive a 413 response as soon as a chunk declaration exceeds the remaining body or request budget, without waiting for the oversized payload.
 - MCP restores valid task arguments containing long integers even when canonical scientific notation exceeds the numeric token limit. Existing persisted strings remain readable and retain their original canonical encoding.
+- Built-in metrics release completed requests even if a custom request ID changes its hash code. An interceptor that replaces a request ID can no longer take another request's handler or time-to-first-byte sample.
+- Explicit resource method discovery can invoke public routes declared on non-public classes and interfaces when the application supplies the instance and the module permits access.
+- Reusing a request copier after changing the headers now refreshes the inferred trace context. Explicit trace context overrides still take precedence.
+- HTTP and MCP accept tabs around language preference separators and reject malformed ranges and weights consistently. HTTP counts empty list members toward its limit even across multiple header lines.
+- Response cookie parsing preserves literal apostrophes in values and supports names starting with `$`. Empty cookie names are rejected.
 
 ## 4.1.0 (2026-12-07)
 
