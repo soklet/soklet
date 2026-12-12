@@ -3,6 +3,7 @@ package com.soklet.internal.microhttp;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -19,23 +20,42 @@ class ByteMerger {
     private long size;
 
     void add(byte @NonNull [] array) {
-        size += array.length;
-        int offset = 0;
-        while (offset < array.length) {
-            if (pending == null && array.length - offset >= BLOCK_SIZE) {
-                if (offset == 0) {
-                    arrays.add(array);
-                    return;
-                }
-                pending = new byte[BLOCK_SIZE];
-            }
+        if (pending == null && array.length >= BLOCK_SIZE) {
+            arrays.add(array);
+            size += array.length;
+            return;
+        }
+        add(array, 0, array.length);
+    }
+
+    // The source is reusable tokenizer storage. Only retain our own copies.
+    void add(byte @NonNull [] array, int offset, int count) {
+        size += count;
+        while (count > 0) {
             if (pending == null)
                 pending = new byte[BLOCK_SIZE];
-            int length = Math.min(array.length - offset, BLOCK_SIZE - pendingLength);
+            int length = Math.min(count, BLOCK_SIZE - pendingLength);
             System.arraycopy(array, offset, pending, pendingLength, length);
             offset += length;
+            count -= length;
             pendingLength += length;
             if (pendingLength == BLOCK_SIZE) {
+                arrays.add(pending);
+                pending = null;
+                pendingLength = 0;
+            }
+        }
+    }
+
+    void add(@NonNull ByteBuffer input) {
+        size += input.remaining();
+        while (input.hasRemaining()) {
+            if (pending == null)
+                pending = new byte[Math.max(BLOCK_SIZE, input.remaining())];
+            int length = Math.min(input.remaining(), pending.length - pendingLength);
+            input.get(pending, pendingLength, length);
+            pendingLength += length;
+            if (pendingLength == pending.length) {
                 arrays.add(pending);
                 pending = null;
                 pendingLength = 0;
@@ -55,14 +75,26 @@ class ByteMerger {
         if (size > maxLength)
             throw new RequestTooLargeException();
         byte[] result = new byte[Math.toIntExact(size)];
-        int offset = 0;
+        copyPrefix(result, 0, result.length);
+        return result;
+    }
+
+    void copyPrefix(byte @NonNull [] destination, int offset, int count) {
+        if (count < 0 || count > size)
+            throw new IllegalArgumentException("Prefix length is outside the buffered bytes.");
         for (byte[] array : arrays) {
-            System.arraycopy(array, 0, result, offset, array.length);
+            System.arraycopy(array, 0, destination, offset, Math.min(array.length, count));
+            if (count <= array.length)
+                return;
+            count -= array.length;
             offset += array.length;
         }
-        if (pendingLength > 0)
-            System.arraycopy(pending, 0, result, offset, pendingLength);
-        return result;
+        if (count > 0 && pending != null)
+            System.arraycopy(pending, 0, destination, offset, count);
+    }
+
+    long capacity() {
+        return size + (pending == null ? 0 : pending.length - pendingLength);
     }
 
     long sumOfLengths() {

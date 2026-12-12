@@ -184,6 +184,25 @@ public class McpToolSchemaProfileTests {
 	}
 
 	@Test
+	public void decodedPointersKeepEscapedNamesEmptySegmentsAndRootDistinct() {
+		McpToolSchemaProfileProgram program = compile("""
+				{"type":"object",
+				 "$defs":{"a/b":{"type":"integer"},"a~1b":{"type":"string"},"":{"type":"boolean"}},
+				 "properties":{"slash":{"$ref":"#/$defs/a%7E1b"},
+				               "literal":{"$ref":"#/$defs/a~01b"},
+				               "empty":{"$ref":"#/$defs/"},
+				               "child":{"$ref":"#"}}}
+				""");
+		assertValid(program, """
+				{"slash":1,"literal":"x","empty":false,"child":{"slash":2}}
+				""");
+		assertInvalid(program, "{\"slash\":\"x\"}");
+		assertInvalid(program, "{\"literal\":1}");
+		assertInvalid(program, "{\"empty\":0}");
+		assertInvalid(program, "{\"child\":{\"slash\":false}}");
+	}
+
+	@Test
 	public void profileApplicatorsAndNumericBoundsAreEnforced() {
 		McpToolSchemaProfileProgram arrays = compile("""
 				{"type":"array","items":{"type":"integer","minimum":0,"maximum":2}}

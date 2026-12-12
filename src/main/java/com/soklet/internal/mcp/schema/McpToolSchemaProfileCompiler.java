@@ -32,6 +32,7 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -103,8 +104,6 @@ final class McpToolSchemaProfileCompiler {
 		@NonNull
 		private final List<@NonNull NodeBuilder> nodes;
 		@NonNull
-		private final Map<@NonNull String, @NonNull McpSchemaNodeId> nodesByPointer;
-		@NonNull
 		private final Map<@NonNull String, @NonNull McpSchemaNodeId> anchors;
 		@NonNull
 		private final List<@NonNull UnresolvedReference> references;
@@ -116,7 +115,6 @@ final class McpToolSchemaProfileCompiler {
 		private Compilation(@NonNull McpJsonObject document) {
 			this.document = document;
 			this.nodes = new ArrayList<>();
-			this.nodesByPointer = new LinkedHashMap<>();
 			this.anchors = new LinkedHashMap<>();
 			this.references = new ArrayList<>();
 			this.headersByPointer = new LinkedHashMap<>();
@@ -126,12 +124,12 @@ final class McpToolSchemaProfileCompiler {
 		private McpToolSchemaProfileProgram compile() {
 			McpSchemaNodeId root = compileSchema(document,
 					McpSchemaLocation.root(), 1, true);
-			resolveReferences();
+			resolveReferences(root);
 			List<McpToolSchemaProfileNode> frozenNodes = new ArrayList<>(nodes.size());
 			for (NodeBuilder node : nodes)
 				frozenNodes.add(node.freeze());
 			return new McpToolSchemaProfileProgram(document, root, frozenNodes,
-					headersByPointer);
+					headersByPointer, !references.isEmpty());
 		}
 
 		@NonNull
@@ -142,8 +140,6 @@ final class McpToolSchemaProfileCompiler {
 			McpSchemaNodeId id = new McpSchemaNodeId(nodes.size());
 			NodeBuilder builder = new NodeBuilder(id, location);
 			nodes.add(builder);
-			if (nodesByPointer.put(location.jsonPointer(), id) != null)
-				throw new IllegalStateException("A profile schema pointer is duplicated.");
 
 			if (schema instanceof McpJsonBoolean booleanSchema) {
 				if (documentRoot)
@@ -515,15 +511,24 @@ final class McpToolSchemaProfileCompiler {
 					location));
 		}
 
-		private void resolveReferences() {
+		private void resolveReferences(@NonNull McpSchemaNodeId root) {
+			// Only local JSON Pointer references need an index. Use the decoded
+			// locations already held by nodes so shared prefixes stay unrendered.
+			Map<McpSchemaLocation, McpSchemaNodeId> nodesByLocation = null;
 			for (UnresolvedReference reference : references) {
 				String fragment = decodeFragment(reference.value().substring(1),
 						reference.location());
 				McpSchemaNodeId target;
 				if (fragment.isEmpty()) {
-					target = nodesByPointer.get("");
+					target = root;
 				} else if (fragment.startsWith("/")) {
-					target = nodesByPointer.get(decodePointer(fragment,
+					if (nodesByLocation == null) {
+						nodesByLocation = HashMap.newHashMap(nodes.size());
+						for (NodeBuilder node : nodes)
+							if (nodesByLocation.put(node.location, node.id) != null)
+								throw new IllegalStateException("A profile schema pointer is duplicated.");
+					}
+					target = nodesByLocation.get(decodePointer(fragment,
 							reference.location()));
 				} else {
 					if (!validAnchorName(fragment))
@@ -646,7 +651,7 @@ final class McpToolSchemaProfileCompiler {
 		}
 
 		@NonNull
-		private String decodePointer(@NonNull String fragment,
+		private McpSchemaLocation decodePointer(@NonNull String fragment,
 				@NonNull McpSchemaLocation location) {
 			int segmentCount = 1;
 			for (int index = 1; index < fragment.length(); ++index) {
@@ -685,7 +690,7 @@ final class McpToolSchemaProfileCompiler {
 				segments.add(segment.toString());
 				start = end + 1;
 			}
-			return new McpSchemaLocation(segments).jsonPointer();
+			return new McpSchemaLocation(segments);
 		}
 
 		private int decodedPointerSegmentLength(@NonNull String fragment,

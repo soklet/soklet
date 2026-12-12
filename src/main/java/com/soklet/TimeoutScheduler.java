@@ -90,12 +90,11 @@ final class TimeoutScheduler {
 
 		ensureRunning();
 
-		// The worker's completed tick can lag after a pause or a slow cancelation
-		// hook. A newly submitted timeout starts at the current clock position,
-		// not that stale tick, while retaining the wheel's normal tick rounding.
-		long elapsedTicks = Math.max(0L, System.nanoTime() - this.startedAtNanos) / this.tickNanos;
-		long scheduleTick = Math.max(this.currentTick, elapsedTicks);
-		long deadlineTick = saturatedAdd(scheduleTick, ticksFor(delay));
+		// Round the entire deadline up. Rounding only the delay loses the
+		// fraction of the current tick that elapsed before scheduling.
+		long elapsed = Math.max(0L, System.nanoTime() - this.startedAtNanos);
+		long deadlineTick = Math.max(saturatedAdd(this.currentTick, 1L),
+				deadlineTick(elapsed, saturatedNanos(delay), this.tickNanos));
 		ScheduledTask scheduledTask = new ScheduledTask(task, deadlineTick);
 		this.pendingTasks.add(scheduledTask);
 		try {
@@ -242,17 +241,17 @@ final class TimeoutScheduler {
 		while (expiredTask != null) {
 			ScheduledTask next = expiredTask.next;
 			expiredTask.next = null;
-			if (!expiredTask.isCanceled())
-				runTask(expiredTask);
+			// Selection owns the callback even if cancellation races with execution.
+			Runnable task = expiredTask.task;
+			if (task != null)
+				runTask(task);
 			expiredTask = next;
 		}
 	}
 
-	private void runTask(@NonNull ScheduledTask scheduledTask) {
-		requireNonNull(scheduledTask);
-
+	private void runTask(@NonNull Runnable task) {
 		try {
-			scheduledTask.task.run();
+			task.run();
 		} catch (Throwable ignored) {
 			// Timeout callbacks are best-effort cancelation hooks; keep the scheduler alive for later deadlines.
 		}
@@ -263,14 +262,14 @@ final class TimeoutScheduler {
 		return this.buckets[Math.floorMod(tick, this.buckets.length)];
 	}
 
-	private long ticksFor(@NonNull Duration delay) {
-		long delayNanos = saturatedNanos(delay);
-		long ticks = delayNanos / this.tickNanos;
-
-		if (delayNanos % this.tickNanos != 0L)
-			ticks++;
-
-		return Math.max(1L, ticks);
+	static long deadlineTick(long elapsed, long delay, long tick) {
+		// Add whole ticks separately, so elapsed + delay need not fit in a long.
+		long whole = saturatedAdd(elapsed / tick, delay / tick);
+		long phase = elapsed % tick;
+		long remainder = delay % tick;
+		if (phase == 0 && remainder == 0)
+			return whole;
+		return saturatedAdd(whole, remainder > tick - phase ? 2 : 1);
 	}
 
 	private static long saturatedNanos(@NonNull Duration duration) {
@@ -292,10 +291,9 @@ final class TimeoutScheduler {
 	}
 
 	static final class ScheduledTask {
-		@NonNull
-		private final Runnable task;
+		@Nullable
+		private volatile Runnable task;
 		private final long deadlineTick;
-		private final @NonNull AtomicBoolean canceled;
 		@Nullable
 		private volatile Bucket bucket;
 		@Nullable
@@ -308,13 +306,12 @@ final class TimeoutScheduler {
 			requireNonNull(task);
 			this.task = task;
 			this.deadlineTick = deadlineTick;
-			this.canceled = new AtomicBoolean(false);
 		}
 
 		void cancel() {
-			if (!this.canceled.compareAndSet(false, true))
-				return;
-
+			// A canceled task may still be pending until the next tick. Release
+			// its captured request now. Bucket removal rechecks membership under lock.
+			this.task = null;
 			Bucket bucket = this.bucket;
 
 			if (bucket != null)
@@ -322,7 +319,7 @@ final class TimeoutScheduler {
 		}
 
 		private boolean isCanceled() {
-			return this.canceled.get();
+			return this.task == null;
 		}
 	}
 

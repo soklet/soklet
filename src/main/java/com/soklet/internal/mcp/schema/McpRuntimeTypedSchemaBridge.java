@@ -258,6 +258,7 @@ public final class McpRuntimeTypedSchemaBridge<T> {
 			return value;
 		}
 
+		@SuppressWarnings("ReferenceEquality") // An equal sanitizer replacement can have a different member order.
 		public com.soklet.internal.mcp.protocol.@Nullable McpJsonValue protocolTreeFor(@NonNull McpJsonValue current) {
 			return value == current ? tree : null;
 		}

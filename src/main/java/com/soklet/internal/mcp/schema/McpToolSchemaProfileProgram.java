@@ -36,7 +36,8 @@ import static java.util.Objects.requireNonNull;
 record McpToolSchemaProfileProgram(@NonNull McpJsonObject document,
 		@NonNull McpSchemaNodeId rootNodeId,
 		@NonNull List<@NonNull McpToolSchemaProfileNode> nodes,
-		@NonNull Map<@NonNull String, @NonNull String> declaredHeadersBySchemaPointer) {
+		@NonNull Map<@NonNull String, @NonNull String> declaredHeadersBySchemaPointer,
+		boolean hasReferences) {
 	McpToolSchemaProfileProgram {
 		requireNonNull(document);
 		requireNonNull(rootNodeId);

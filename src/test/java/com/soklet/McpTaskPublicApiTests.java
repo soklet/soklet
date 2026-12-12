@@ -145,6 +145,51 @@ public class McpTaskPublicApiTests {
 	}
 
 	@Test
+	public void restoredTaskRetainsAdmittedIntegersWhenScientificNotationIsLonger() {
+		McpCompleteResult completed = McpCompleteResult.fromToolText("done");
+		for (String digits : List.of("1".repeat(1018) + "0", "1".repeat(1023) + "0",
+				"-" + "1".repeat(1021) + "00")) {
+			BigDecimal value = new BigDecimal(digits);
+			McpTaskOrigin original = taskWithNumericArgument(value);
+			Assertions.assertInstanceOf(McpTaskValidationResult.Valid.class,
+					original.checkCompletedResult(completed));
+			// Existing durable strings use this exact scientific spelling.
+			String scientific = value.stripTrailingZeros().toString();
+			Assertions.assertTrue(scientific.length() > 1024);
+			String stored = original.toPersistedString();
+			Assertions.assertTrue(stored.contains("\"values\":[" + scientific + "]"));
+			McpTaskOrigin restored = McpTaskOrigin.fromPersistedString(stored);
+			Assertions.assertEquals(original, restored);
+			Assertions.assertEquals(stored, restored.toPersistedString());
+			Assertions.assertInstanceOf(McpTaskValidationResult.Valid.class,
+					restored.checkCompletedResult(completed));
+		}
+
+		// Neither spelling fits. The minus sign counts against the token limit.
+		BigDecimal oversized = new BigDecimal("-" + "1".repeat(1023) + "0");
+		McpTaskOrigin rejected = McpTaskOrigin.fromPersistedString(
+				taskWithNumericArgument(oversized).toPersistedString());
+		Assertions.assertEquals(McpTaskValidationResult.Reason.INVALID_ORIGIN,
+				Assertions.assertInstanceOf(McpTaskValidationResult.Invalid.class,
+						rejected.checkCompletedResult(completed)).getReason());
+	}
+
+	private static McpTaskOrigin taskWithNumericArgument(BigDecimal value) {
+		return McpTaskOrigin.fromPersistedState(McpJsonObject.builder()
+				.put("formatVersion", 1)
+				.put("endpointPath", "/mcp")
+				.put("operationName", "quote")
+				.put("operationType", "tools_call")
+				.put("rawArguments", McpJsonObject.builder()
+						.put("values", McpJsonArray.builder().add(value).build()).build())
+				.put("outputSchema", McpJsonNull.INSTANCE)
+				.put("structuredContentMirroredAsText", false)
+				.put("protocolVersion", "2026-07-28")
+				.put("inputRequestDeclarations", McpJsonArray.builder().build())
+				.build());
+	}
+
+	@Test
 	public void taskOriginEqualityUsesJsonNumericValue() {
 		McpTaskOrigin first = McpTaskOrigin.fromPersistedState(
 				McpJsonObject.builder()

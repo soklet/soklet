@@ -51,6 +51,8 @@ final class McpSchemaUseValidator {
 			throw failure(McpSchemaCompilationException.Kind.INVALID_SCHEMA,
 					"A tool input schema must directly declare type object.",
 					root.location(), "type");
+		if (program.declaredHeadersBySchemaPointer().isEmpty())
+			return McpMirroredHeaderPlan.empty();
 
 		Set<McpSchemaNodeId> reachableProperties =
 				staticallyReachableProperties(program);
@@ -121,6 +123,8 @@ final class McpSchemaUseValidator {
 			@NonNull String message) {
 		requireNonNull(program);
 		requireNonNull(message);
+		if (program.declaredHeadersBySchemaPointer().isEmpty())
+			return;
 		for (McpToolSchemaProfileNode node : program.nodes()) {
 			if (program.declaredHeadersBySchemaPointer().containsKey(
 					node.location().jsonPointer()))

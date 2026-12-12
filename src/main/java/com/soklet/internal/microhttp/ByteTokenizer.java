@@ -21,12 +21,15 @@ class ByteTokenizer {
     private int position;
     private int size;
     private long totalBytesAdded;
+    // Only used for a partially read fixed-length body. At this point all delimiters
+    // have already been parsed, so the body tail need not share the tokenizer array.
+    private @Nullable ByteMerger bodyTail;
     // The HTTP parser alternates between SPACE and CRLF at the same position.
     // Remember both searches so fragmented tokens only scan newly added bytes.
     private final @NonNull List<@NonNull DelimiterSearch> delimiterSearches = new ArrayList<>(2);
 
     int size() {
-        return size - base;
+        return size - base + tailLength();
     }
 
     /**
@@ -39,11 +42,11 @@ class ByteTokenizer {
     }
 
     int capacity() {
-        return array.length;
+        return Math.toIntExact(array.length + (bodyTail == null ? 0L : bodyTail.capacity()));
     }
 
     int remaining() {
-        return size - position;
+        return size - position + tailLength();
     }
 
     int position() {
@@ -82,6 +85,8 @@ class ByteTokenizer {
     }
 
     void add(@NonNull ByteBuffer buffer) {
+        if (bodyTail != null)
+            throw new IllegalStateException("Continue the pending fixed-length body through readBody.");
         int bufferLen = buffer.remaining();
         if (array.length - size < bufferLen) {
             compactInPlace();
@@ -94,8 +99,51 @@ class ByteTokenizer {
         totalBytesAdded += bufferLen;
     }
 
+    private int tailLength() {
+        return bodyTail == null ? 0 : Math.toIntExact(bodyTail.sumOfLengths());
+    }
+
+    private void copyBuffered(int start, byte @NonNull [] destination, int count) {
+        int prefix = Math.min(size - start, count);
+        System.arraycopy(array, start, destination, 0, prefix);
+        if (count > prefix && bodyTail != null)
+            bodyTail.copyPrefix(destination, prefix, count - prefix);
+    }
+
+    // Allocate the final array only once every byte has arrived. Until then, avoid
+    // repeated growth copies and keep the raw request available for timeout capture.
+    byte @Nullable [] readBody(int length, @NonNull ByteBuffer input) {
+        int buffered = remaining();
+        int needed = length - buffered;
+        if (needed > input.remaining()) {
+            // add() can reclaim a consumed predecessor before growing the buffer.
+            int retained = size - base;
+            if (bodyTail == null && (input.remaining() <= array.length - retained
+                    || input.remaining() <= MAX_IDLE_CAPACITY - retained)) {
+                add(input);
+            } else if (input.hasRemaining()) {
+                if (bodyTail == null) {
+                    compactInPlace();
+                    bodyTail = new ByteMerger();
+                }
+                totalBytesAdded += input.remaining();
+                bodyTail.add(input);
+            }
+            return null;
+        }
+
+        byte[] body = new byte[length];
+        copyBuffered(position, body, buffered);
+        bodyTail = null;
+        input.get(body, buffered, needed);
+        totalBytesAdded += needed;
+        position = size;
+        compact();
+        return body;
+    }
+
     @NonNull CapturedPrefix capturePrefixAndRelease(int endExclusive, int maximumBytes) {
-        if (endExclusive < base || endExclusive > size) {
+        if (endExclusive < base || endExclusive > size + tailLength()) {
             throw new IllegalArgumentException("Capture boundary is outside the buffered request.");
         }
         if (maximumBytes < 0) {
@@ -104,7 +152,8 @@ class ByteTokenizer {
 
         int observedByteCount = endExclusive - base;
         int capturedByteCount = Math.min(observedByteCount, maximumBytes);
-        byte[] capturedBytes = Arrays.copyOfRange(array, base, base + capturedByteCount);
+        byte[] capturedBytes = new byte[capturedByteCount];
+        copyBuffered(base, capturedBytes, capturedByteCount);
 
         clear();
 
@@ -114,6 +163,7 @@ class ByteTokenizer {
 
     void clear() {
         array = new byte[0];
+        bodyTail = null;
         base = 0;
         position = 0;
         size = 0;
@@ -174,6 +224,14 @@ class ByteTokenizer {
 
     byte rawByte(int index) {
         return array[index];
+    }
+
+    void copyTo(int requestOffset, byte @NonNull [] destination, int offset, int count) {
+        System.arraycopy(array, base + requestOffset, destination, offset, count);
+    }
+
+    void appendTo(@NonNull ByteMerger merger, int count) {
+        merger.add(array, position, count);
     }
 
     @NonNull String string(int startInclusive, int endExclusive, @NonNull Charset charset) {

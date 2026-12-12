@@ -77,7 +77,6 @@ import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -264,6 +263,7 @@ final class DefaultSseServer implements SseServer {
 		private long remainingHandlerBudgetNanos;
 		private boolean handlerBudgetStarted;
 		private boolean readingHeaders;
+		private boolean timeoutParticipantFinished;
 		private boolean dispatchApplicationPhase;
 		@NonNull
 		private final ReentrantLock channelLock;
@@ -277,8 +277,7 @@ final class DefaultSseServer implements SseServer {
 		private final AtomicReference<TimeoutScheduler.@Nullable ScheduledTask> handshakeTimeoutFutureRef;
 		@NonNull
 		private final AtomicReference<@Nullable Thread> handlerThreadRef;
-		@NonNull
-		private final Object handlerThreadLock;
+		private final RequestHandlerPool.@NonNull Submission handlerSubmission;
 		@NonNull
 		private final AtomicReference<@Nullable Request> requestRef;
 		@NonNull
@@ -299,7 +298,7 @@ final class DefaultSseServer implements SseServer {
 			this.establishmentFailureNotified = new AtomicBoolean(false);
 			this.handshakeTimeoutFutureRef = new AtomicReference<>();
 			this.handlerThreadRef = new AtomicReference<>();
-			this.handlerThreadLock = new Object();
+			this.handlerSubmission = new RequestHandlerPool.Submission();
 			this.requestRef = new AtomicReference<>();
 			this.resourceMethodRef = new AtomicReference<>();
 			this.remoteAddressRef = new AtomicReference<>();
@@ -936,13 +935,7 @@ final class DefaultSseServer implements SseServer {
 				}
 			});
 
-			return new ThreadPoolExecutor(
-					threadPoolSize,
-					threadPoolSize,
-					0L,
-					TimeUnit.MILLISECONDS,
-					new ArrayBlockingQueue<>(queueCapacity),
-					threadFactory);
+			return new RequestHandlerPool(threadPoolSize, queueCapacity, threadFactory);
 		};
 
 		this.requestReaderExecutorServiceSupplier = () ->
@@ -1712,9 +1705,14 @@ final class DefaultSseServer implements SseServer {
 		// that the timeout already owns both the response and its classification.
 		handshakeContext.acceptanceFinalized.compareAndSet(false, true);
 
+		// The queued application phase normally retires admission. A discarded
+		// phase will never enter handleClientSocketChannel to perform that cleanup.
+		if (handshakeContext.handlerSubmission.expire())
+			finishHandshakeWork(clientSocketChannel, handshakeContext);
+
 		// Retirement takes the same monitor, so a pooled worker cannot start
 		// another handshake while this handshake's interrupt is still in flight.
-		synchronized (handshakeContext.handlerThreadLock) {
+		synchronized (handshakeContext.handlerSubmission) {
 			Thread handlerThread = handshakeContext.handlerThreadRef.getAndSet(null);
 			if (handlerThread != null)
 				handlerThread.interrupt();
@@ -1725,17 +1723,40 @@ final class DefaultSseServer implements SseServer {
 		InetSocketAddress remoteAddress = handshakeContext.remoteAddressRef.get();
 		ExecutorService timeoutExecutor = getConnectionExecutorService().orElse(null);
 
-		if (timeoutExecutor == null || timeoutExecutor.isShutdown()) {
-			closeSocketChannel(clientSocketChannel, handshakeContext.channelLock);
-			return;
-		}
-
+		boolean submitted = false;
 		try {
-			timeoutExecutor.submit(() -> finishTimedOutHandshake(clientSocketChannel,
-					handshakeContext, request, resourceMethod, remoteAddress));
+			if (timeoutExecutor == null || timeoutExecutor.isShutdown()) return;
+			timeoutExecutor.submit(() -> {
+				try {
+					finishTimedOutHandshake(clientSocketChannel, handshakeContext, request, resourceMethod, remoteAddress);
+				} finally {
+					closeSocketChannel(clientSocketChannel, handshakeContext.channelLock);
+					finishHandshakeWork(clientSocketChannel, handshakeContext);
+				}
+			});
+			submitted = true;
 		} catch (RejectedExecutionException ignored) {
-			closeSocketChannel(clientSocketChannel, handshakeContext.channelLock);
+			// The timeout still owns channel closure when the writer cannot start.
+		} finally {
+			if (!submitted) {
+				closeSocketChannel(clientSocketChannel, handshakeContext.channelLock);
+				finishHandshakeWork(clientSocketChannel, handshakeContext);
+			}
 		}
+	}
+
+	// A timeout has two independent participants: the handler (or its queue
+	// cancellation) and the timeout writer. Keep the socket in the pending limit
+	// and force-close registry until both have finished, in either order.
+	private void finishHandshakeWork(@NonNull SocketChannel channel, @NonNull HandshakeContext context) {
+		synchronized (context.deadlineLock) {
+			if (context.handshakeResponseOwner.get() == HandshakeResponseOwner.TIMEOUT
+					&& !context.timeoutParticipantFinished) {
+				context.timeoutParticipantFinished = true;
+				return;
+			}
+		}
+		completeHandshake(channel);
 	}
 
 	private void finishTimedOutHandshake(@NonNull SocketChannel clientSocketChannel,
@@ -1786,19 +1807,7 @@ final class DefaultSseServer implements SseServer {
 						.throwable(socketFailureCause(t))
 						.build());
 			recordWriteTransportFailure(t);
-		} finally {
-			try {
-				handshakeContext.channelLock.lock();
-				try {
-					clientSocketChannel.close();
-				} finally {
-					handshakeContext.channelLock.unlock();
-				}
-			} catch (IOException ignored) {
-				// Nothing to do
-			}
 		}
-
 	}
 
 	protected void handleClientSocketChannel(@NonNull SocketChannel clientSocketChannel,
@@ -1827,7 +1836,7 @@ final class DefaultSseServer implements SseServer {
 		boolean connectionProcessingStarted = false;
 		HandshakeRequestCapture requestCapture = new HandshakeRequestCapture();
 
-		synchronized (handshakeContext.handlerThreadLock) {
+		synchronized (handshakeContext.handlerSubmission) {
 			if (handshakeContext.handshakeResponseOwner.get() == HandshakeResponseOwner.UNCLAIMED)
 				handshakeContext.handlerThreadRef.set(Thread.currentThread());
 		}
@@ -1841,12 +1850,12 @@ final class DefaultSseServer implements SseServer {
 		InetSocketAddress remoteAddress = handshakeContext.remoteAddressRef.get();
 
 		if (handshakeResponseOwner.get() != HandshakeResponseOwner.UNCLAIMED) {
-			synchronized (handshakeContext.handlerThreadLock) {
+			synchronized (handshakeContext.handlerSubmission) {
 				handshakeContext.handlerThreadRef.compareAndSet(Thread.currentThread(), null);
 			}
 			closeHandshakeChannelUnlessTimeoutOwned(clientSocketChannel,
 					handshakeContext);
-			completeHandshake(clientSocketChannel);
+			finishHandshakeWork(clientSocketChannel, handshakeContext);
 			return;
 		}
 
@@ -2061,7 +2070,7 @@ final class DefaultSseServer implements SseServer {
 					try {
 						ExecutorService handlerExecutor = getRequestHandlerExecutorService()
 								.orElseThrow(() -> new RejectedExecutionException("SSE request handler unavailable"));
-						handlerExecutor.submit(() -> {
+						applicationPhaseQueued = handshakeContext.handlerSubmission.submit(handlerExecutor, () -> {
 							try {
 								handleClientSocketChannel(clientSocketChannel, handshakeContext);
 							} finally {
@@ -2070,7 +2079,6 @@ final class DefaultSseServer implements SseServer {
 								handshakeContext.clearHandlerTaskInterrupt.run();
 							}
 						});
-						applicationPhaseQueued = true;
 						return;
 					} catch (RejectedExecutionException rejected) {
 						if (claimHandshakeResponseForHandler(handshakeContext)) {
@@ -2475,7 +2483,7 @@ final class DefaultSseServer implements SseServer {
 			@NonNull AtomicBoolean connectionSlotReserved,
 			@NonNull AtomicReference<StreamLifecycleCoordinator.@Nullable Reservation> pendingReservation,
 			@NonNull AtomicReference<StreamLifecycleCoordinator.Reservation.@Nullable Work> handshakeWork) {
-		synchronized (handshakeContext.handlerThreadLock) {
+		synchronized (handshakeContext.handlerSubmission) {
 			handshakeContext.handlerThreadRef.compareAndSet(Thread.currentThread(), null);
 		}
 		if (applicationPhaseQueued)
@@ -2517,7 +2525,7 @@ final class DefaultSseServer implements SseServer {
 			releaseReservedSlot(connectionSlotReserved);
 		}
 		if (handshakeContext.handshakeResponseOwner.get() != HandshakeResponseOwner.UNPARSED_RESPONSE)
-			completeHandshake(clientSocketChannel);
+			finishHandshakeWork(clientSocketChannel, handshakeContext);
 		if (pendingConnection.get() == null && pendingReservation.get() != null) {
 			pendingReservation.get().cancel(isStopping() ? StreamTerminationReason.SERVER_STOPPING
 					: StreamTerminationReason.INTERNAL_ERROR, null);

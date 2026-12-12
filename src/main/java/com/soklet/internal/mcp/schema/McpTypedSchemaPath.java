@@ -17,25 +17,30 @@
 package com.soklet.internal.mcp.schema;
 
 import org.jspecify.annotations.NonNull;
+import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.ThreadSafe;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.ArrayDeque;
 
 import static java.util.Objects.requireNonNull;
 
 /**
- * Stable logical path into a typed Java shape.
+ * Stable logical path into a typed Java shape. A child shares its prefix
+ * with its parent. Only rendering a diagnostic walks the full path.
  *
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  */
 @ThreadSafe
-record McpTypedSchemaPath(@NonNull List<@NonNull Segment> segments) {
+record McpTypedSchemaPath(@Nullable McpTypedSchemaPath parent,
+		@NonNull SegmentKind kind, @NonNull String value) {
+	@NonNull
+	private static final McpTypedSchemaPath ROOT = new McpTypedSchemaPath(null, SegmentKind.ROOT, "");
 	@NonNull
 	private static final String HEXADECIMAL_DIGITS = "0123456789ABCDEF";
 	private static final int MAXIMUM_ESCAPED_SEGMENT_PREFIX_LENGTH = 256;
 
 	enum SegmentKind {
+		ROOT,
 		PROPERTY,
 		ARRAY_ELEMENT,
 		MAP_VALUE,
@@ -43,43 +48,36 @@ record McpTypedSchemaPath(@NonNull List<@NonNull Segment> segments) {
 		GENERIC_ARGUMENT
 	}
 
-	record Segment(@NonNull SegmentKind kind, @NonNull String value) {
-		Segment {
-			requireNonNull(kind);
-			requireNonNull(value);
-		}
-	}
-
 	McpTypedSchemaPath {
-		segments = List.copyOf(requireNonNull(segments));
-		for (Segment segment : segments)
-			requireNonNull(segment);
+		requireNonNull(kind);
+		requireNonNull(value);
+		if ((parent == null) != (kind == SegmentKind.ROOT))
+			throw new IllegalArgumentException("Only the root path has no parent.");
 	}
 
 	@NonNull
 	static McpTypedSchemaPath root() {
-		return new McpTypedSchemaPath(List.of());
+		return ROOT;
 	}
 
 	@NonNull
 	McpTypedSchemaPath property(@NonNull String name) {
-		return append(new Segment(SegmentKind.PROPERTY, requireNonNull(name)));
+		return new McpTypedSchemaPath(this, SegmentKind.PROPERTY, name);
 	}
 
 	@NonNull
 	McpTypedSchemaPath arrayElement() {
-		return append(new Segment(SegmentKind.ARRAY_ELEMENT, "items"));
+		return new McpTypedSchemaPath(this, SegmentKind.ARRAY_ELEMENT, "items");
 	}
 
 	@NonNull
 	McpTypedSchemaPath mapValue() {
-		return append(new Segment(SegmentKind.MAP_VALUE,
-				"additionalProperties"));
+		return new McpTypedSchemaPath(this, SegmentKind.MAP_VALUE, "additionalProperties");
 	}
 
 	@NonNull
 	McpTypedSchemaPath optionalValue() {
-		return append(new Segment(SegmentKind.OPTIONAL_VALUE, "optional"));
+		return new McpTypedSchemaPath(this, SegmentKind.OPTIONAL_VALUE, "optional");
 	}
 
 	@NonNull
@@ -87,24 +85,20 @@ record McpTypedSchemaPath(@NonNull List<@NonNull Segment> segments) {
 		if (index < 0)
 			throw new IllegalArgumentException(
 					"Generic-argument index must not be negative.");
-		return append(new Segment(SegmentKind.GENERIC_ARGUMENT,
-				Integer.toString(index)));
-	}
-
-	@NonNull
-	private McpTypedSchemaPath append(@NonNull Segment segment) {
-		List<@NonNull Segment> appended = new ArrayList<>(segments.size() + 1);
-		appended.addAll(segments);
-		appended.add(requireNonNull(segment));
-		return new McpTypedSchemaPath(appended);
+		return new McpTypedSchemaPath(this, SegmentKind.GENERIC_ARGUMENT, Integer.toString(index));
 	}
 
 	@Override
 	@NonNull
 	public String toString() {
-		StringBuilder result = new StringBuilder("$");
-		for (Segment segment : segments) {
+		ArrayDeque<McpTypedSchemaPath> segments = new ArrayDeque<>();
+		for (McpTypedSchemaPath path = this; path != null; path = path.parent)
+			segments.push(path);
+
+		StringBuilder result = new StringBuilder();
+		for (McpTypedSchemaPath segment : segments) {
 			switch (segment.kind()) {
+				case ROOT -> result.append('$');
 				case PROPERTY -> result.append("/properties/")
 						.append(escapePointerSegment(segment.value()));
 				case ARRAY_ELEMENT -> result.append("/items");

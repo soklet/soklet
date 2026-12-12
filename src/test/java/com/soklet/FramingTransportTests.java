@@ -59,6 +59,49 @@ class FramingTransportTests {
     }
 
     @Test
+    void fragmentedUploadLeavesTheFollowingPipelinedRequestIntact() throws Exception {
+        int port = TestSupport.findFreePort();
+        // The body spans several reads even if the client write arrives all at once.
+        HttpServer server = HttpServer.withPort(port).host("127.0.0.1")
+                .requestReadBufferSizeInBytes(4096).build();
+        String body = "a".repeat(8001) + "b".repeat(9003) + "tail";
+        INVOCATIONS.set(0);
+        Soklet.run(config(server, null), () -> {
+            String wire = exchange(port, "POST /framing HTTP/1.1\r\nHost: a\r\nContent-Length: "
+                    + body.length() + "\r\n\r\n" + body
+                    + "GET /following HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+            assertTrue(wire.startsWith("HTTP/1.1 200"), wire);
+            int bodyStart = wire.indexOf("\r\n\r\n") + 4;
+            assertTrue(wire.startsWith(body + "HTTP/1.1 200", bodyStart), wire);
+            int followingBody = wire.indexOf("\r\n\r\n", bodyStart + body.length()) + 4;
+            assertEquals("following", wire.substring(followingBody));
+        });
+        assertEquals(2, INVOCATIONS.get());
+    }
+
+    @Test
+    void chunkedUploadRejectsExcessDeclarationWithoutWaitingForPayload() throws Exception {
+        int port = TestSupport.findFreePort();
+        String exactBody = chunked("3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n");
+        HttpServer server = HttpServer.withPort(port).host("127.0.0.1")
+                .maximumRequestBodySizeInBytes(6).maximumRequestSizeInBytes(exactBody.length() + 5)
+                .requestBodyTimeout(Duration.ofSeconds(1)).build();
+        INVOCATIONS.set(0);
+        Soklet.run(config(server, null), () -> {
+            String rejected = exchange(port, chunked("3\r\nabc\r\n4\r\n"));
+            assertTrue(rejected.startsWith("HTTP/1.1 413"), rejected);
+            // Payload fits, but the extension adds six bytes to the aggregate wire size.
+            String aggregate = exchange(port, chunked("3\r\nabc\r\n3;extra\r\n"));
+            assertTrue(aggregate.startsWith("HTTP/1.1 413"), aggregate);
+            assertEquals(0, INVOCATIONS.get());
+            String ok = exchange(port, exactBody);
+            assertTrue(ok.startsWith("HTTP/1.1 200"), ok);
+            assertEquals("abcdef", ok.substring(ok.indexOf("\r\n\r\n") + 4));
+        });
+        assertEquals(1, INVOCATIONS.get());
+    }
+
+    @Test
     void sseRejectsBareCarriageReturnsAndReframesApplicationRejections() throws Exception {
         int httpPort = TestSupport.findFreePort();
         int ssePort = TestSupport.findFreePort();
@@ -84,7 +127,11 @@ class FramingTransportTests {
     }
 
     private static SokletConfig config(int httpPort, Integer ssePort) {
-        SokletConfig.Builder builder = SokletConfig.withHttpServer(HttpServer.withPort(httpPort).concurrency(1).build())
+        return config(HttpServer.withPort(httpPort).concurrency(1).build(), ssePort);
+    }
+
+    private static SokletConfig config(HttpServer httpServer, Integer ssePort) {
+        SokletConfig.Builder builder = SokletConfig.withHttpServer(httpServer)
                 .resourceMethodResolver(ResourceMethodResolver.fromClasses(ssePort == null
                         ? Set.of(FramingResource.class) : Set.of(FramingResource.class, SseFramingResource.class)))
                 .lifecyclePolicy(LifecyclePolicy.builder().startupTimeout(Duration.ofSeconds(5))

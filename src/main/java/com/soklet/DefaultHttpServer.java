@@ -57,7 +57,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.IdentityHashMap;
 import java.util.concurrent.ExecutorService;
@@ -65,7 +64,6 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -363,13 +361,7 @@ final class DefaultHttpServer implements HttpServer {
 						.build());
 			});
 
-			return new ThreadPoolExecutor(
-					threadPoolSize,
-					threadPoolSize,
-					0L,
-					TimeUnit.MILLISECONDS,
-					new ArrayBlockingQueue<>(queueCapacity),
-					threadFactory);
+			return new RequestHandlerPool(threadPoolSize, queueCapacity, threadFactory);
 		};
 
 		this.streamingLifecycleCapacity = builder.streamingLifecycleCapacity != null
@@ -592,7 +584,7 @@ final class DefaultHttpServer implements HttpServer {
 				AtomicReference<MicrohttpResponse> timeoutResponseRef = new AtomicReference<>();
 				AtomicReference<TimeoutScheduler.ScheduledTask> timeoutFutureRef = new AtomicReference<>();
 				AtomicReference<Thread> handlerThreadRef = new AtomicReference<>();
-				Object handlerThreadLock = new Object();
+				RequestHandlerPool.Submission handlerSubmission = new RequestHandlerPool.Submission();
 				AtomicReference<MicrohttpResponse> unparsedFallbackResponseRef = new AtomicReference<>();
 				Thread submittingThread = Thread.currentThread();
 				AtomicBoolean executedInline = new AtomicBoolean(false);
@@ -606,9 +598,10 @@ final class DefaultHttpServer implements HttpServer {
 						if (!responseOwner.compareAndSet(ResponseOwner.UNCLAIMED, ResponseOwner.TIMEOUT))
 							return;
 
+						handlerSubmission.expire();
 						// Retirement takes the same monitor, so a pooled worker cannot start
 						// another request while this request's interrupt is still in flight.
-						synchronized (handlerThreadLock) {
+						synchronized (handlerSubmission) {
 							Thread handlerThread = handlerThreadRef.getAndSet(null);
 							if (handlerThread != null)
 								handlerThread.interrupt();
@@ -625,7 +618,7 @@ final class DefaultHttpServer implements HttpServer {
 				}
 
 				try {
-					requestHandlerExecutorServiceReference.submit(() -> {
+					handlerSubmission.submit(requestHandlerExecutorServiceReference, () -> {
 						// Refuse caller-runs/direct dispatch before publishing a handler
 						// thread or entering application code. A handler timeout must never
 						// interrupt the connection selector through handlerThreadRef.
@@ -634,7 +627,7 @@ final class DefaultHttpServer implements HttpServer {
 							return;
 						}
 						try {
-							synchronized (handlerThreadLock) {
+							synchronized (handlerSubmission) {
 								if (responseOwner.get() != ResponseOwner.UNCLAIMED)
 									return;
 								handlerThreadRef.set(Thread.currentThread());
@@ -882,10 +875,10 @@ final class DefaultHttpServer implements HttpServer {
 								}
 							}
 						} finally {
-							synchronized (handlerThreadLock) {
+							synchronized (handlerSubmission) {
 								handlerThreadRef.compareAndSet(Thread.currentThread(), null);
 							}
-							// Timeout delivery is fenced by handlerThreadLock. This worker may now
+							// Timeout delivery is fenced by handlerSubmission. This worker may now
 							// return to an executor that preserves interrupt status between tasks.
 							lifecycleGeneration.clearHandlerTaskInterrupt();
 						}

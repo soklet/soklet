@@ -21,14 +21,19 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import javax.annotation.concurrent.ThreadSafe;
-import java.util.ArrayList;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.ObjectInputFilter;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -83,6 +88,71 @@ public class MarshaledResponseTests {
 				() -> response.getHeaders().get("X-Example").add("third"));
 		Assertions.assertThrows(UnsupportedOperationException.class,
 				() -> response.getCookies().clear());
+	}
+
+	@Test
+	public void direct_and_appended_headers_keep_order_and_immutability_across_the_compact_limit() throws Exception {
+		String date = "Mon, 04 May 2026 01:02:03 GMT";
+		for (int fieldCount : List.of(6, 7)) {
+			List<String> values = new ArrayList<>(List.of("first", "first", "second"));
+			Map<String, List<String>> source = new LinkedHashMap<>();
+			source.put("X-Tag", values);
+			for (int index = 1; index < fieldCount - 2; index++)
+				source.put("X-Field-" + index, List.of("value"));
+			MarshaledResponse initial = MarshaledResponse.withStatusCode(200).headers(source).build();
+			MarshaledResponse appended = initial.appendingHeaders("Content-Length", "0", "Date", date);
+			source.put("Content-Length", List.of("0"));
+			source.put("Date", List.of(date));
+			MarshaledResponse direct = MarshaledResponse.withStatusCode(200).headers(source).build();
+			List<String> names = List.copyOf(source.keySet());
+			source.clear();
+			values.clear();
+
+			Assertions.assertEquals(fieldCount - 2, initial.getHeaders().size());
+			Assertions.assertEquals(direct.getHeaders(), appended.getHeaders());
+			for (MarshaledResponse response : List.of(direct, appended)) {
+				Map<String, List<String>> headers = response.getHeaders();
+				for (Map<?, ?> snapshot : List.of(headers, roundTripHeaders(headers))) {
+					Assertions.assertEquals(names, List.copyOf(snapshot.keySet()));
+					Assertions.assertEquals(List.of("first", "first", "second"), snapshot.get("x-TAG"));
+					Assertions.assertEquals(List.of("0"), snapshot.get("content-length"));
+					Assertions.assertEquals(List.of(date), snapshot.get("DATE"));
+					Assertions.assertEquals(headers.hashCode(), snapshot.hashCode());
+					Assertions.assertThrows(UnsupportedOperationException.class, snapshot::clear);
+					Assertions.assertThrows(UnsupportedOperationException.class,
+							() -> ((List<?>) snapshot.get("x-tag")).clear());
+				}
+			}
+		}
+	}
+
+	private static Map<?, ?> roundTripHeaders(Map<String, List<String>> headers) throws Exception {
+		ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+		try (ObjectOutputStream output = new ObjectOutputStream(bytes)) {
+			output.writeObject(headers);
+		}
+		try (ObjectInputStream input = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+			// Earlier versions can read the map only if it omits the new implementation class.
+			input.setObjectInputFilter(info -> info.serialClass() == SmallResponseHeaders.class
+					? ObjectInputFilter.Status.REJECTED : ObjectInputFilter.Status.UNDECIDED);
+			return (Map<?, ?>) input.readObject();
+		}
+	}
+
+	@Test
+	public void mixed_case_response_headers_merge_occurrences_at_the_first_spelling() {
+		Map<String, List<String>> source = new LinkedHashMap<>();
+		List<String> more = new ArrayList<>(List.of("one", "two"));
+		source.put("X-Tag", List.of("one"));
+		source.put("X-Other", List.of("other"));
+		source.put("x-TAG", more);
+		MarshaledResponse response = MarshaledResponse.withStatusCode(200).headers(source).build();
+		more.clear();
+		source.clear();
+
+		Assertions.assertEquals(List.of("X-Tag", "X-Other"), List.copyOf(response.getHeaders().keySet()));
+		Assertions.assertEquals(List.of("one", "one", "two"), response.getHeaders().get("X-TAG"));
+		Assertions.assertThrows(UnsupportedOperationException.class, () -> response.getHeaders().get("x-tag").clear());
 	}
 
 	@Test

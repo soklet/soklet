@@ -24,6 +24,7 @@ import com.soklet.internal.mcp.protocol.McpJsonString;
 import com.soklet.internal.mcp.protocol.McpJsonValue;
 import com.soklet.internal.mcp.schema.McpToolSchemaProfileNode.SizeBounds;
 import org.jspecify.annotations.NonNull;
+import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.NotThreadSafe;
 import javax.annotation.concurrent.ThreadSafe;
@@ -103,7 +104,7 @@ final class McpToolSchemaProfileEvaluator {
 		private final McpSchemaEvaluationContext context;
 		@NonNull
 		private final McpSchemaJsonEquality equality;
-		@NonNull
+		@Nullable
 		private final IdentityHashMap<@NonNull McpJsonValue, @NonNull Set<@NonNull Integer>> activePairs;
 		private int activeCallCount;
 
@@ -113,7 +114,8 @@ final class McpToolSchemaProfileEvaluator {
 			this.limits = limits;
 			this.context = new McpSchemaEvaluationContext(limits);
 			this.equality = new McpSchemaJsonEquality();
-			this.activePairs = new IdentityHashMap<>();
+			// Only a $ref can point back to a schema node already on the stack.
+			this.activePairs = program.hasReferences() ? new IdentityHashMap<>() : null;
 		}
 
 		private boolean evaluateNode(@NonNull McpSchemaNodeId nodeId,
@@ -122,20 +124,25 @@ final class McpToolSchemaProfileEvaluator {
 				boolean reportDiagnostics) {
 			if (activeCallCount >= limits.maximumPendingTaskCount())
 				throw new LimitReached(McpSchemaEvaluationLimit.PENDING_TASKS);
-			Set<Integer> activeNodes = activePairs.computeIfAbsent(instance,
-					ignored -> new LinkedHashSet<>());
-			if (!activeNodes.add(nodeId.value()))
-				throw new LimitReached(
-						McpSchemaEvaluationLimit.REFERENCE_TRAVERSALS);
+			Set<Integer> activeNodes = null;
+			if (activePairs != null) {
+				activeNodes = activePairs.computeIfAbsent(instance,
+						ignored -> new LinkedHashSet<>());
+				if (!activeNodes.add(nodeId.value()))
+					throw new LimitReached(
+							McpSchemaEvaluationLimit.REFERENCE_TRAVERSALS);
+			}
 			activeCallCount++;
 			try {
 				return evaluateActiveNode(program.node(nodeId), instance,
 						instancePointer, reportDiagnostics);
 			} finally {
 				activeCallCount--;
-				activeNodes.remove(nodeId.value());
-				if (activeNodes.isEmpty())
-					activePairs.remove(instance);
+				if (activeNodes != null) {
+					activeNodes.remove(nodeId.value());
+					if (activeNodes.isEmpty())
+						requireNonNull(activePairs).remove(instance);
+				}
 			}
 		}
 
@@ -157,9 +164,7 @@ final class McpToolSchemaProfileEvaluator {
 			boolean valid = true;
 			if (!node.acceptedTypes().isEmpty()) {
 				chargeOperation();
-				boolean matches = node.acceptedTypes().stream()
-						.anyMatch(type -> type.matches(instance));
-				if (!matches) {
+				if (!matchesType(node, instance)) {
 					valid = false;
 					if (reportDiagnostics)
 						addDiagnostic(node, McpSchemaDiagnostic.Code.TYPE_MISMATCH,
@@ -290,6 +295,17 @@ final class McpToolSchemaProfileEvaluator {
 			return valid;
 		}
 
+		private static boolean matchesType(@NonNull McpToolSchemaProfileNode node,
+				@NonNull McpJsonValue instance) {
+			if (node.directType().isPresent())
+				return node.directType().get().matches(instance);
+			for (McpSchemaType type : node.acceptedTypes()) {
+				if (type.matches(instance))
+					return true;
+			}
+			return false;
+		}
+
 		private boolean evaluateSize(@NonNull McpToolSchemaProfileNode node, int size,
 				@NonNull SizeBounds bounds, @NonNull String minKeyword,
 				@NonNull String maxKeyword, @NonNull List<@NonNull String> instancePointer,
@@ -331,20 +347,26 @@ final class McpToolSchemaProfileEvaluator {
 				boolean reportDiagnostics) {
 			boolean valid = true;
 			chargeOperations(node.propertySchemas().size());
+			int matchedProperties = 0;
 			for (Map.Entry<String, McpSchemaNodeId> property
 					: node.propertySchemas().entrySet()) {
 				McpJsonValue value = object.members().get(property.getKey());
-				if (value != null)
+				if (value != null) {
+					matchedProperties++;
 					valid &= evaluateChild(property.getValue(), value,
 							instancePointer, property.getKey(), reportDiagnostics);
+				}
 			}
 			if (node.additionalPropertiesSchema().isEmpty())
 				return valid;
 			int objectSize = object.members().size();
 			chargeOperations((long) objectSize
 					+ estimatedSortingOperations(objectSize));
+			// Charge the same work even when every member was already evaluated.
+			if (matchedProperties == objectSize)
+				return valid;
 			List<Map.Entry<String, McpJsonValue>> entries =
-					new ArrayList<>(objectSize);
+					new ArrayList<>(objectSize - matchedProperties);
 			for (Map.Entry<String, McpJsonValue> entry
 					: object.members().entrySet()) {
 				if (!node.propertySchemas().containsKey(entry.getKey()))

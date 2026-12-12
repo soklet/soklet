@@ -280,21 +280,28 @@ public final class McpJsonCodec {
 		private String parseString() {
 			expect('"');
 			int tokenStart = index;
-			StringBuilder value = new StringBuilder();
+			int runStart = index;
+			StringBuilder value = null;
 
 			while (true) {
 				if (atEnd())
 					throw error("Unterminated string");
 
 				if (peek('"')) {
-					index++;
-					return value.toString();
+					int end = index++;
+					if (value == null)
+						return source.substring(tokenStart, end);
+					return value.append(source, runStart, end).toString();
 				}
 
 				char character = consumeStringTokenCharacter(tokenStart);
 
 				if (character == '\\') {
+					if (value == null)
+						value = new StringBuilder();
+					value.append(source, runStart, index - 1);
 					appendDecoded(value, parseEscape(tokenStart));
+					runStart = index;
 					continue;
 				}
 
@@ -305,13 +312,14 @@ public final class McpJsonCodec {
 					if (atEnd() || !Character.isLowSurrogate(current()))
 						throw error("Expected a low surrogate after a high surrogate");
 
-					char lowSurrogate = consumeStringTokenCharacter(tokenStart);
-					appendDecoded(value, new String(new char[]{character, lowSurrogate}));
+					consumeStringTokenCharacter(tokenStart);
 				} else if (Character.isLowSurrogate(character)) {
 					throw error("Unexpected low surrogate");
-				} else {
-					appendDecoded(value, String.valueOf(character));
 				}
+
+				int decodedLength = (value == null ? 0 : value.length()) + (index - runStart);
+				if (decodedLength > limits.maximumStringLengthInCharacters())
+					throw error("Decoded JSON string exceeds the configured character limit");
 			}
 		}
 
@@ -629,6 +637,20 @@ public final class McpJsonCodec {
 
 			for (int index = 0; index < value.length(); ++index) {
 				char character = value.charAt(index);
+				if (isPlainAscii(character)) {
+					// Preserve the first failure when byte and token limits compete.
+					int available = Math.min(output.remainingBytes(),
+							limits.maximumTokenLengthInCharacters() - tokenCharacters);
+					int end = index + Math.min(available, value.length() - index);
+					int start = index;
+					while (index < end && isPlainAscii(value.charAt(index)))
+						++index;
+					output.writeAscii(value, start, index);
+					tokenCharacters += index - start;
+					if (index == value.length())
+						break;
+					character = value.charAt(index);
+				}
 
 				switch (character) {
 					case '"' -> {
@@ -684,6 +706,10 @@ public final class McpJsonCodec {
 			}
 
 			output.writeAscii('"');
+		}
+
+		private static boolean isPlainAscii(char character) {
+			return character >= 0x20 && character <= 0x7F && character != '"' && character != '\\';
 		}
 
 		private int addTokenCharacters(int currentCount, int addition) {
@@ -793,8 +819,12 @@ public final class McpJsonCodec {
 	}
 
 	private interface Utf8Sink {
+		int remainingBytes();
 		void writeAscii(char character);
-		void writeAscii(@NonNull String value);
+		default void writeAscii(@NonNull String value) {
+			writeAscii(value, 0, value.length());
+		}
+		void writeAscii(@NonNull String value, int start, int end);
 		void writeCodePoint(int codePoint);
 	}
 
@@ -814,13 +844,18 @@ public final class McpJsonCodec {
 		}
 
 		@Override
+		public int remainingBytes() {
+			return maximumBytes - count;
+		}
+
+		@Override
 		public void writeAscii(char character) {
 			add(1);
 		}
 
 		@Override
-		public void writeAscii(@NonNull String value) {
-			add(value.length());
+		public void writeAscii(@NonNull String value, int start, int end) {
+			add(end - start);
 		}
 
 		@Override
@@ -838,6 +873,9 @@ public final class McpJsonCodec {
 
 	@NotThreadSafe
 	private static final class BoundedUtf8Writer implements Utf8Sink {
+		// A long ASCII run can fill the entire new buffer. Leave room for
+		// the closing quote and surrounding JSON without doubling it again.
+		private static final int TRAILING_SPACE_BYTES = 64;
 		private final int maximumBytes;
 		private byte @NonNull [] bytes;
 		private int size;
@@ -848,17 +886,23 @@ public final class McpJsonCodec {
 		}
 
 		@Override
+		public int remainingBytes() {
+			return maximumBytes - size;
+		}
+
+		@Override
 		public void writeAscii(char character) {
 			ensureCapacity(1);
 			bytes[size++] = (byte) character;
 		}
 
 		@Override
-		public void writeAscii(@NonNull String value) {
-			ensureCapacity(value.length());
+		public void writeAscii(@NonNull String value, int start, int end) {
+			ensureCapacity(end - start);
 
-			for (int index = 0; index < value.length(); ++index)
-				bytes[size++] = (byte) value.charAt(index);
+			for (int index = start; index < end; ++index)
+				bytes[size + (index - start)] = (byte) value.charAt(index);
+			size += end - start;
 		}
 
 		@Override
@@ -896,7 +940,7 @@ public final class McpJsonCodec {
 
 			long doubledCapacity = bytes.length == 0 ? 1 : (long) bytes.length * 2;
 			int newCapacity = (int) Math.min(maximumBytes,
-					Math.max(requiredCapacity, doubledCapacity));
+					Math.max(requiredCapacity + TRAILING_SPACE_BYTES, doubledCapacity));
 			bytes = Arrays.copyOf(bytes, newCapacity);
 		}
 

@@ -37,6 +37,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class McpTypedSchemaCoreTests {
 	@Test
+	void typedPathsKeepIndependentBranchesAndStructuralEquality() {
+		McpTypedSchemaPath common = McpTypedSchemaPath.root().property("a/b").arrayElement();
+		McpTypedSchemaPath left = common.property("left").optionalValue();
+		McpTypedSchemaPath right = common.property("right").mapValue();
+
+		assertEquals("$/properties/a~1b/items/properties/right/additionalProperties", right.toString());
+		assertEquals("$/properties/a~1b/items/properties/left/optional", left.toString());
+		assertEquals("$/properties/a~1b/items", common.toString());
+		assertEquals(left, McpTypedSchemaPath.root().property("a/b").arrayElement()
+				.property("left").optionalValue());
+	}
+
+	@Test
 	void scalarTableRendersTheExactClosedProfileShapes() {
 		FakeTypeModel model = new FakeTypeModel();
 		for (McpTypedSchemaScalar scalar : McpTypedSchemaScalar.values())

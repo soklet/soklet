@@ -28,11 +28,27 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class TimeoutSchedulerTests {
+	@Test
+	void deadlineIncludesTimeAlreadyElapsedWithinTheTick() {
+		// Include exact boundaries, fractional delays, and carry into the next tick.
+		for (long elapsed = 0; elapsed < 30; elapsed++) {
+			for (long delay = 1; delay <= 30; delay++) {
+				assertEquals(Math.ceilDiv(elapsed + delay, 10L),
+						TimeoutScheduler.deadlineTick(elapsed, delay, 10L));
+			}
+		}
+		// The sum in nanoseconds may overflow even when the tick index fits.
+		assertEquals(2, TimeoutScheduler.deadlineTick(Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE));
+		assertEquals(Long.MAX_VALUE, TimeoutScheduler.deadlineTick(Long.MAX_VALUE, Long.MAX_VALUE, 2));
+		assertEquals(Long.MAX_VALUE, TimeoutScheduler.deadlineTick(1, Long.MAX_VALUE, 1));
+	}
+
 	@Test
 	@SuppressWarnings("unchecked")
 	public void pendingPublicationAfterItsTickExpiredRunsOnTheNextTick() throws Exception {
@@ -84,7 +100,7 @@ public class TimeoutSchedulerTests {
 			}, Duration.ofMillis(200));
 			release.countDown();
 			assertTrue(ran.await(2, TimeUnit.SECONDS));
-			assertTrue(elapsed.get() >= TimeUnit.MILLISECONDS.toNanos(195),
+			assertTrue(elapsed.get() >= TimeUnit.MILLISECONDS.toNanos(200),
 					"A new 200 ms timeout ran after " + TimeUnit.NANOSECONDS.toMillis(elapsed.get()) + " ms");
 		} finally {
 			release.countDown();

@@ -21,6 +21,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -229,6 +230,50 @@ public class McpToolOutputSanitizerPublicRuntimeTests {
 					"healthy", "{}");
 			assertSuccess(healthy, "bounded-healthy");
 			assertContains(healthy.body(), "HEALTHY-AFTER-BOUNDS");
+		});
+	}
+
+	@Test
+	public void equalTypedReplacementPreservesSanitizedMemberOrderAndDecimalScale()
+			throws Exception {
+		List<McpToolRegistration<?>> tools = new ArrayList<>();
+		for (boolean mirror : List.of(true, false)) {
+			tools.add(McpToolRegistration
+					.withName("quote-" + mirror, Set.of(McpProtocolVersion.V2026_07_28))
+					.argumentAndOutputTypes(TypedArguments.class, Quote.class)
+					.handler((request, arguments, features) ->
+							new Quote(new BigDecimal("1.5"), "USD"))
+					.structuredContentMirroredAsText(mirror)
+					.build());
+		}
+		McpToolResultSanitizer sanitizer = (request, name, arguments, result) -> {
+			McpToolOutput output = (McpToolOutput) result.getPayload();
+			McpJsonObject original = (McpJsonObject) output.getStructuredContent().orElseThrow();
+			Assertions.assertEquals(List.of("amount", "currency"),
+					List.copyOf(original.getMembers().keySet()));
+			McpJsonObject replacement = McpJsonObject.builder()
+					.put("currency", "USD")
+					.put("amount", new BigDecimal("1.500"))
+					.build();
+			Assertions.assertEquals(original, replacement);
+			return result.toBuilder().payload(output.toBuilder()
+					.structuredContent(replacement).build()).build();
+		};
+		McpServer server = server(tools, McpHandlerInterceptor.passThroughInstance(), sanitizer);
+		Soklet.run(managedSokletConfig(server), () -> {
+			int port = boundPort(server);
+			for (boolean mirror : List.of(true, false)) {
+				String name = "quote-" + mirror;
+				HttpResponse<String> response = call(port, name, name, "{\"mode\":\"quote\"}");
+				assertSuccess(response, name);
+				assertContains(response.body(),
+						"\"structuredContent\":{\"currency\":\"USD\",\"amount\":1.500}");
+				if (mirror)
+					assertContains(response.body(),
+							"\"text\":\"{\\\"currency\\\":\\\"USD\\\",\\\"amount\\\":1.500}\"");
+				else
+					assertContains(response.body(), "\"content\":[]");
+			}
 		});
 	}
 
@@ -504,5 +549,8 @@ public class McpToolOutputSanitizerPublicRuntimeTests {
 	}
 
 	private record TypedResult(String value) {
+	}
+
+	private record Quote(BigDecimal amount, String currency) {
 	}
 }

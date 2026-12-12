@@ -8,6 +8,16 @@
 - HTTP responses with few headers use a compact representation that reduces allocation and preserves header order and case-insensitive lookup.
 - MCP reuses encoded JSON when building text mirrors for typed tool results and writing finite responses, reducing CPU time and allocation for structured results.
 - Typed MCP tools reuse the result’s JSON tree for schema validation and response encoding when the output sanitizer retains the original structured value. This reduces CPU time and allocation for nested results.
+- The HTTP server reduces copying for fragmented fixed-length uploads and chunked request bodies. Canceled timeouts release their references to requests immediately.
+- MCP JSON parsing and encoding allocate less temporary storage for strings. Typed binding shares common path prefixes, and schema validation skips unnecessary reference tracking and property sorting.
+- MCP tool registration builds a JSON Pointer index only for schemas that use local pointer references and skips mirrored-header checks when no headers are declared.
+
+### Fixes
+
+- HTTP request handlers, SSE handshakes, and SSE writes now receive their full configured timeout even when scheduled partway through a timer tick.
+- The built-in HTTP and SSE handler pools reclaim queue capacity when waiting requests time out. SSE keeps the handshake registered until both the handler and the timeout response writer finish.
+- HTTP chunked uploads receive a 413 response as soon as a chunk declaration exceeds the remaining body or request budget, without waiting for the oversized payload.
+- MCP restores valid task arguments containing long integers even when canonical scientific notation exceeds the numeric token limit. Existing persisted strings remain readable and retain their original canonical encoding.
 
 ## 4.1.0 (2026-12-07)
 

@@ -19,6 +19,7 @@ package com.soklet.internal.mcp.protocol;
 import org.jspecify.annotations.NonNull;
 
 import javax.annotation.concurrent.ThreadSafe;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 
 import static java.util.Objects.requireNonNull;
@@ -88,9 +89,24 @@ public final class McpTaskOriginPersistedStateCodec {
 		McpJsonObject normalized = (McpJsonObject)
 				canonicalization.normalizedValue();
 		return new DecodedState((com.soklet.McpJsonObject)
-				McpPublicJsonValueConverter.toPublic(normalized),
+				McpPublicJsonValueConverter.toPublic(normalized,
+						McpTaskOriginPersistedStateCodec::restoredNumber),
 				new String(canonicalization.canonicalUtf8(),
 						StandardCharsets.UTF_8));
+	}
+
+	// Stripping trailing zeros can turn an admitted integer into a longer
+	// scientific token. Keep its canonical storage bytes, but restore a plain
+	// integer for argument and schema validation when that fits the original
+	// limit. Bound the expansion, including the sign, before changing scale.
+	@NonNull
+	private static BigDecimal restoredNumber(@NonNull BigDecimal number) {
+		int limit = RESTORED_ARGUMENT_LIMITS.maximumNumberLengthInCharacters();
+		if (number.scale() < 0
+				&& (long) number.precision() - number.scale() + (number.signum() < 0 ? 1 : 0) <= limit
+				&& number.toString().length() > limit)
+			return number.setScale(0);
+		return number;
 	}
 
 	/** Canonical state and text produced by one bounded decode pass. */

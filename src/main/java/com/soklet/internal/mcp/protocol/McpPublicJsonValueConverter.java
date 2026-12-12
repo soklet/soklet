@@ -19,10 +19,12 @@ package com.soklet.internal.mcp.protocol;
 import org.jspecify.annotations.NonNull;
 
 import javax.annotation.concurrent.ThreadSafe;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.UnaryOperator;
 
 import static java.util.Objects.requireNonNull;
 
@@ -112,11 +114,17 @@ public final class McpPublicJsonValueConverter {
 	 */
 	public static com.soklet.@NonNull McpJsonValue toPublic(
 			@NonNull McpJsonValue value) {
+		return toPublic(value, UnaryOperator.identity());
+	}
+
+	static com.soklet.@NonNull McpJsonValue toPublic(
+			@NonNull McpJsonValue value,
+			@NonNull UnaryOperator<@NonNull BigDecimal> numberProjection) {
 		requireNonNull(value);
 		if (value instanceof McpJsonString string)
 			return com.soklet.McpJsonString.fromValue(string.value());
 		if (value instanceof McpJsonNumber number)
-			return com.soklet.McpJsonNumber.fromValue(number.value());
+			return com.soklet.McpJsonNumber.fromValue(numberProjection.apply(number.value()));
 		if (value instanceof McpJsonBoolean bool)
 			return com.soklet.McpJsonBoolean.fromValue(
 					bool == McpJsonBoolean.TRUE);
@@ -126,14 +134,14 @@ public final class McpPublicJsonValueConverter {
 			List<com.soklet.McpJsonValue> elements = new ArrayList<>(
 					array.values().size());
 			for (McpJsonValue element : array.values())
-				elements.add(toPublic(element));
+				elements.add(toPublic(element, numberProjection));
 			return com.soklet.McpJsonArray.fromElements(elements);
 		}
 		if (value instanceof McpJsonObject object) {
 			Map<String, com.soklet.McpJsonValue> members = new LinkedHashMap<>(
 					object.members().size());
 			object.members().forEach((name, member) ->
-					members.put(name, toPublic(member)));
+					members.put(name, toPublic(member, numberProjection)));
 			return com.soklet.McpJsonObject.fromMembers(members);
 		}
 		throw new IllegalArgumentException(

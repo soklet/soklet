@@ -5,8 +5,10 @@ import com.soklet.internal.util.HostHeaderValidator;
 import org.jspecify.annotations.Nullable;
 
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 
@@ -35,6 +37,7 @@ class RequestParser {
     private static final int RADIX_HEX = 16;
     private static final int MAXIMUM_METHOD_LENGTH = 64;
     private static final int MAXIMUM_CHUNK_SIZE_LINE_LENGTH = 8192;
+    private static final int SEGMENTED_BODY_THRESHOLD = 8 * 1024;
 
     enum State {
         METHOD,
@@ -58,6 +61,7 @@ class RequestParser {
 
     private @NonNull State state = State.METHOD;
     private int contentLength;
+    private long completedWireByteCount;
     private boolean contentLengthHeaderPresent;
     private long contentLengthHeader;
     private boolean transferEncodingHeaderPresent;
@@ -77,7 +81,7 @@ class RequestParser {
     private int chunkTrailersStartPosition;
     private int failureBoundaryExclusive;
     @Nullable
-    private ByteMerger chunks;
+    private ChunkRanges chunks;
 
     @Nullable
     private String method;
@@ -136,6 +140,30 @@ class RequestParser {
         reset();
     }
 
+    boolean parse(@NonNull ByteBuffer input) {
+        // Only fixed-length bodies still incomplete after the previous read can
+        // bypass tokenization. Their headers and framing have already been checked.
+        if (state == State.BODY && contentLength > SEGMENTED_BODY_THRESHOLD) {
+            long wireBytes = (long) tokenizer.position() + contentLength;
+            byte[] complete = tokenizer.readBody(contentLength, input);
+            if (complete == null)
+                return false;
+            body = complete;
+            // readBody released the raw bytes before retaining any pipeline tail.
+            completedWireByteCount = wireBytes;
+            state = State.DONE;
+            if (input.hasRemaining())
+                tokenizer.add(input);
+            return true;
+        }
+        tokenizer.add(input);
+        return parse();
+    }
+
+    long observedWireByteCount() {
+        return completedWireByteCount == 0 ? tokenizer.position() : completedWireByteCount;
+    }
+
     boolean parse() {
         while (state != State.DONE) {
             if (!parseCurrentState()) {
@@ -150,13 +178,21 @@ class RequestParser {
         // request line was read to send an error response. In that case, some fields
         // are intentionally still null.
         return new MicrohttpRequest(method, uri, version, headers, body, false, remoteAddress,
-                tokenizer.position());
+                observedWireByteCount());
     }
 
     boolean declaredLengthExceedsAggregateLimit(int aggregateLimit) {
-        // While a fixed-length body is incomplete, position still marks the end
-        // of this request's headers, even after pipelined tokenizer compaction.
-        return state == State.BODY && (long) tokenizer.position() + contentLength > aggregateLimit;
+        // Position is request-relative and stays at the start of each incomplete
+        // parser step. Include the minimum framing still required on the wire.
+        long required = switch (state) {
+            case BODY -> contentLength;
+            case CHUNK_DATA -> (long) chunkSize + "\r\n0\r\n\r\n".length();
+            case CHUNK_DATA_END -> "\r\n0\r\n\r\n".length();
+            case CHUNK_SIZE -> "0\r\n\r\n".length();
+            case CHUNK_TRAILER -> CRLF.length;
+            default -> 0;
+        };
+        return required > 0 && tokenizer.position() + required > aggregateLimit;
     }
 
     boolean readingBody() {
@@ -170,6 +206,7 @@ class RequestParser {
     void reset() {
         state = State.METHOD;
         contentLength = 0;
+        completedWireByteCount = 0;
         contentLengthHeaderPresent = false;
         contentLengthHeader = 0L;
         transferEncodingHeaderPresent = false;
@@ -542,11 +579,9 @@ class RequestParser {
         while (sizeEnd < end && isHexDigit(tokenizer.rawByte(sizeEnd) & 0xFF))
             sizeEnd++;
         validateChunkExtensions(sizeEnd, end);
+        // Reject an oversized declaration before reading or inviting any more payload.
         String sizeToken = tokenizer.string(start, sizeEnd, StandardCharsets.US_ASCII);
-        chunkSize = parseChunkSizeToken(sizeToken, maxRequestSize);
-        if (chunkSize < 0) {
-            throw new MalformedRequestException("invalid chunk size");
-        }
+        chunkSize = parseChunkSizeToken(sizeToken, maxRequestSize - chunkBodySize);
         tokenizer.advanceTo(end + CRLF.length);
         if (chunkSize == 0) {
             chunkTrailersStartPosition = tokenizer.position();
@@ -643,21 +678,51 @@ class RequestParser {
     }
 
     private boolean parseChunkData() {
-        byte[] token = tokenizer.next(chunkSize);
-        if (token == null) {
+        if (tokenizer.remaining() < chunkSize)
             return false;
-        }
-        long newChunkBodySize = chunkBodySize + token.length;
-        if (newChunkBodySize > maxRequestSize) {
-            throw requestTooLarge(RequestTooLargeException.Reason.CONTENT);
-        }
-        chunkBodySize = newChunkBodySize;
-        if (chunks == null) {
-            chunks = new ByteMerger();
-        }
-        chunks.add(token);
+        if (chunks == null)
+            chunks = new ChunkRanges();
+        chunks.add(tokenizer, chunkSize);
+        chunkBodySize += chunkSize;
+        tokenizer.advanceTo(tokenizer.rawPosition() + chunkSize);
         state = State.CHUNK_DATA_END;
         return true;
+    }
+
+    // The tokenizer already retains the wire bytes for failure capture. Keep request-relative
+    // ranges across compaction and copy the payload once, after validating the trailers.
+    private static final class ChunkRanges {
+        // Bound metadata even for a request comprising millions of one-byte chunks.
+        private static final int MAX_INTS = 8192 / Integer.BYTES;
+        private int @NonNull [] ranges = new int[16];
+        private int used;
+        private @Nullable ByteMerger overflow;
+
+        private void add(@NonNull ByteTokenizer tokenizer, int length) {
+            if (used == MAX_INTS) {
+                if (overflow == null)
+                    overflow = new ByteMerger();
+                tokenizer.appendTo(overflow, length);
+                return;
+            }
+            if (used == ranges.length)
+                ranges = Arrays.copyOf(ranges, used * 2);
+            ranges[used++] = tokenizer.position();
+            ranges[used++] = length;
+        }
+
+        private byte @NonNull [] merge(@NonNull ByteTokenizer tokenizer, int length) {
+            byte[] result = new byte[length];
+            int offset = 0;
+            for (int i = 0; i < used; i += 2) {
+                int count = ranges[i + 1];
+                tokenizer.copyTo(ranges[i], result, offset, count);
+                offset += count;
+            }
+            if (overflow != null)
+                overflow.copyPrefix(result, offset, length - offset);
+            return result;
+        }
     }
 
     private boolean parseChunkDataEnd() {
@@ -693,7 +758,7 @@ class RequestParser {
         rejectChunkTrailersTooLarge(end + CRLF.length);
         if (end == start) { // blank line indicates end of trailers
             tokenizer.advanceTo(end + CRLF.length);
-            body = chunks == null ? EMPTY_BODY : chunks.merge(maxRequestSize);
+            body = chunks == null ? EMPTY_BODY : chunks.merge(tokenizer, Math.toIntExact(chunkBodySize));
             state = State.DONE;
         } else {
             if (isObsFoldLine(start, end)) {

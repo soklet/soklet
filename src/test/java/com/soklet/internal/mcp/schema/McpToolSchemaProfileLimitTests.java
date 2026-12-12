@@ -272,6 +272,16 @@ public class McpToolSchemaProfileLimitTests {
 				new McpSchemaEvaluationLimits(15, 10, 10, 10, 1_000),
 				McpSchemaEvaluationLimit.EVALUATION_OPERATIONS);
 
+		// Preserve the additional-property budget even when every key is declared.
+		McpToolSchemaProfileProgram allDeclared = compile(
+				"{\"properties\":{\"a\":true,\"b\":true,\"c\":true},\"additionalProperties\":false}",
+				GENEROUS_COMPILATION_LIMITS);
+		assertValid(allDeclared, threeMembers,
+				new McpSchemaEvaluationLimits(19, 10, 10, 10, 1_000));
+		assertEvaluationLimit(allDeclared, threeMembers,
+				new McpSchemaEvaluationLimits(18, 10, 10, 10, 1_000),
+				McpSchemaEvaluationLimit.EVALUATION_OPERATIONS);
+
 		McpToolSchemaProfileProgram arrayItems = compile(
 				"{\"type\":\"array\",\"items\":true}",
 				GENEROUS_COMPILATION_LIMITS);

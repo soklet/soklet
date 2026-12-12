@@ -335,6 +335,46 @@ public class McpJsonCodecTests {
 	}
 
 	@Test
+	public void mixedStringRunsRespectExactEncodedAndDecodedLimits() {
+		String decoded = "first\n🚀middle\\last";
+		String encoded = "first\\n🚀middle\\\\last";
+		McpJsonObject object = new McpJsonObject(Map.of(decoded, new McpJsonString(decoded)));
+		byte[] wire = ("{\"" + encoded + "\":\"" + encoded + "\"}").getBytes(StandardCharsets.UTF_8);
+		McpJsonCodec exact = new McpJsonCodec(new McpJsonLimits(64, 4,
+				encoded.length(), decoded.length(), 16, 16, 16, wire.length));
+
+		Assertions.assertEquals(object, exact.parse(wire));
+		Assertions.assertArrayEquals(wire, exact.toUtf8Bytes(object));
+		exact.validateEncodable(object);
+
+		for (McpJsonLimits limits : List.of(
+				new McpJsonLimits(64, 4, encoded.length() - 1, decoded.length(), 16, 16, 16, 64),
+				new McpJsonLimits(64, 4, encoded.length(), decoded.length() - 1, 16, 16, 16, 64))) {
+			McpJsonCodec shorter = new McpJsonCodec(limits);
+			Assertions.assertThrows(IllegalArgumentException.class, () -> shorter.parse(wire));
+			Assertions.assertThrows(IllegalArgumentException.class, () -> shorter.toUtf8Bytes(object));
+			Assertions.assertThrows(IllegalArgumentException.class, () -> shorter.validateEncodable(object));
+		}
+	}
+
+	@Test
+	public void plainAsciiReportsTheFirstExhaustedOutputLimit() {
+		McpJsonString value = new McpJsonString("abcd");
+		// The opening quote consumes one byte. At byte limit four the fourth
+		// character exceeds both limits, and token validation happens first.
+		for (int bytes : List.of(3, 4)) {
+			McpJsonCodec codec = new McpJsonCodec(new McpJsonLimits(64, 4, 3, 4, 16, 16, 16, bytes));
+			String expected = bytes == 3
+					? "JSON output exceeds the configured UTF-8 byte limit."
+					: "Serialized JSON token exceeds the configured character limit.";
+			Assertions.assertEquals(expected, Assertions.assertThrows(IllegalArgumentException.class,
+					() -> codec.toUtf8Bytes(value)).getMessage());
+			Assertions.assertEquals(expected, Assertions.assertThrows(IllegalArgumentException.class,
+					() -> codec.validateEncodable(value)).getMessage());
+		}
+	}
+
+	@Test
 	public void stringAndEscapedTokenLimitsAlsoApplyToObjectKeys() {
 		McpJsonCodec exact = new McpJsonCodec(
 				new McpJsonLimits(64, 4, 4, 4, 16, 16, 16, 64));
@@ -360,6 +400,29 @@ public class McpJsonCodecTests {
 				() -> twoNodeCodec.parse("[null,true]"));
 		Assertions.assertThrows(IllegalArgumentException.class,
 				() -> twoNodeCodec.toJson(threeNodes));
+	}
+
+	@Test
+	public void largeAsciiRunsLeaveClosingDelimitersSubjectToTheExactByteLimit() {
+		String run = "x".repeat(8_192);
+		McpJsonObject result = new McpJsonObject(Map.of("text",
+				new McpJsonString(run + "\n🚀" + run)));
+		byte[] expected = ("{\"text\":\"" + run + "\\n🚀" + run + "\"}")
+				.getBytes(StandardCharsets.UTF_8);
+
+		for (int capacity : List.of(expected.length, expected.length + 1, expected.length * 2)) {
+			McpJsonCodec codec = new McpJsonCodec(new McpJsonLimits(
+					expected.length, 4, expected.length, expected.length, 16, 16, 16, capacity));
+			Assertions.assertArrayEquals(expected, codec.toUtf8Bytes(result));
+			Assertions.assertEquals(result, codec.parse(expected));
+			codec.validateEncodable(result);
+		}
+		McpJsonCodec tooSmall = new McpJsonCodec(new McpJsonLimits(
+				expected.length, 4, expected.length, expected.length, 16, 16, 16, expected.length - 1));
+		Assertions.assertThrows(IllegalArgumentException.class,
+				() -> tooSmall.toUtf8Bytes(result));
+		Assertions.assertThrows(IllegalArgumentException.class,
+				() -> tooSmall.validateEncodable(result));
 	}
 
 	@Test

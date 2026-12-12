@@ -77,12 +77,16 @@ final class UnparsedRequestResponseSupport {
 		AtomicBoolean executedInline = new AtomicBoolean();
 		AtomicReference<FutureTask<Void>> taskReference = new AtomicReference<>();
 		AtomicReference<TimeoutScheduler.ScheduledTask> timeoutReference = new AtomicReference<>();
+		RequestHandlerPool.Submission submission = new RequestHandlerPool.Submission();
 		Thread submittingThread = Thread.currentThread();
 		try {
 			timeoutReference.set(scheduler.schedule(() -> {
 				if (!responseClaimed.compareAndSet(false, true)) return;
 				try { responseConsumer.accept(null); }
 				finally {
+					// Hand off the timeout response before retiring the queued
+					// handler. Shutdown may retire the writer once handlers drain.
+					submission.expire();
 					completion.run();
 					FutureTask<Void> task = taskReference.get();
 					if (task != null) task.cancel(true);
@@ -104,7 +108,7 @@ final class UnparsedRequestResponseSupport {
 				}
 			}, null);
 			taskReference.set(task);
-			executor.execute(() -> {
+			Runnable deliver = () -> {
 				if (sameInstance(Thread.currentThread(), submittingThread)) {
 					executedInline.set(true);
 					return;
@@ -116,7 +120,11 @@ final class UnparsedRequestResponseSupport {
 					// returns. Only the owning runtime's forced interrupt may survive.
 					clearHandlerTaskInterrupt.run();
 				}
-			});
+			};
+			if (executor instanceof RequestHandlerPool)
+				submission.submit(executor, deliver);
+			else
+				executor.execute(deliver);
 			if (executedInline.get()) {
 				cancel(timeoutReference.getAndSet(null));
 				return false;

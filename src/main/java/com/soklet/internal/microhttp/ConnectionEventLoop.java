@@ -546,24 +546,23 @@ class ConnectionEventLoop {
                 return;
             }
             buffer.flip();
-            byteTokenizer.add(buffer);
             if (logger.enabled()) {
                 logger.log(
                         new LogEntry("event", "read_bytes"),
                         new LogEntry("id", id),
                         new LogEntry("read_bytes", Integer.toString(numBytes)),
-                        new LogEntry("request_bytes", Integer.toString(byteTokenizer.remaining())));
+                        new LogEntry("request_bytes", Long.toString((long) byteTokenizer.remaining() + numBytes)));
             }
-            if (requestParser.parse()) {
+            if (requestParser.parse(buffer)) {
                 requestFullyParsed = true;
-                if (byteTokenizer.position() > options.maxRequestSize()) {
+                if (requestParser.observedWireByteCount() > options.maxRequestSize()) {
                     try (TransportFailureObserver.Observation ignored =
                                  beginTransportFailure(TransportFailureReason.REQUEST_TOO_LARGE)) {
                         if (logger.failureEnabled()) {
                             logger.logFailure(
                                     new LogEntry("event", "exceed_request_max_close"),
                                     new LogEntry("id", id),
-                                    new LogEntry("request_size", Integer.toString(byteTokenizer.position())));
+                                    new LogEntry("request_size", Long.toString(requestParser.observedWireByteCount())));
                         }
                         respondToRequestTooLarge(RequestTooLargeException.Reason.CONTENT);
                     }

@@ -19,6 +19,25 @@ import static org.junit.jupiter.api.Assertions.*;
 @Timeout(60)
 class TimeoutSchedulerRecoveryTests {
 	@Test
+	void cancelReleasesPendingCallbackBeforeTheNextTick() throws Exception {
+		try (Fixture fixture = new Fixture()) {
+			AtomicInteger calls = new AtomicInteger();
+			var task = fixture.scheduler.schedule(calls::incrementAndGet, Duration.ofMillis(1));
+			task.cancel();
+			task.cancel();
+			// The wheel has not started. Its pending queue still owns the task.
+			assertTrue(((Collection<?>) field(fixture.scheduler, "pendingTasks")).contains(task));
+			assertNull(field(task, "task"), "A canceled timeout must release the captured request immediately");
+
+			CountDownLatch done = new CountDownLatch(1);
+			fixture.scheduler.schedule(done::countDown, Duration.ofMillis(10));
+			fixture.start.countDown();
+			assertTrue(done.await(1, TimeUnit.SECONDS));
+			assertEquals(0, calls.get());
+		}
+	}
+
+	@Test
 	void transferAllocationFailureRetainsAffectedAndLaterDeadlines() throws Exception {
 		transientFailure(1);
 	}
@@ -76,12 +95,13 @@ class TimeoutSchedulerRecoveryTests {
 				assertTrue(entered.await(1, TimeUnit.SECONDS));
 				assertNull(field(canceled, "bucket"), "The due batch must already be detached");
 				canceled.cancel();
+				assertNull(field(canceled, "task"));
 			} finally { release.countDown(); }
 			assertTrue(done.await(1, TimeUnit.SECONDS));
 			assertEquals(0, canceledCalls.get());
 			assertEquals(1, detachedActiveCalls.get(), "Cancellation of one detached task cannot lose the remaining chain");
 			assertEquals(1, longCalls.get());
-			assertTrue(elapsed.get() >= TimeUnit.MILLISECONDS.toNanos(95), "Long deadline ran early");
+			assertTrue(elapsed.get() >= TimeUnit.MILLISECONDS.toNanos(100), "Long deadline ran early");
 			assertNull(fixture.failure.get());
 		}
 	}
