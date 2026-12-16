@@ -99,6 +99,9 @@ final class McpApplicationHandlerDispatcher {
 		@NonNull
 		private volatile TicketState state;
 
+		// Only used under the dispatcher lock, after slot reservation.
+		private boolean eligible;
+
 		private Ticket(@NonNull Work work,
 				@NonNull Consumer<@NonNull Throwable> failureObserver,
 				@NonNull Consumer<@NonNull Throwable> cancellationObserver,
@@ -145,6 +148,63 @@ final class McpApplicationHandlerDispatcher {
 
 	@NonNull
 	private final Object lock;
+	// These tickets already own slots and are included in activeTickets.
+	// At most concurrency entries, in slot reservation order. No additional
+	// admission capacity. Custom executors keep their original handoffs.
+	private final @Nullable ArrayDeque<@NonNull Ticket> unclaimed;
+
+	@NonNull
+	private Ticket claimLocked() {
+		ArrayDeque<Ticket> pending = requireNonNull(unclaimed);
+		if (pending.getFirst().eligible)
+			return pending.removeFirst();
+		// Submission or retirement callbacks for the head may still be
+		// in flight. Never execute a ticket whose submission could fail.
+		var it = pending.iterator();
+		while (it.hasNext()) {
+			Ticket candidate = it.next();
+			if (candidate.eligible) {
+				it.remove();
+				return candidate;
+			}
+		}
+		throw new IllegalStateException("No eligible ticket for a ready worker.");
+	}
+
+	// Each successful launch provides one worker and one eligible ticket.
+	// Task entry may precede execute() returning. Publish exactly once at
+	// the first of those events and release references to the submitter
+	// and original request even when this worker is slow to start.
+	private final class Worker implements Runnable {
+		private @Nullable Thread submittingThread = Thread.currentThread();
+		private @Nullable Ticket pending;
+
+		private Worker(@NonNull Ticket ticket) {
+			this.pending = ticket;
+		}
+
+		private void publishLocked() {
+			Ticket ticket = pending;
+			if (ticket != null) {
+				ticket.eligible = true;
+				pending = null;
+				submittingThread = null;
+			}
+		}
+
+		@Override
+		public void run() {
+			Ticket first;
+			synchronized (lock) {
+				if (sameInstance(Thread.currentThread(), submittingThread))
+					throw new RejectedExecutionException("MCP application work cannot run on the submitting thread.");
+				publishLocked();
+				first = claimLocked();
+			}
+			McpApplicationHandlerDispatcher.this.run(first);
+		}
+	}
+
 	private final int concurrency;
 	private final int queueCapacity;
 	@NonNull
@@ -181,13 +241,21 @@ final class McpApplicationHandlerDispatcher {
 			@NonNull ExecutorService executorService,
 			@NonNull McpApplicationExecutionObserver observer,
 			@NonNull Runnable slotReleaseObserver) {
+		this(concurrency, queueCapacity, executorService, observer, slotReleaseObserver, false);
+	}
+
+	McpApplicationHandlerDispatcher(int concurrency, int queueCapacity,
+			@NonNull ExecutorService executorService,
+			@NonNull McpApplicationExecutionObserver observer,
+			@NonNull Runnable slotReleaseObserver,
+			boolean claimOnEntry) {
 		this(concurrency, queueCapacity, executorService, observer, slotReleaseObserver,
 				runnable -> {
 					Thread thread = HelperThreads.platform(runnable,
 							"soklet-mcp-interrupt-" + INTERRUPT_THREAD_SEQUENCE.incrementAndGet());
 					thread.setPriority(Thread.NORM_PRIORITY);
 					return thread;
-				});
+				}, claimOnEntry);
 	}
 
 	// Internal launch seam permits deterministic failure coverage without a
@@ -197,6 +265,16 @@ final class McpApplicationHandlerDispatcher {
 			@NonNull McpApplicationExecutionObserver observer,
 			@NonNull Runnable slotReleaseObserver,
 			@NonNull ThreadFactory interruptThreadFactory) {
+		this(concurrency, queueCapacity, executorService, observer, slotReleaseObserver,
+				interruptThreadFactory, false);
+	}
+
+	private McpApplicationHandlerDispatcher(int concurrency, int queueCapacity,
+			@NonNull ExecutorService executorService,
+			@NonNull McpApplicationExecutionObserver observer,
+			@NonNull Runnable slotReleaseObserver,
+			@NonNull ThreadFactory interruptThreadFactory,
+			boolean claimOnEntry) {
 		if (concurrency < 1)
 			throw new IllegalArgumentException("Handler concurrency must be positive.");
 
@@ -204,6 +282,7 @@ final class McpApplicationHandlerDispatcher {
 			throw new IllegalArgumentException("Handler queue capacity must be positive.");
 
 		this.lock = new Object();
+		this.unclaimed = claimOnEntry ? new ArrayDeque<>() : null;
 		this.concurrency = concurrency;
 		this.queueCapacity = queueCapacity;
 		this.executorService = requireNonNull(executorService);
@@ -273,6 +352,7 @@ final class McpApplicationHandlerDispatcher {
 			} else if (activeSlots < concurrency && queue.isEmpty()) {
 				ticket.state = TicketState.DISPATCHED;
 				activeTickets.add(ticket);
+				if (unclaimed != null) unclaimed.addLast(ticket);
 				activeSlots++;
 				recordHandlerExecutionStarted(ticket);
 				maximumObservedActiveSlots = Math.max(maximumObservedActiveSlots,
@@ -447,6 +527,22 @@ final class McpApplicationHandlerDispatcher {
 	}
 
 	private void dispatch(@NonNull Ticket ticket) {
+		if (unclaimed != null) {
+			Worker worker;
+			try {
+				worker = new Worker(ticket);
+				executorService.execute(worker);
+			} catch (RuntimeException | Error failure) {
+				onSubmissionFailure(ticket, failure);
+				notifyFailure(ticket, failure);
+				if (failure instanceof Error error) throw error;
+				return;
+			}
+			synchronized (lock) {
+				worker.publishLocked();
+			}
+			return;
+		}
 		Thread submittingThread = Thread.currentThread();
 		AtomicBoolean submissionActive = new AtomicBoolean(true);
 		try {
@@ -593,6 +689,14 @@ final class McpApplicationHandlerDispatcher {
 		notifySlotReleased();
 		notifyPhysicalExit(ticket);
 		drainObserver();
+		if (unclaimed != null && next != null) {
+			// The exiting worker is ready for another call. Make its
+			// promotion eligible and claim the oldest eligible slot.
+			synchronized (lock) {
+				next.eligible = true;
+				return claimLocked();
+			}
+		}
 		return next;
 	}
 
@@ -603,6 +707,8 @@ final class McpApplicationHandlerDispatcher {
 				throw new IllegalStateException(
 						"A submission failed without owning a dispatcher slot.");
 
+			if (unclaimed != null && !unclaimed.remove(ticket))
+				throw new IllegalStateException("Failed submission absent from reservations.");
 			ticket.state = TicketState.REJECTED;
 			if (!activeTickets.remove(ticket))
 				throw new IllegalStateException(
@@ -640,6 +746,7 @@ final class McpApplicationHandlerDispatcher {
 		Ticket next = queue.remove();
 		next.state = TicketState.DISPATCHED;
 		activeTickets.add(next);
+		if (unclaimed != null) unclaimed.addLast(next);
 		recordHandlerDequeued(next);
 		activeSlots++;
 		recordHandlerExecutionStarted(next);
@@ -673,7 +780,23 @@ final class McpApplicationHandlerDispatcher {
 		};
 	}
 
+	// Built-in metrics need only an ordering slot here. Ordinary observers
+	// retain the original scoped calls and exception isolation.
+	private boolean reserveHandlerMetric(@NonNull Ticket ticket,
+			McpApplicationExecutionObserver.@NonNull HandlerEvent kind) {
+		if (!(this.observer instanceof McpApplicationExecutionObserver.Reserving reserving))
+			return false;
+		try {
+			reserving.reserveHandlerMetric(kind, ticket.metricSequence);
+		} catch (Throwable ignored) {
+			// Observation must not corrupt dispatcher accounting.
+		}
+		return true;
+	}
+
 	private void recordHandlerExecutionStarted(@NonNull Ticket ticket) {
+		if (reserveHandlerMetric(ticket, McpApplicationExecutionObserver.HandlerEvent.STARTED))
+			return;
 		try (var scope = ticketMetricScope(ticket)) {
 			this.observer.recordHandlerExecutionStarted();
 		} catch (Throwable ignored) {
@@ -682,6 +805,8 @@ final class McpApplicationHandlerDispatcher {
 	}
 
 	private void recordHandlerExecutionFinished(@NonNull Ticket ticket) {
+		if (reserveHandlerMetric(ticket, McpApplicationExecutionObserver.HandlerEvent.FINISHED))
+			return;
 		try (var scope = ticketMetricScope(ticket)) {
 			this.observer.recordHandlerExecutionFinished();
 		} catch (Throwable ignored) {
@@ -690,6 +815,8 @@ final class McpApplicationHandlerDispatcher {
 	}
 
 	private void recordHandlerQueued(@NonNull Ticket ticket) {
+		if (reserveHandlerMetric(ticket, McpApplicationExecutionObserver.HandlerEvent.QUEUED))
+			return;
 		try (var scope = ticketMetricScope(ticket)) {
 			this.observer.recordHandlerQueued();
 		} catch (Throwable ignored) {
@@ -698,6 +825,8 @@ final class McpApplicationHandlerDispatcher {
 	}
 
 	private void recordHandlerDequeued(@NonNull Ticket ticket) {
+		if (reserveHandlerMetric(ticket, McpApplicationExecutionObserver.HandlerEvent.DEQUEUED))
+			return;
 		try (var scope = ticketMetricScope(ticket)) {
 			this.observer.recordHandlerDequeued();
 		} catch (Throwable ignored) {
@@ -706,6 +835,8 @@ final class McpApplicationHandlerDispatcher {
 	}
 
 	private void recordHandlerCapacityRejected(@NonNull Ticket ticket) {
+		if (reserveHandlerMetric(ticket, McpApplicationExecutionObserver.HandlerEvent.REJECTED))
+			return;
 		try (var scope = ticketMetricScope(ticket)) {
 			this.observer.recordHandlerCapacityRejected();
 		} catch (Throwable ignored) {

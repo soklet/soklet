@@ -38,6 +38,7 @@ import java.util.Set;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import static com.soklet.internal.ObjectIdentity.sameInstance;
 import static java.util.Objects.requireNonNull;
@@ -88,9 +89,9 @@ public final class SokletSimulator {
 	 * providers or other objects that captured a source transport. Supply
 	 * test-scoped collaborators through
 	 * {@link SimulatorConfig#withSokletConfig(SokletConfig)} when needed.
-	 * A caller interrupt status left set by the simulation body is temporarily
-	 * cleared while bounded teardown runs and is restored before this method
-	 * returns or throws.
+	 * Interrupts left pending by the body or received while waiting for
+	 * bounded teardown are deferred. The caller's interrupt status is
+	 * restored before this method returns or throws.
 	 *
 	 * @param sokletConfig source application configuration
 	 * @param simulation simulation work
@@ -112,9 +113,9 @@ public final class SokletSimulator {
 
 	/**
 	 * Runs one prebuilt, single-use off-network simulation configuration.
-	 * A caller interrupt status left set by the simulation body is temporarily
-	 * cleared while bounded teardown runs and is restored before this method
-	 * returns or throws.
+	 * Interrupts left pending by the body or received while waiting for
+	 * bounded teardown are deferred. The caller's interrupt status is
+	 * restored before this method returns or throws.
 	 *
 	 * @param simulatorConfig simulator configuration; it is claimed by this call
 	 * before lifecycle work begins and cannot be reused
@@ -292,8 +293,11 @@ public final class SokletSimulator {
 				}
 			}
 
-			TeardownOutcome teardown = teardown(participants, setupAttempt,
-					policy, startupBudget, startupDisposition);
+			TeardownOutcome teardown;
+			try (TeardownWaiter teardownWaiter = new TeardownWaiter()) {
+				teardown = teardown(participants, setupAttempt, policy,
+						startupBudget, startupDisposition, teardownWaiter);
+			}
 			SokletShutdownIncompleteException teardownFailure = teardown.failure();
 
 			if (startupLifecycleFailure) {
@@ -504,16 +508,40 @@ public final class SokletSimulator {
 						"Soklet simulator startup deadline was reached");
 		}
 
+		// The caller coordinates all shutdown phases. Retry only the interrupted
+		// wait, preserving its original deadline and already submitted work.
+		private final class TeardownWaiter implements InternalLifecycleCoordinator.PhaseWaiter, AutoCloseable {
+			private boolean interrupted = Thread.interrupted();
+
+			@Override
+			public void await(long deadline, @NonNull BooleanSupplier complete) {
+				for (;;) {
+					try {
+						waiter.await(deadline, complete);
+						return;
+					} catch (InterruptedException ignored) {
+						this.interrupted = true;
+					}
+				}
+			}
+
+			@Override
+			public void close() {
+				if (this.interrupted)
+					Thread.currentThread().interrupt();
+			}
+		}
+
 		@NonNull
 		private TeardownOutcome teardown(
 				@NonNull List<@NonNull ScopeParticipant> participants,
 				@NonNull StartupAttempt setupAttempt,
 				@NonNull InternalLifecyclePolicy policy,
 				@NonNull StartupBudget startupBudget,
-				@NonNull InternalStartupDisposition startupDisposition) {
+				@NonNull InternalStartupDisposition startupDisposition,
+				@NonNull TeardownWaiter teardownWaiter) {
 			InternalShutdownResult result = null;
 			List<Throwable> failures = new ArrayList<>();
-			boolean restoreTeardownInterrupt = Thread.interrupted();
 			boolean startupCallActiveAtIntent = setupAttempt.startupCallActive()
 					|| participants.stream().anyMatch(
 							ScopeParticipant::startupCallActive);
@@ -578,28 +606,19 @@ public final class SokletSimulator {
 					participant.cancelStartupCall();
 				if (setupAttempt.startupCallActive()
 						|| participants.stream().anyMatch(
-								ScopeParticipant::startupCallActive)) {
-					try {
-						this.waiter.await(cancellationDeadline,
-								() -> !setupAttempt.startupCallActive()
-										&& participants.stream().noneMatch(
-												ScopeParticipant::startupCallActive));
-					} catch (InterruptedException failure) {
-						restoreTeardownInterrupt = true;
-						failures.add(failure);
-					}
-				}
+								ScopeParticipant::startupCallActive))
+					teardownWaiter.await(cancellationDeadline,
+							() -> !setupAttempt.startupCallActive()
+									&& participants.stream().noneMatch(
+											ScopeParticipant::startupCallActive));
 			}
 			try {
 				InternalShutdownResult coordinated =
-						new InternalLifecycleCoordinator(this.clock, this.waiter,
+						new InternalLifecycleCoordinator(this.clock, teardownWaiter,
 								this.callRunner).shutdown(coordinatedParticipants,
 								gracefulDeadline, forcedDeadline);
 				result = completeConfiguredParticipantResults(coordinated,
 						participants, startupDisposition);
-			} catch (InterruptedException failure) {
-				restoreTeardownInterrupt = true;
-				failures.add(failure);
 			} catch (Throwable failure) {
 				failures.add(failure);
 			}
@@ -651,8 +670,6 @@ public final class SokletSimulator {
 			}
 			SokletShutdownIncompleteException failure = result.isComplete() ? null
 					: new SokletShutdownIncompleteException(result, this, cause);
-			if (restoreTeardownInterrupt)
-				Thread.currentThread().interrupt();
 			return new TeardownOutcome(result, failure);
 		}
 

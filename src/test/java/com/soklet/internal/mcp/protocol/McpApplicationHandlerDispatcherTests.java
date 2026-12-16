@@ -79,6 +79,49 @@ public class McpApplicationHandlerDispatcherTests {
 	}
 
 	@Test
+	public void reassignedWorkersUseTheClaimedTicketsMetricSequenceAndRestoreTheirOwn() throws Exception {
+		ManualExecutorService executor = new ManualExecutorService();
+		SequenceRecordingObserver observer = new SequenceRecordingObserver();
+		var dispatcher = new McpApplicationHandlerDispatcher(2, 1, executor, observer, () -> {}, true);
+		var worker = new NamedMetricSequence("worker");
+		try (var scope = observer.useMetricSequence(worker)) {
+			var first = metricTicket(dispatcher, observer, "first", false);
+			var second = metricTicket(dispatcher, observer, "second", true);
+			var third = metricTicket(dispatcher, observer, "third", false);
+			Assertions.assertEquals(McpApplicationHandlerDispatcher.Admission.DISPATCHED, dispatcher.admit(first));
+			Runnable delayed = executor.takeCommand();
+			Assertions.assertEquals(McpApplicationHandlerDispatcher.Admission.DISPATCHED, dispatcher.admit(second));
+			Assertions.assertEquals(McpApplicationHandlerDispatcher.Admission.QUEUED, dispatcher.admit(third));
+
+			// The second launch claims the first ticket. On promotion it takes the second.
+			executor.takeCommand().run();
+			Assertions.assertSame(worker, observer.currentMetricSequence());
+			delayed.run();
+			Assertions.assertSame(worker, observer.currentMetricSequence());
+			Assertions.assertEquals(List.of("started:first", "started:second", "queued:third",
+					"work:first", "finished:first", "dequeued:third", "started:third", "exit:first",
+					"work:second", "failure:second", "finished:second", "exit:second",
+					"work:third", "finished:third", "exit:third"), observer.events);
+		} finally {
+			stop(dispatcher, executor);
+		}
+		Assertions.assertNull(observer.currentMetricSequence());
+	}
+
+	private static McpApplicationHandlerDispatcher.Ticket metricTicket(
+			McpApplicationHandlerDispatcher dispatcher, SequenceRecordingObserver observer,
+			String name, boolean fail) {
+		try (var scope = observer.useMetricSequence(new NamedMetricSequence(name))) {
+			return dispatcher.newTicket(() -> {
+				observer.record("work");
+				if (fail)
+					throw new IllegalStateException("Expected handler failure.");
+			}, failure -> observer.record("failure"),
+					ignored -> observer.record("cancel"), () -> observer.record("exit"));
+		}
+	}
+
+	@Test
 	public void shutdownCancellationKeepsTheCanceledTicketsMetricSequence() throws Exception {
 		ManualExecutorService executor = new ManualExecutorService();
 		SequenceRecordingObserver observer = new SequenceRecordingObserver();
@@ -1248,6 +1291,10 @@ public class McpApplicationHandlerDispatcherTests {
 
 		private Runnable command() {
 			return command.get();
+		}
+
+		private Runnable takeCommand() {
+			return command.getAndSet(null);
 		}
 	}
 

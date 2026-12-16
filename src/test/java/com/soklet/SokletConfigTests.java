@@ -24,6 +24,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 
+import static com.soklet.internal.ObjectIdentity.sameInstance;
+
 /**
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  */
@@ -69,10 +71,11 @@ public class SokletConfigTests {
 	}
 
 	@Test
-	public void lifecycleObserverFanOutInvokesRemainingObserversWhenOneFails() {
+	public void lifecycleObserverFailuresStayLocalToEachNotification() {
 		List<String> calls = new ArrayList<>();
 		RuntimeException expected = new RuntimeException("expected");
-		RuntimeException expectedSuppressed = new RuntimeException("expected suppressed");
+		RuntimeException reused = new RuntimeException("reused");
+		List<RuntimeException> laterFailures = List.of(reused, reused, new RuntimeException("fresh"));
 		LifecycleObserver first = namedObserver("first", calls);
 		LifecycleObserver second = new LifecycleObserver() {
 			@Override
@@ -85,24 +88,50 @@ public class SokletConfigTests {
 		};
 		LifecycleObserver third = namedObserver("third", calls);
 		LifecycleObserver fourth = new LifecycleObserver() {
+			private int invocation;
+
 			@Override
 			public void didStartRequestHandling(@NonNull ServerType serverType,
 																					@NonNull Request request,
 																					ResourceMethod resourceMethod) {
 				calls.add("fourth");
-				throw expectedSuppressed;
+				throw laterFailures.get(invocation++);
 			}
 		};
 		SokletConfig config = SokletConfig.withHttpServer(HttpServer.withPort(0).build())
 				.lifecycleObservers(List.of(first, second, third, fourth))
 				.build();
 
-		RuntimeException actual = Assertions.assertThrows(RuntimeException.class,
-				() -> config.getAggregateLifecycleObserver().didStartRequestHandling(ServerType.HTTP, Request.fromPath(HttpMethod.GET, "/"), null));
+		List<RuntimeException> reported = new ArrayList<>();
+		for (int i = 0; i < laterFailures.size(); i++) {
+			calls.clear();
+			reported.add(Assertions.assertThrows(RuntimeException.class,
+					() -> config.getAggregateLifecycleObserver().didStartRequestHandling(ServerType.HTTP, Request.fromPath(HttpMethod.GET, "/"), null)));
+			Assertions.assertEquals(List.of("first", "second", "third", "fourth"), calls);
+		}
 
-		Assertions.assertSame(expected, actual);
-		Assertions.assertArrayEquals(new Throwable[]{expectedSuppressed}, actual.getSuppressed());
-		Assertions.assertEquals(List.of("first", "second", "third", "fourth"), calls);
+		Assertions.assertEquals(0, expected.getSuppressed().length);
+		Assertions.assertNotSame(reported.get(0), reported.get(1));
+		for (int i = 0; i < laterFailures.size(); i++) {
+			Assertions.assertSame(expected, reported.get(i).getCause());
+			Assertions.assertArrayEquals(new Throwable[]{laterFailures.get(i)}, reported.get(i).getSuppressed());
+		}
+	}
+
+	@Test
+	public void lifecycleObserverFanOutPreservesSingleFailureIdentity() {
+		LifecycleObserver first = new LifecycleObserver() {};
+		LifecycleObserver second = new LifecycleObserver() {};
+		RuntimeException expected = new RuntimeException("shared");
+		for (boolean throwTwice : List.of(false, true)) {
+			RuntimeException actual = Assertions.assertThrows(RuntimeException.class,
+					() -> LifecycleObservers.notifyEach(List.of(first, second), observer -> {
+						if (sameInstance(observer, first) || throwTwice)
+							throw expected;
+					}));
+			Assertions.assertSame(expected, actual);
+			Assertions.assertEquals(0, expected.getSuppressed().length);
+		}
 	}
 
 	@Test

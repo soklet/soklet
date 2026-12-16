@@ -332,7 +332,8 @@ class ResponseMarshalerTests {
 				RuntimeException.class,
 				() -> aggregate.didRejectUnparsedRequest(request));
 
-		Assertions.assertSame(firstFailure, actual);
+		Assertions.assertSame(firstFailure, actual.getCause());
+		Assertions.assertEquals(0, firstFailure.getSuppressed().length);
 		Assertions.assertArrayEquals(new Throwable[]{secondFailure},
 				actual.getSuppressed());
 		Assertions.assertEquals(List.of("first", "middle", "last"), calls);
@@ -369,7 +370,8 @@ class ResponseMarshalerTests {
 			RuntimeException actual = Assertions.assertThrows(RuntimeException.class,
 					() -> LifecycleObservers.aggregate(List.of(first, second, last))
 							.didRejectUnparsedRequest(request));
-			Assertions.assertSame(sharedFailure, actual);
+			Assertions.assertSame(sharedFailure, actual.getCause());
+			Assertions.assertEquals(0, sharedFailure.getSuppressed().length);
 			Assertions.assertEquals(3, calls.get());
 			Assertions.assertArrayEquals(new Throwable[]{distinctFailure}, actual.getSuppressed());
 		}

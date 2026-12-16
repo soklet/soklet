@@ -4,6 +4,9 @@
 
 ### Performance
 
+- The built-in MCP server avoids scheduling redundant metrics delivery after successful transport operations.
+- The MCP dispatcher reserves space for handler metrics without taking the delivery lock, reducing contention while preserving event order within each request.
+- The built-in HTTP and MCP servers vary which ready connection they service first in each batch, improving fairness under sustained load.
 - The built-in HTTP server reuses its response header buffer for small byte-array responses when the body fits, reducing allocation per response.
 - HTTP responses with few headers use a compact representation that reduces allocation and preserves header order and case-insensitive lookup.
 - MCP reuses encoded JSON when building text mirrors for typed tool results and writing finite responses, reducing CPU time and allocation for structured results.
@@ -17,6 +20,11 @@
 
 ### Fixes
 
+- HTTP and SSE release owned file channels when a postprocessor replaces an unparsed-request response with bytes, a byte buffer, or an empty body. Borrowed channels stay open.
+- HTTP and SSE send timeout responses and process other deadlines even if a handler's interrupt blocks or throws. Interrupt delivery is best effort and bounded by the configured request-handler concurrency.
+- Built-in MCP metrics no longer retain the last completed GET or DELETE request on each protocol worker.
+- When multiple lifecycle observers throw distinct exceptions, Soklet reports the first as the cause of a fresh exception and suppresses later failures on that report. Reused exceptions no longer accumulate failures across notifications.
+- Interrupting simulator teardown no longer skips cancellation of outstanding streams. The simulator preserves the original shutdown deadlines and restores the caller's interrupt status.
 - HTTP request handlers, SSE handshakes, and SSE writes now receive their full configured timeout even when scheduled partway through a timer tick.
 - The built-in HTTP and SSE handler pools reclaim queue capacity when waiting requests time out. SSE keeps the handshake registered until both the handler and the timeout response writer finish.
 - HTTP chunked uploads receive a 413 response as soon as a chunk declaration exceeds the remaining body or request budget, without waiting for the oversized payload.

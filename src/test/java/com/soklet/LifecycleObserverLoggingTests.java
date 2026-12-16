@@ -269,7 +269,8 @@ class LifecycleObserverLoggingTests {
 		String output = captureStandardError(() -> {
 			RuntimeException actual = Assertions.assertThrows(RuntimeException.class,
 					() -> config.getAggregateLifecycleObserver().didReceiveLogEvent(event(null)));
-			Assertions.assertSame(firstFailure, actual);
+			Assertions.assertSame(firstFailure, actual.getCause());
+			Assertions.assertEquals(0, firstFailure.getSuppressed().length);
 			Assertions.assertArrayEquals(new Throwable[]{secondFailure}, actual.getSuppressed());
 		});
 

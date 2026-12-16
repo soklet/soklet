@@ -21,15 +21,11 @@ import com.soklet.annotation.SseEventSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.Socket;
-import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
@@ -45,40 +41,86 @@ class HandlerTimeoutWorkerReuseTests {
 
 	@Test
 	void httpWorkerCannotRetireBeforeItsTimeoutInterruptIsDelivered() throws Exception {
-		exerciseWorkerReuse(false);
+		exerciseWorkerReuse(false, false);
 	}
 
 	@Test
 	void sseWorkerCannotRetireBeforeItsTimeoutInterruptIsDelivered() throws Exception {
-		exerciseWorkerReuse(true);
+		exerciseWorkerReuse(true, false);
 	}
 
-	private void exerciseWorkerReuse(boolean sse) throws Exception {
-		Fixture fixture = new Fixture(sse);
+	@Test
+	void httpTimeoutStillRespondsWhenWorkerInterruptThrows() throws Exception {
+		exerciseWorkerReuse(false, true);
+	}
+
+	@Test
+	void sseTimeoutStillRespondsWhenWorkerInterruptThrows() throws Exception {
+		exerciseWorkerReuse(true, true);
+	}
+
+	@Test
+	void delayedDeliverySkipsARetiredWorkerAndSaturationDoesNotQueueInterrupts() throws Exception {
+		CountDownLatch entered = new CountDownLatch(1), resume = new CountDownLatch(1);
+		AtomicBoolean staleInterrupt = new AtomicBoolean(), excessInterrupt = new AtomicBoolean();
+		TimeoutScheduler scheduler = new TimeoutScheduler(Thread.ofPlatform().daemon().factory(), 1, delivery -> {
+			entered.countDown();
+			awaitIgnoringInterrupts(resume);
+			delivery.run();
+		});
+		try {
+			var submission = new RequestHandlerPool.Submission();
+			var worker = new AtomicReference<Thread>(new Thread() {
+				@Override public void interrupt() { staleInterrupt.set(true); }
+			});
+			submission.expire();
+			submission.interruptHandler(scheduler, worker);
+			assertTrue(entered.await(3, TimeUnit.SECONDS));
+			// The worker returns to its pool before the delivery helper takes the fence.
+			synchronized (submission) {
+				worker.set(null);
+			}
+			scheduler.dispatchInterrupt(() -> excessInterrupt.set(true));
+		} finally {
+			resume.countDown();
+			scheduler.shutdown();
+			assertTrue(scheduler.awaitTermination(3, TimeUnit.SECONDS));
+		}
+		assertFalse(staleInterrupt.get(), "A retired worker must not receive the old request's interrupt");
+		assertFalse(excessInterrupt.get(), "A full interrupt pool must not queue or run cancellation inline");
+	}
+
+	private void exerciseWorkerReuse(boolean sse, boolean throwing) throws Exception {
+		Fixture fixture = new Fixture(sse, throwing);
 		ShutdownResult result = Soklet.run(fixture.config, () -> {
 			try {
 				try (Socket first = fixture.request("a")) {
 					assertTrue(fixture.resource.enteredA.await(3, TimeUnit.SECONDS));
 					fixture.armInterrupt.set(true);
-					if (sse)
-						fixture.startSseTimeout();
 					assertTrue(fixture.interruptClaimed.await(5, TimeUnit.SECONDS), "A's timeout must claim its worker");
 
+					// The timeout must hand off its response even while interrupt() is
+					// blocked or if the custom worker rejects interruption altogether.
+					if (!throwing) {
+						CountDownLatch nextDeadline = new CountDownLatch(1);
+						fixture.scheduler().schedule(nextDeadline::countDown, Duration.ofMillis(10));
+						assertTrue(nextDeadline.await(2, TimeUnit.SECONDS), "A's interrupt stalled unrelated deadlines");
+					}
+					assertEquals("HTTP/1.1 503", new String(first.getInputStream().readNBytes(12), StandardCharsets.US_ASCII));
 					fixture.resource.releaseA.countDown();
 					assertTrue(fixture.finishedA.await(3, TimeUnit.SECONDS), "A must finish application handling");
 					try (Socket second = fixture.request("b")) {
-						// Pause interrupt delivery exactly after the timeout has chosen A's
-						// worker. A must wait at retirement, rather than letting B reuse it.
-						awaitRetirement(fixture);
-						assertEquals(1L, fixture.resource.enteredB.getCount(), "B cannot start while A's interrupt is in flight");
-						fixture.releaseInterrupt.countDown();
+						if (!throwing) {
+							awaitRetirement(fixture);
+							assertEquals(1L, fixture.resource.enteredB.getCount(), "B cannot start while A's interrupt is in flight");
+							fixture.releaseInterrupt.countDown();
+						}
 						assertTrue(fixture.resource.enteredB.await(3, TimeUnit.SECONDS));
 						fixture.resource.releaseB.countDown();
 						assertTrue(fixture.finishedB.await(3, TimeUnit.SECONDS));
 						assertSame(fixture.resource.workerA.get(), fixture.resource.workerB.get(), "Exercise actual pooled worker reuse");
 						assertEquals(Boolean.FALSE, fixture.interruptedOnFirstReturn.get(), "Worker must return clean before the executor can reset it");
 						assertFalse(fixture.resource.interruptedB.get(), "A's timeout must never interrupt B");
-						assertNull(fixture.timerFailure.get());
 					}
 				}
 			} finally {
@@ -107,13 +149,14 @@ class HandlerTimeoutWorkerReuseTests {
 		final CountDownLatch releaseInterrupt = new CountDownLatch(1);
 		final CountDownLatch finishedA = new CountDownLatch(1);
 		final CountDownLatch finishedB = new CountDownLatch(1);
-		final AtomicReference<Throwable> timerFailure = new AtomicReference<>();
+		final boolean throwing;
 		final AtomicReference<Boolean> interruptedOnFirstReturn = new AtomicReference<>();
 		final ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
 				new ArrayBlockingQueue<>(4), runnable -> new Thread(runnable, "timeout-reuse-worker") {
 			@Override public void interrupt() {
 				if (armInterrupt.compareAndSet(true, false)) {
 					interruptClaimed.countDown();
+					if (throwing) throw new IllegalStateException("Worker rejected interruption");
 					awaitIgnoringInterrupts(releaseInterrupt);
 				}
 				super.interrupt();
@@ -125,15 +168,15 @@ class HandlerTimeoutWorkerReuseTests {
 		};
 		final DefaultSseServer sseServer;
 		final SokletConfig config;
-		Thread timeoutThread;
 
-		Fixture(boolean sse) throws Exception {
+		Fixture(boolean sse, boolean throwing) throws Exception {
+			this.throwing = throwing;
 			resource = sse ? new SseResource() : new HttpResource();
 			SokletConfig.Builder builder;
 			if (sse) {
 				sseServer = (DefaultSseServer) SseServer.withPort(port).host("127.0.0.1")
 						.requestHandlerExecutorServiceSupplier(() -> executor)
-						.requestHandlerTimeout(Duration.ofSeconds(30)).verifyConnectionOnceEstablished(false).build();
+						.requestHandlerTimeout(Duration.ofSeconds(2)).verifyConnectionOnceEstablished(false).build();
 				builder = SokletConfig.withSseServer(sseServer);
 			} else {
 				sseServer = null;
@@ -170,37 +213,17 @@ class HandlerTimeoutWorkerReuseTests {
 			return socket;
 		}
 
-		void startSseTimeout() throws Exception {
-			Field activeField = DefaultSseServer.class.getDeclaredField("activeHandshakes");
-			activeField.setAccessible(true);
-			Map<?, ?> active = (Map<?, ?>) activeField.get(sseServer);
-			assertEquals(1, active.size());
-			var admission = active.entrySet().iterator().next();
-			Method contextMethod = admission.getValue().getClass().getDeclaredMethod("context");
-			contextMethod.setAccessible(true);
-			Object context = contextMethod.invoke(admission.getValue());
-			Method timeoutMethod = DefaultSseServer.class.getDeclaredMethod("handleHandshakeTimeout", SocketChannel.class,
-					context.getClass());
-			timeoutMethod.setAccessible(true);
-			timeoutThread = new Thread(() -> {
-				try {
-					timeoutMethod.invoke(sseServer, admission.getKey(), context);
-				} catch (Throwable failure) {
-					timerFailure.set(failure);
-				}
-			}, "controlled-sse-timeout");
-			timeoutThread.start();
+		TimeoutScheduler scheduler() {
+			return sseServer == null
+					? ((DefaultHttpServer) config.getHttpServer().orElseThrow()).getRequestHandlerTimeoutScheduler().orElseThrow()
+					: sseServer.getRequestHandlerTimeoutScheduler().orElseThrow();
 		}
 
-		void release() throws Exception {
+		void release() {
 			armInterrupt.set(false);
 			resource.releaseA.countDown();
 			resource.releaseB.countDown();
 			releaseInterrupt.countDown();
-			if (timeoutThread != null) {
-				timeoutThread.join(3_000);
-				assertFalse(timeoutThread.isAlive());
-			}
 		}
 	}
 

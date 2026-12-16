@@ -97,6 +97,57 @@ class ResponseFinalizationReleaseTests {
 	}
 
 	@Test
+	void preparedUnparsedReplacementsReleaseOnlyOwnedChannels(@TempDir Path directory) throws Exception {
+		Path path = Files.writeString(directory.resolve("unparsed-body"), "body");
+		byte[] bytes = "replacement".getBytes(StandardCharsets.US_ASCII);
+		MarshaledResponseBody[] replacements = {
+				new MarshaledResponseBody.Bytes(bytes), new MarshaledResponseBody.ByteBuffer(ByteBuffer.wrap(bytes)), null
+		};
+		for (MarshaledResponseBody replacement : replacements) {
+			for (boolean owned : List.of(false, true)) {
+				try (FileChannel raw = FileChannel.open(path); DelegatingChannel channel = new DelegatingChannel(raw)) {
+					List<LogEvent> events = new ArrayList<>();
+					ResponseMarshaler marshaler = ResponseMarshaler.builder().unparsedRequestHandler(request ->
+							MarshaledResponse.withStatusCode(400).body(channel, 0L, 4L, owned).build())
+							.postProcessor(response -> response.copy().body(replacement).finish()).build();
+					var prepared = UnparsedRequestResponseSupport.marshal(unparsedRequest(), marshaler,
+							new LifecycleObserver() {}, events::add, () -> true);
+					assertNotNull(prepared);
+					String wire = new String(prepared.serializedBytes(), StandardCharsets.ISO_8859_1);
+					assertTrue(wire.startsWith("HTTP/1.1 400 "), wire);
+					assertTrue(wire.endsWith("\r\n\r\n" + (replacement == null ? "" : "replacement")), wire);
+					assertTrue(events.isEmpty());
+					assertEquals(owned ? 1 : 0, channel.closes.get());
+					assertEquals(!owned, raw.isOpen());
+				}
+			}
+		}
+	}
+
+	@Test
+	void unparsedCleanupFailurePreservesPreparedResponse(@TempDir Path directory) throws Exception {
+		Path path = Files.writeString(directory.resolve("unparsed-close-failure"), "body");
+		try (FileChannel raw = FileChannel.open(path); DelegatingChannel owned = new DelegatingChannel(raw, true)) {
+			List<LogEvent> events = new ArrayList<>();
+			ResponseMarshaler marshaler = ResponseMarshaler.builder().unparsedRequestHandler(request ->
+					MarshaledResponse.withStatusCode(400).body(owned, 0L, 4L, true).build())
+					.postProcessor(response -> response.copy().withoutBody().finish()).build();
+			var prepared = UnparsedRequestResponseSupport.marshal(unparsedRequest(), marshaler,
+					new LifecycleObserver() {}, event -> {
+						events.add(event);
+						throw new IllegalStateException("Failed to log cleanup");
+					}, () -> true);
+			assertNotNull(prepared);
+			assertEquals(400, prepared.response().status());
+			assertEquals(1, owned.closes.get());
+			assertFalse(raw.isOpen());
+			assertEquals(1, events.size());
+			assertEquals(LogEventType.RESPONSE_STREAM_CLOSE_FAILED, events.getFirst().getLogEventType());
+			assertInstanceOf(java.io.UncheckedIOException.class, events.getFirst().getThrowable().orElseThrow());
+		}
+	}
+
+	@Test
 	void rejectedUnparsedReplacementsReleaseRetainedOwnersAndPreserveBorrowedChannels(@TempDir Path directory) throws Exception {
 		Path path = Files.writeString(directory.resolve("unparsed-body"), "body");
 		for (boolean streaming : List.of(false, true)) {

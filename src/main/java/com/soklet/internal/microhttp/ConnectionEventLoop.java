@@ -2131,6 +2131,8 @@ class ConnectionEventLoop {
     }
 
     private void doStart() throws IOException {
+        java.util.ArrayList<SelectionKey> batch = new java.util.ArrayList<>(64);
+        java.util.Random rng = new java.util.Random(42L);
         while (!stop.get()) {
             // Interrupts are not this loop's shutdown signal; stop + wakeup is.
             // A stray callback interrupt must not make select spin forever.
@@ -2139,7 +2141,14 @@ class ConnectionEventLoop {
             Set<SelectionKey> selectedKeys = selector.selectedKeys();
             Iterator<SelectionKey> it = selectedKeys.iterator();
             while (it.hasNext()) {
-                SelectionKey selKey = it.next();
+                batch.add(it.next());
+                it.remove();
+            }
+            int count = batch.size();
+            int index = count > 1 ? rng.nextInt(count) : 0;
+            for (int remaining = count; remaining > 0; remaining--) {
+                SelectionKey selKey = batch.get(index);
+                if (++index == count) index = 0;
                 try {
                     if (!selKey.isValid()) {
                         continue;
@@ -2167,10 +2176,9 @@ class ConnectionEventLoop {
                             selKey.cancel();
                         }
                     }
-                } finally {
-                    it.remove();
                 }
             }
+            batch.clear();
             // An indexed loop avoids a capturing lambda and an iterator on every turn.
             List<Runnable> expiredTasks = timeoutQueue.expired();
             for (int i = 0; i < expiredTasks.size(); i++)

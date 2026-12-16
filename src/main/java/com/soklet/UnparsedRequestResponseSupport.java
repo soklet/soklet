@@ -86,10 +86,11 @@ final class UnparsedRequestResponseSupport {
 				finally {
 					// Hand off the timeout response before retiring the queued
 					// handler. Shutdown may retire the writer once handlers drain.
-					submission.expire();
+					boolean discarded = submission.expire();
 					completion.run();
 					FutureTask<Void> task = taskReference.get();
-					if (task != null) task.cancel(true);
+					if (!discarded && task != null)
+						scheduler.dispatchInterrupt(() -> task.cancel(true));
 				}
 			}, timeout));
 			FutureTask<Void> task = new FutureTask<>(() -> {
@@ -172,19 +173,37 @@ final class UnparsedRequestResponseSupport {
 		}
 		if (!active.getAsBoolean()) return null;
 		MarshaledResponse marshaledResponse = null;
+		PreparedResponse prepared = null;
+		Throwable failure = null;
 		try {
 			marshaledResponse = requireNonNull(requireNonNull(responseMarshaler,
 					"Response marshaler is unavailable.").forUnparsedRequest(request),
 					"Response marshaler returned null for an unparsed request.");
-			if (!active.getAsBoolean()) {
-				releaseRejectedUnparsedResponseResources(marshaledResponse, null);
-				return null;
-			}
-			return prepare(marshaledResponse);
+			if (active.getAsBoolean()) prepared = prepare(marshaledResponse);
 		} catch (Throwable throwable) {
-			releaseRejectedUnparsedResponseResources(marshaledResponse, throwable);
-			if (active.getAsBoolean()) logMarshalingFailure(logger, throwable);
-			return null;
+			failure = throwable;
+		}
+
+		// Prepared responses own their bytes. Even a bodyless replacement can
+		// retain a predecessor's channel until the original response is released.
+		if (marshaledResponse != null) {
+			try {
+				ResponseBodyCleanup.discard(marshaledResponse, null, failure);
+			} catch (RuntimeException | Error cleanupFailure) {
+				if (prepared != null) logCleanupFailure(logger, cleanupFailure);
+			}
+		}
+		if (failure != null && active.getAsBoolean()) logMarshalingFailure(logger, failure);
+		return prepared;
+	}
+
+	private static void logCleanupFailure(@NonNull Consumer<@NonNull LogEvent> logger, @NonNull Throwable failure) {
+		try {
+			logger.accept(LogEvent.with(LogEventType.RESPONSE_STREAM_CLOSE_FAILED,
+					"Unable to close an owned channel after preparing an unparsed-request response")
+					.throwable(failure).build());
+		} catch (Throwable ignored) {
+			// A failure in the transport's logger must not discard the prepared response.
 		}
 	}
 
@@ -312,20 +331,6 @@ final class UnparsedRequestResponseSupport {
 
 	private static boolean statusMustNotIncludeBody(int statusCode) {
 		return statusCode == 204 || statusCode == 205 || statusCode == 304;
-	}
-
-	private static void releaseRejectedUnparsedResponseResources(
-			@Nullable MarshaledResponse marshaledResponse, @Nullable Throwable primaryFailure) {
-		if (marshaledResponse == null)
-			return;
-
-		try {
-			marshaledResponse.close();
-		} catch (RuntimeException | Error cleanupFailure) {
-			// Preserve validation/fallback and the timeout winner even if cleanup fails.
-			if (primaryFailure != null && !com.soklet.internal.ObjectIdentity.sameInstance(primaryFailure, cleanupFailure))
-				primaryFailure.addSuppressed(cleanupFailure);
-		}
 	}
 
 }

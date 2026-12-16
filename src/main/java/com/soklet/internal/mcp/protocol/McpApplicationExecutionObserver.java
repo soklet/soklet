@@ -28,6 +28,7 @@ import javax.annotation.concurrent.ThreadSafe;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * Internal two-phase observation boundary for semantic MCP metrics. Record
@@ -146,6 +147,10 @@ public interface McpApplicationExecutionObserver {
 		void close();
 	}
 
+	/** The outermost close signals asynchronous delivery for any pending events. */
+	interface SelfSignalingMetricDeferral extends MetricDeferral {
+	}
+
 	@NonNull
 	default PendingMetricRecord recordRequestAccepted() {
 		return DisabledPendingMetricRecord.INSTANCE;
@@ -198,6 +203,30 @@ public interface McpApplicationExecutionObserver {
 			throw new NullPointerException("work");
 		if (outcome == null)
 			throw new NullPointerException("outcome");
+	}
+
+	/** Internal capability for dispatchers that already know the ticket identity. */
+	interface Reserving extends McpApplicationExecutionObserver {
+		void reserveHandlerMetric(@NonNull HandlerEvent kind, @Nullable MetricSequence sequence);
+	}
+
+	enum HandlerEvent {
+		STARTED(McpMetricsEvent::handlerExecutionStarted),
+		FINISHED(McpMetricsEvent::handlerExecutionFinished),
+		QUEUED(McpMetricsEvent::handlerQueued),
+		DEQUEUED(McpMetricsEvent::handlerDequeued),
+		REJECTED(McpMetricsEvent::handlerCapacityRejected);
+
+		private final @NonNull Supplier<@NonNull McpMetricsEvent> factory;
+
+		HandlerEvent(@NonNull Supplier<@NonNull McpMetricsEvent> factory) {
+			this.factory = factory;
+		}
+
+		@NonNull
+		public McpMetricsEvent event() {
+			return this.factory.get();
+		}
 	}
 
 	void recordHandlerExecutionStarted();

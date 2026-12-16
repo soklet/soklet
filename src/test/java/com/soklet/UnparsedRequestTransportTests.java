@@ -106,6 +106,54 @@ class UnparsedRequestTransportTests {
 	}
 
 	@Test
+	void blockedUnparsedInterruptDoesNotDelayOtherDeadlinesOrEscapeShutdown() throws Exception {
+		HoldingExecutorService executor = new HoldingExecutorService();
+		TimeoutScheduler scheduler = new TimeoutScheduler(Thread.ofPlatform().daemon().factory());
+		CountDownLatch handling = new CountDownLatch(1), releaseHandler = new CountDownLatch(1);
+		CountDownLatch interrupting = new CountDownLatch(1), releaseInterrupt = new CountDownLatch(1);
+		CountDownLatch fallback = new CountDownLatch(1), nextDeadline = new CountDownLatch(1);
+		Thread worker = new Thread(() -> executor.commands.forEach(Runnable::run)) {
+			@Override public void interrupt() {
+				interrupting.countDown();
+				try { releaseInterrupt.await(10, TimeUnit.SECONDS); }
+				catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+				super.interrupt();
+			}
+		};
+		try {
+			LifecycleObserver observer = new LifecycleObserver() {
+				@Override public void didRejectUnparsedRequest(@NonNull UnparsedRequest request) {
+					handling.countDown();
+					try { releaseHandler.await(); }
+					catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+				}
+			};
+			Assertions.assertTrue(UnparsedRequestResponseSupport.submit(executor, scheduler, Duration.ofMillis(500),
+					() -> UnparsedRequest.withServerTypeAndReason(ServerType.HTTP, UnparsedRequestReason.REQUEST_READ_TIMEOUT).build(),
+					null, observer, event -> {}, response -> {
+						if (response == null) fallback.countDown();
+					}, () -> {}));
+			worker.start();
+			Assertions.assertTrue(handling.await(3, TimeUnit.SECONDS));
+			Assertions.assertTrue(interrupting.await(3, TimeUnit.SECONDS));
+			Assertions.assertEquals(0, fallback.getCount());
+			scheduler.schedule(nextDeadline::countDown, Duration.ofMillis(10));
+			Assertions.assertTrue(nextDeadline.await(2, TimeUnit.SECONDS), "Cancellation stalled the timer");
+			scheduler.shutdown();
+			Assertions.assertFalse(scheduler.awaitTermination(50, TimeUnit.MILLISECONDS),
+					"Shutdown must account for the outstanding interrupt");
+		} finally {
+			releaseInterrupt.countDown();
+			releaseHandler.countDown();
+			executor.shutdown();
+			scheduler.shutdownNow();
+			worker.join(3_000);
+			Assertions.assertFalse(worker.isAlive());
+			Assertions.assertTrue(scheduler.awaitTermination(3, TimeUnit.SECONDS));
+		}
+	}
+
+	@Test
 	void rejectedInlineUnparsedSubmissionPreservesTheCallersInterrupt() throws Exception {
 		TimeoutScheduler scheduler = new TimeoutScheduler(Thread.ofPlatform().daemon().factory());
 		try (ExecutorService inline = new DirectExecutorService()) {

@@ -459,7 +459,13 @@ final class DefaultMcpServer implements McpServer {
 
 	@NonNull
 	private McpApplicationExecutionObserver applicationExecutionObserver() {
-		return new McpApplicationExecutionObserver() {
+		return new McpApplicationExecutionObserver.Reserving() {
+			@Override
+			public void reserveHandlerMetric(@NonNull HandlerEvent kind,
+					@Nullable MetricSequence sequence) {
+				mcpMetricEventDelivery.reserve(kind, (RequestMetricSequence) sequence);
+			}
+
 			private final @NonNull AtomicLong lastCapacityDiagnostic = new AtomicLong(Long.MIN_VALUE);
 			@Override
 			public @NonNull LifecycleScope enterLifecycleExecution() {
@@ -4285,6 +4291,10 @@ final class DefaultMcpServer implements McpServer {
 		}
 	}
 
+	/** Only the immutable event kind and the two existing opaque identities. */
+	private record HandlerReservation(McpApplicationExecutionObserver.@NonNull HandlerEvent kind,
+			@Nullable RequestMetricSequence sequence, @Nullable MetricTransition transition) {}
+
 	/**
 	 * Serializes retained semantic metrics in enqueue order for each request.
 	 * An open transition also withholds that request's successors, while other
@@ -4294,6 +4304,54 @@ final class DefaultMcpServer implements McpServer {
 	 */
 	@ThreadSafe
 	private final class McpMetricEventDelivery {
+		// Lock order is delivery -> reservations. A dispatcher takes only
+		// reservations, never the lock used for scanning or asynchronous handoff.
+		private final @NonNull Object reservations = new Object();
+		private @NonNull ArrayDeque<@NonNull HandlerReservation> incoming = new ArrayDeque<>();
+		private @NonNull ArrayDeque<@NonNull HandlerReservation> spare = new ArrayDeque<>();
+		private volatile boolean hasIncoming;
+		// Single writer under the delivery lock. Includes the detached batch
+		// and any in-progress ordinary append. Incoming slots share this cap.
+		private volatile int committed;
+
+		private void reserve(McpApplicationExecutionObserver.@NonNull HandlerEvent kind,
+				@Nullable RequestMetricSequence sequence) {
+			HandlerReservation slot = new HandlerReservation(kind, sequence, this.currentTransition.get());
+			synchronized (this.reservations) {
+				if (this.committed + this.incoming.size() >= MAXIMUM_PENDING_MCP_METRIC_EVENTS)
+					return;
+				this.incoming.addLast(slot);
+				this.hasIncoming = true;
+			}
+		}
+
+		// Either a drainer or the next ordinary producer can complete a batch.
+		// Claim the ordinary producer's place before allowing more reservations.
+		private void publishWhileLocked(boolean appending) {
+			if (!appending && !this.hasIncoming)
+				return;
+			ArrayDeque<HandlerReservation> batch;
+			synchronized (this.reservations) {
+				batch = this.incoming;
+				int used = this.pendingEvents.size() + batch.size();
+				this.committed = appending && used < MAXIMUM_PENDING_MCP_METRIC_EVENTS ? used + 1 : used;
+				if (batch.isEmpty())
+					return;
+				this.incoming = this.spare;
+				this.spare = batch;
+				this.hasIncoming = false;
+			}
+			HandlerReservation slot;
+			while ((slot = batch.pollFirst()) != null) {
+				McpMetricEventDeliveryEntry entry = new McpMetricEventDeliveryEntry(
+						slot.kind().event(), slot.sequence());
+				this.pendingEvents.add(entry);
+				MetricTransition transition = slot.transition();
+				if (transition != null && transition.openScopes != 0)
+					this.deferredEvents.put(entry, transition);
+			}
+		}
+
 		@NonNull
 		private final Object lock;
 		@NonNull
@@ -4343,7 +4401,7 @@ final class DefaultMcpServer implements McpServer {
 			}
 			MetricTransition ownedTransition = transition;
 			AtomicBoolean closed = new AtomicBoolean();
-			return () -> {
+			return (McpApplicationExecutionObserver.SelfSignalingMetricDeferral) () -> {
 				if (!closed.compareAndSet(false, true))
 					return;
 				synchronized (this.lock) {
@@ -4352,7 +4410,7 @@ final class DefaultMcpServer implements McpServer {
 						return;
 					if (sameInstance(this.currentTransition.get(), ownedTransition))
 						this.currentTransition.remove();
-					if (!this.pendingEvents.isEmpty())
+					if (this.hasIncoming || !this.pendingEvents.isEmpty())
 						this.asynchronousDrainRequired = true;
 				}
 				// Release may be on a different thread (transport failure cleanup).
@@ -4412,6 +4470,7 @@ final class DefaultMcpServer implements McpServer {
 			McpMetricEventDeliveryEntry entry =
 					new McpMetricEventDeliveryEntry(event, sequence);
 			synchronized (this.lock) {
+				publishWhileLocked(true);
 				if (this.pendingEvents.size() >= MAXIMUM_PENDING_MCP_METRIC_EVENTS) {
 					if (!(event instanceof McpMetricsEvent.ServerStarted)
 							&& !(event instanceof McpMetricsEvent.ServerStopped))
@@ -4463,6 +4522,7 @@ final class DefaultMcpServer implements McpServer {
 				while (iterator.hasNext()) {
 					if (iterator.next() == requiredEntry) {
 						iterator.remove();
+						this.committed--;
 						this.deferredEvents.remove(requiredEntry);
 						return;
 					}
@@ -4495,7 +4555,7 @@ final class DefaultMcpServer implements McpServer {
 						this.asynchronousDrainRequired = false;
 					} else if (this.asynchronousDrainRequired)
 						return;
-					if (this.pendingEvents.isEmpty())
+					if (!this.hasIncoming && this.pendingEvents.isEmpty())
 						return;
 					this.delivering = true;
 					this.deliveryThread = currentThread;
@@ -4505,6 +4565,7 @@ final class DefaultMcpServer implements McpServer {
 				while (true) {
 					McpMetricEventDeliveryEntry entry;
 					synchronized (this.lock) {
+						publishWhileLocked(false);
 						if (this.deferralDepth != 0
 								|| (!asynchronous
 								&& this.asynchronousDrainRequired)
@@ -4559,6 +4620,7 @@ final class DefaultMcpServer implements McpServer {
 						&& withheldSequences.contains(entry.sequence()))
 					continue;
 				iterator.remove();
+				this.committed--;
 				this.deferredEvents.remove(entry);
 				return entry;
 			}
@@ -4576,7 +4638,7 @@ final class DefaultMcpServer implements McpServer {
 			boolean signal;
 			synchronized (this.lock) {
 				signal = this.deferralDepth == 0 && !this.delivering
-						&& this.asynchronousDrainRequired && !this.pendingEvents.isEmpty();
+						&& this.asynchronousDrainRequired && (this.hasIncoming || !this.pendingEvents.isEmpty());
 			}
 			if (signal)
 				DefaultMcpServer.this.runtimeBridge.scheduleTransportMetricsDrain();

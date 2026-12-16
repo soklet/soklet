@@ -364,31 +364,36 @@ final class DefaultMetricsCollector implements MetricsCollector {
 		if (serverType != ServerType.HTTP)
 			return;
 
-		startHttpRequestHandling(request, routeFor(resourceMethod));
+		startHttpRequestHandling(request, routeFor(resourceMethod), true);
 	}
 
 	// The MCP runtime supplies a selected configured endpoint, never a raw request target.
 	void didStartMcpHttpRequestHandling(@NonNull Request request, @NonNull String endpointPath) {
 		requireNonNull(request);
+		// MCP always finishes with the original request, often on a different worker.
+		// Neither worker should install or clear the HTTP interceptor fallback.
 		startHttpRequestHandling(request, new RouteContext(RouteType.MATCHED,
-				ResourcePathDeclaration.fromPath(requireNonNull(endpointPath))));
+				ResourcePathDeclaration.fromPath(requireNonNull(endpointPath))), false);
 	}
 
-	private void startHttpRequestHandling(@NonNull Request request, @NonNull RouteContext routeContext) {
+	private void startHttpRequestHandling(@NonNull Request request, @NonNull RouteContext routeContext,
+			boolean useThreadFallback) {
 		HttpMethod method = request.getHttpMethod();
 
 		RequestState state = new RequestState(new IdentityKey<>(request), request.getId(), System.nanoTime(), method,
-				routeContext.getRouteType(), routeContext.getRoute());
+				routeContext.getRouteType(), routeContext.getRoute(), useThreadFallback);
 		RequestState existingState = this.requestsInFlightByIdentity
 				.putIfAbsent(state.getIdentityKey(), state);
 		if (existingState != null) {
-			this.requestStateByThread.set(existingState);
+			if (useThreadFallback && existingState.useThreadFallback)
+				this.requestStateByThread.set(existingState);
 			return;
 		}
 		registerRequestStateById(state);
 
 		this.activeRequests.increment();
-		this.requestStateByThread.set(state);
+		if (useThreadFallback)
+			this.requestStateByThread.set(state);
 
 		long requestBodyBytes = request.getBody()
 				.map(body -> (long) body.length)
@@ -460,7 +465,8 @@ final class DefaultMetricsCollector implements MetricsCollector {
 			terminal = state.pendingStreamTerminal;
 			state.pendingStreamTerminal = null;
 			if (marshaledResponse.isStreaming() && state.responseStreamHandle != null && terminal == null) {
-				this.requestStateByThread.remove();
+				if (state.useThreadFallback)
+					this.requestStateByThread.remove();
 				return;
 			}
 			state = removeRequestState(request);
@@ -2347,6 +2353,7 @@ final class DefaultMetricsCollector implements MetricsCollector {
 		private final @NonNull Integer registrationHash;
 		// Guarded by the ID bucket. Ambiguity lasts until this registration retires.
 		private boolean ambiguousId;
+		private final boolean useThreadFallback;
 		private final long startedAtNanos;
 		@NonNull
 		private final HttpMethod method;
@@ -2369,10 +2376,12 @@ final class DefaultMetricsCollector implements MetricsCollector {
 												 long startedAtNanos,
 												 @NonNull HttpMethod method,
 												 @NonNull RouteType routeType,
-												 @Nullable ResourcePathDeclaration route) {
+												 @Nullable ResourcePathDeclaration route,
+												 boolean useThreadFallback) {
 			this.identityKey = requireNonNull(identityKey);
 			this.requestId = requireNonNull(requestId);
 			this.registrationHash = requestId.hashCode();
+			this.useThreadFallback = useThreadFallback;
 			this.startedAtNanos = startedAtNanos;
 			this.method = requireNonNull(method);
 			this.routeType = requireNonNull(routeType);
@@ -2642,11 +2651,12 @@ final class DefaultMetricsCollector implements MetricsCollector {
 			return null;
 		}
 
+		if (state.useThreadFallback)
+			this.requestStateByThread.remove();
+
 		synchronized (state) {
-			if (!state.markFinished()) {
-				this.requestStateByThread.remove();
+			if (!state.markFinished())
 				return null;
-			}
 
 			this.requestsInFlightByIdentity.remove(state.getIdentityKey(), state);
 			for (IdentityKey<Request> identityKey : state.getAdditionalIdentityKeys())
@@ -2655,7 +2665,6 @@ final class DefaultMetricsCollector implements MetricsCollector {
 			unregisterRequestStateById(state);
 		}
 
-		this.requestStateByThread.remove();
 		return state;
 	}
 

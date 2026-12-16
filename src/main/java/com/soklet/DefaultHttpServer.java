@@ -599,13 +599,7 @@ final class DefaultHttpServer implements HttpServer {
 							return;
 
 						handlerSubmission.expire();
-						// Retirement takes the same monitor, so a pooled worker cannot start
-						// another request while this request's interrupt is still in flight.
-						synchronized (handlerSubmission) {
-							Thread handlerThread = handlerThreadRef.getAndSet(null);
-							if (handlerThread != null)
-								handlerThread.interrupt();
-						}
+						handlerSubmission.interruptHandler(requestHandlerTimeoutSchedulerReference, handlerThreadRef);
 
 						try {
 							microHttpCallback.accept(timeoutResponse);
@@ -1005,7 +999,8 @@ final class DefaultHttpServer implements HttpServer {
 						new NonvirtualThreadFactory("streaming-timeout"));
 				streamingTimeoutExecutor.setRemoveOnCancelPolicy(true);
 				this.streamingTimeoutExecutorService = streamingTimeoutExecutor;
-				this.requestHandlerTimeoutScheduler = new TimeoutScheduler(new NonvirtualThreadFactory("request-handler-timeout"));
+				this.requestHandlerTimeoutScheduler = new TimeoutScheduler(new NonvirtualThreadFactory("request-handler-timeout"),
+						getRequestHandlerConcurrency(), getLifecycleAdapter()::runCallback);
 				EventLoop eventLoop = new EventLoop(options, logger, handler, connectionListener);
 				eventLoop.useCoordinatorOwnedUnexpectedTermination();
 				this.eventLoop = eventLoop;

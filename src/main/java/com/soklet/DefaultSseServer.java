@@ -1063,7 +1063,7 @@ final class DefaultSseServer implements SseServer {
 				Thread thread = HelperThreads.platform(runnable, "sse-request-handler-timeout");
 				thread.setDaemon(true);
 				return thread;
-			});
+			}, getRequestHandlerConcurrency(), getLifecycleAdapter()::runCallback);
 			this.requestReaderExecutorService = getRequestReaderExecutorServiceSupplier().get();
 			this.connectionExecutorService = getConnectionExecutorServiceSupplier().get();
 			synchronized (this.handshakeTimeoutDeliveryMonitor) {
@@ -1710,13 +1710,9 @@ final class DefaultSseServer implements SseServer {
 		if (handshakeContext.handlerSubmission.expire())
 			finishHandshakeWork(clientSocketChannel, handshakeContext);
 
-		// Retirement takes the same monitor, so a pooled worker cannot start
-		// another handshake while this handshake's interrupt is still in flight.
-		synchronized (handshakeContext.handlerSubmission) {
-			Thread handlerThread = handshakeContext.handlerThreadRef.getAndSet(null);
-			if (handlerThread != null)
-				handlerThread.interrupt();
-		}
+		TimeoutScheduler scheduler = this.requestHandlerTimeoutScheduler;
+		if (scheduler != null)
+			handshakeContext.handlerSubmission.interruptHandler(scheduler, handshakeContext.handlerThreadRef);
 
 		Request request = handshakeContext.requestRef.get();
 		ResourceMethod resourceMethod = handshakeContext.resourceMethodRef.get();

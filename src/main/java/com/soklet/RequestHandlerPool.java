@@ -29,6 +29,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Built-in bounded HTTP and SSE handler pool. Custom executors retain control of their queues. */
 @ThreadSafe
@@ -67,7 +68,7 @@ final class RequestHandlerPool extends ThreadPoolExecutor {
 		}
 	}
 
-	/** One deadline and one submission. No executor call or application work runs under this monitor. */
+	/** One deadline and one submission. Worker retirement and interrupt delivery share this monitor. */
 	@ThreadSafe
 	static final class Submission {
 		private boolean expired;
@@ -102,6 +103,20 @@ final class RequestHandlerPool extends ThreadPoolExecutor {
 			}
 			builtIn.discard(future);
 			return false;
+		}
+
+		// Called after expire() has synchronized with worker publication. Recheck
+		// under the retirement fence on the helper itself. A pooled worker may
+		// have finished this request before the helper ran.
+		void interruptHandler(@NonNull TimeoutScheduler scheduler, @NonNull AtomicReference<@Nullable Thread> worker) {
+			if (worker.get() == null) return;
+			scheduler.dispatchInterrupt(() -> {
+				synchronized (this) {
+					Thread target = worker.getAndSet(null);
+					if (target != null)
+						target.interrupt();
+				}
+			});
 		}
 
 		// True transfers cleanup for a published, unstarted handler to the timeout.

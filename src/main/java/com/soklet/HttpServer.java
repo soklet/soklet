@@ -366,9 +366,14 @@ public interface HttpServer extends ServerListener {
 		 * Sets the maximum duration of application request handling, including time
 		 * queued on the request-handler executor. Admitted requests keep their
 		 * original deadlines during graceful shutdown. Expiry claims a 503 response
-		 * and requests interruption of a running handler; it does not prove that
-		 * noncooperative application work has terminated. Passing
-		 * {@code null} restores the built-in timeout of 60 seconds.
+		 * and requests interruption of a running handler. Passing {@code null}
+		 * restores the built-in timeout of 60 seconds.
+		 * <p>
+		 * Interruption is best effort and independent of the timeout response.
+		 * The server limits simultaneous interrupt deliveries to the configured
+		 * {@link #requestHandlerConcurrency(Integer) request-handler concurrency},
+		 * even with a custom executor. If all delivery workers are busy, the handler
+		 * may continue without receiving an interrupt.
 		 *
 		 * @param requestHandlerTimeout request-handler timeout, or {@code null} for
 		 * the default

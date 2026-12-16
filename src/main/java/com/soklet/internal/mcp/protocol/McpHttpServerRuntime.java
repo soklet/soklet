@@ -4683,6 +4683,7 @@ final class McpHttpServerRuntime implements AutoCloseable {
 		}
 		for (RequestControl control : controls) {
 			try {
+				control.application.observeRequestDeadline(nowNanos, control.deadlineNanos);
 				control.onTimer(nowNanos);
 				control.releaseLegacyPhysicalIfComplete();
 			} catch (Throwable throwable) {
@@ -15121,7 +15122,7 @@ final class McpHttpServerRuntime implements AutoCloseable {
 					submission = application.reserveProtocolOperationIfRunning(() -> {
 						protocolTask = task;
 						requestControls.put(request, this);
-						application.signalDeadlineTimer();
+						application.requestDeadlineAdded(deadlineNanos);
 						McpApplicationExecutionObserver.PendingMetricRecord
 								acceptedRecord = McpHttpServerRuntime.this
 										.applicationExecutionObserver.recordRequestAccepted();
@@ -16381,10 +16382,18 @@ final class McpHttpServerRuntime implements AutoCloseable {
 					return;
 				this.closed = true;
 			}
+			boolean released = false;
 			try {
 				this.metricDeferral.close();
+				released = true;
 			} finally {
-				transportMetricDrainScheduler.schedule();
+				// Successful transport operations discard their provisional failure.
+				// The built-in outermost close already signals any remaining work.
+				if (!released || !this.discarded
+						|| transportMetricDrainScheduler.submissionUnconfirmed
+						|| !(this.metricDeferral
+						instanceof McpApplicationExecutionObserver.SelfSignalingMetricDeferral))
+					transportMetricDrainScheduler.schedule();
 			}
 		}
 	}
@@ -16401,6 +16410,9 @@ final class McpHttpServerRuntime implements AutoCloseable {
 		private long requestedGeneration;
 		private long completedGeneration;
 		private boolean workerScheduled;
+		// Keep redundant signals until a worker actually takes ownership.
+		// On rejection the next close can then retry, even with no new metrics.
+		private volatile boolean submissionUnconfirmed;
 
 		TransportMetricDrainScheduler(
 				@NonNull McpApplicationExecutionObserver observer) {
@@ -16438,6 +16450,7 @@ final class McpHttpServerRuntime implements AutoCloseable {
 					this.requestedGeneration++;
 				if (this.workerScheduled)
 					return;
+				this.submissionUnconfirmed = true;
 				this.workerScheduled = true;
 				attemptedGeneration = this.requestedGeneration;
 			}
@@ -16464,6 +16477,7 @@ final class McpHttpServerRuntime implements AutoCloseable {
 		}
 
 		private void drain() {
+			this.submissionUnconfirmed = false;
 			while (true) {
 				long targetGeneration;
 				synchronized (this.lock) {

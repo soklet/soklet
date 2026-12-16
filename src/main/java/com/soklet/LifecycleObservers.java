@@ -92,19 +92,33 @@ final class LifecycleObservers {
 		void invoke(@NonNull LifecycleObserver observer) throws Throwable;
 	}
 
-	/** Runs every configured observer in order and retains the first failure with later failures suppressed. */
+	/**
+	 * Runs every observer in order. A single failure is rethrown unchanged, even if repeated.
+	 * For distinct failures, a fresh exception carries the first as its cause and the others
+	 * as suppressed exceptions in notification order.
+	 */
 	static void notifyEach(@NonNull List<@NonNull LifecycleObserver> lifecycleObservers,
 			@NonNull Notification notification) throws Throwable {
-		Throwable firstThrowable = null;
+		Throwable firstFailure = null;
+		IllegalStateException multipleFailures = null;
 		for (LifecycleObserver observer : lifecycleObservers) {
 			try {
 				notification.invoke(observer);
 			} catch (Throwable failure) {
-				firstThrowable = collectThrowable(firstThrowable, failure);
+				if (firstFailure == null) {
+					firstFailure = failure;
+				} else if (!sameInstance(firstFailure, failure)) {
+					// Observers can reuse the same throwable across requests.
+					if (multipleFailures == null)
+						multipleFailures = new IllegalStateException("Multiple lifecycle observers failed.", firstFailure);
+					multipleFailures.addSuppressed(failure);
+				}
 			}
 		}
-		if (firstThrowable != null)
-			throw firstThrowable;
+		if (multipleFailures != null)
+			throw multipleFailures;
+		if (firstFailure != null)
+			throw firstFailure;
 	}
 
 	@NonNull
@@ -120,19 +134,5 @@ final class LifecycleObservers {
 			case "toString" -> LifecycleObserver.class.getSimpleName() + "[aggregate=true]";
 			default -> throw new UnsupportedOperationException(method.toString());
 		};
-	}
-
-	@NonNull
-	private static Throwable collectThrowable(@Nullable Throwable firstThrowable,
-																						@Nullable Throwable throwable) {
-		if (throwable == null)
-			throwable = new NullPointerException("Lifecycle observer invocation failed without an underlying cause");
-
-		if (firstThrowable == null)
-			return throwable;
-
-		if (!sameInstance(firstThrowable, throwable))
-			firstThrowable.addSuppressed(throwable);
-		return firstThrowable;
 	}
 }

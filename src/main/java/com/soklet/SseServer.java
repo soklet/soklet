@@ -409,8 +409,14 @@ public interface SseServer extends ServerListener {
 		 * lifecycle observation and unparsed-request marshaling. Queue wait is not
 		 * refunded. Queue or parsed application expiry produces a {@code 503}; expiry
 		 * during rejection handling uses the original rejection's bodyless fallback.
-		 * Cancellation cooperatively interrupts a running application worker.
+		 * Cancellation requests interruption of a running application worker.
 		 * Passing {@code null} restores the built-in timeout of 60 seconds.
+		 * <p>
+		 * Interruption is best effort and independent of the timeout response.
+		 * The server limits simultaneous interrupt deliveries to the configured
+		 * {@link #requestHandlerConcurrency(Integer) request-handler concurrency},
+		 * even with a custom executor. If all delivery workers are busy, the handler
+		 * may continue without receiving an interrupt.
 		 *
 		 * @param requestHandlerTimeout request-handler timeout, or {@code null} for
 		 * the default

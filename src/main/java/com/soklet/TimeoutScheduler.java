@@ -16,6 +16,7 @@
 
 package com.soklet;
 
+import com.soklet.internal.HelperThreads;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
@@ -23,11 +24,14 @@ import javax.annotation.concurrent.ThreadSafe;
 import java.time.Duration;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 import static java.util.Objects.requireNonNull;
 
@@ -46,6 +50,8 @@ final class TimeoutScheduler {
 	private final @NonNull ConcurrentLinkedQueue<@NonNull ScheduledTask> pendingTasks;
 	private final @NonNull AtomicBoolean shutdown;
 	private final @NonNull Thread workerThread;
+	private final @NonNull ThreadPoolExecutor interruptExecutor;
+	private final @NonNull Consumer<@NonNull Runnable> callbackExecution;
 	private volatile long currentTick;
 	@Nullable
 	private volatile Throwable terminalFailure;
@@ -57,6 +63,16 @@ final class TimeoutScheduler {
 	TimeoutScheduler(@NonNull ThreadFactory threadFactory,
 									 @NonNull Duration tickDuration,
 									 int ticksPerWheel) {
+		this(threadFactory, tickDuration, ticksPerWheel, 1, Runnable::run);
+	}
+
+	TimeoutScheduler(@NonNull ThreadFactory threadFactory, int handlerConcurrency,
+			@NonNull Consumer<@NonNull Runnable> callbackExecution) {
+		this(threadFactory, DEFAULT_TICK_DURATION, DEFAULT_TICKS_PER_WHEEL, handlerConcurrency, callbackExecution);
+	}
+
+	private TimeoutScheduler(@NonNull ThreadFactory threadFactory, @NonNull Duration tickDuration,
+			int ticksPerWheel, int handlerConcurrency, @NonNull Consumer<@NonNull Runnable> callbackExecution) {
 		requireNonNull(threadFactory);
 		requireNonNull(tickDuration);
 
@@ -76,7 +92,32 @@ final class TimeoutScheduler {
 		this.shutdown = new AtomicBoolean(false);
 		this.startedAtNanos = System.nanoTime();
 		this.workerThread = threadFactory.newThread(this::run);
+		this.callbackExecution = requireNonNull(callbackExecution);
+		// Interrupt can run application code (including channel close hooks). Never
+		// run it on the timer or queue stale interruptions behind a blocked one.
+		// Platform helpers also avoid pinning virtual-thread carriers on JDK 21.
+		this.interruptExecutor = new ThreadPoolExecutor(0, handlerConcurrency, 5L, TimeUnit.SECONDS,
+				new SynchronousQueue<>(), task -> {
+					Thread helper = HelperThreads.platform(task, this.workerThread.getName() + "-interrupt");
+					helper.setDaemon(true);
+					return helper;
+				}, new ThreadPoolExecutor.DiscardPolicy());
 		this.workerThread.start();
+	}
+
+	/** Best effort only. The elected response must proceed even when delivery cannot start. */
+	void dispatchInterrupt(@NonNull Runnable interrupt) {
+		try {
+			this.interruptExecutor.execute(() -> {
+				try {
+					this.callbackExecution.accept(interrupt);
+				} catch (Throwable ignored) {
+					// The target can reject interruption. Its own task still owns retirement.
+				}
+			});
+		} catch (Throwable ignored) {
+			// Thread creation failure must not block the elected response.
+		}
 	}
 
 	@NonNull
@@ -122,7 +163,7 @@ final class TimeoutScheduler {
 	}
 
 	boolean isTerminated() {
-		return !this.workerThread.isAlive();
+		return !this.workerThread.isAlive() && this.interruptExecutor.isTerminated();
 	}
 
 	void shutdown() {
@@ -156,7 +197,7 @@ final class TimeoutScheduler {
 				absoluteDeadlineNanos, System.nanoTime());
 
 		if (timeoutNanos <= 0L)
-			return !this.workerThread.isAlive();
+			return isTerminated();
 
 		long remainingNanos = timeoutNanos;
 
@@ -168,7 +209,8 @@ final class TimeoutScheduler {
 					absoluteDeadlineNanos, System.nanoTime());
 		}
 
-		return !this.workerThread.isAlive();
+		return !this.workerThread.isAlive() && (this.interruptExecutor.isTerminated()
+				|| this.interruptExecutor.awaitTermination(remainingNanos, TimeUnit.NANOSECONDS));
 	}
 
 	private void run() {
@@ -179,6 +221,8 @@ final class TimeoutScheduler {
 			// reject new deadlines instead of silently skipping timeout scheduling.
 			this.terminalFailure = failure;
 			throw failure;
+		} finally {
+			this.interruptExecutor.shutdown();
 		}
 	}
 

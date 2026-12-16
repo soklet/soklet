@@ -32,7 +32,7 @@ interface McpApplicationHandlerExecutorFactory {
 
 	@NonNull
 	static McpApplicationHandlerExecutorFactory production() {
-		return McpApplicationHandlerExecutors::newProductionExecutor;
+		return McpApplicationHandlerExecutors.BUILT_IN;
 	}
 }
 
@@ -41,6 +41,9 @@ interface McpApplicationHandlerExecutorFactory {
  */
 @ThreadSafe
 final class McpApplicationHandlerExecutors {
+	@NonNull
+	static final McpApplicationHandlerExecutorFactory BUILT_IN =
+			McpApplicationHandlerExecutors::newProductionExecutor;
 	@NonNull
 	private static final String THREAD_NAME_PREFIX = "soklet-mcp-handler-";
 

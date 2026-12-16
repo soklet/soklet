@@ -1633,6 +1633,62 @@ final class McpApplicationExecution {
 	private final AtomicReference<@Nullable StreamTerminationReason> stoppingReason;
 	@NonNull
 	private final Thread timerThread;
+	private volatile @Nullable TimerWindow timerWindow;
+
+	// One shared minimum per scan. All offsets are relative to the same
+	// nanoTime sample so absolute deadlines can wrap through Long.MAX_VALUE.
+	@ThreadSafe
+	private static final class TimerWindow {
+		private final long started;
+		@NonNull
+		private final AtomicLong delay;
+
+		private TimerWindow(long started, long interval) {
+			this.started = started;
+			this.delay = new AtomicLong(interval);
+		}
+
+		private boolean advance(long offset) {
+			long current = delay.get();
+			while (offset < current) {
+				if (delay.compareAndSet(current, offset))
+					return true;
+				current = delay.get();
+			}
+			return false;
+		}
+
+		private long remaining(long now) {
+			return delay.get() - (now - started);
+		}
+	}
+
+	// Called after insertion. Either the next scan sees this request or
+	// we shorten its published window. Never move the wake time later.
+	void requestDeadlineAdded(long deadlineNanos) {
+		TimerWindow window = timerWindow;
+		if (window == null)
+			return;
+		long offset = deadlineNanos - window.started;
+		if (offset <= 0L) {
+			// A newly added, extremely distant deadline can be more than
+			// Long.MAX_VALUE nanoseconds past the start of the current scan.
+			if (deadlineNanos - clock.nanoTime() > 0L)
+				return;
+			offset = 0L;
+		}
+		if (window.advance(offset))
+			signalDeadlineTimer();
+	}
+
+	// Expired requests can stay physically owned after timeout. Process
+	// those normally, but never schedule another immediate scan for them.
+	void observeRequestDeadline(long now, long deadlineNanos) {
+		TimerWindow window = timerWindow;
+		long offset = deadlineNanos - now;
+		if (window != null && window.started == now && offset > 0L)
+			window.advance(offset);
+	}
 
 	McpApplicationExecution(
 			@NonNull McpApplicationExecutionConfiguration configuration,
@@ -1797,7 +1853,8 @@ final class McpApplicationExecution {
 		// headroom without creating an unbounded replacement-worker path.
 		this.dispatcher = new McpApplicationHandlerDispatcher(
 				configuration.handlerConcurrency(), configuration.handlerQueueCapacity(),
-				handlerExecutor, observer, this::signalDeadlineTimer);
+				handlerExecutor, observer, this::signalDrainIfQuiescing,
+				sameInstance(executorFactory, McpApplicationHandlerExecutorFactory.production()));
 		int sessionOwnerConcurrency = Math.min(MAXIMUM_SESSION_OWNER_POLICY_CONCURRENCY,
 				configuration.handlerConcurrency());
 		// Session authorization must remain available while every tool-handler slot
@@ -1809,18 +1866,18 @@ final class McpApplicationExecution {
 			ownerExecutor = McpApplicationHandlerExecutorFactory.production().create(sessionOwnerConcurrency);
 			this.sessionOwnerPolicyDispatcher = new McpApplicationHandlerDispatcher(
 					sessionOwnerConcurrency, configuration.handlerQueueCapacity(), ownerExecutor,
-					McpApplicationExecutionObserver.disabledInstance(), this::signalDeadlineTimer);
+					McpApplicationExecutionObserver.disabledInstance(), this::signalDrainIfQuiescing);
 			this.sessionOwnerPolicyExecutor = ownerExecutor;
 			this.legacyHttpObservations = createdHttpObservations = new McpLegacyHttpObservationDispatcher(
 					sessionOwnerConcurrency, configuration.handlerQueueCapacity(),
-					maximumLegacyGetObservationReservations, this::signalDeadlineTimer);
+					maximumLegacyGetObservationReservations, this::signalDrainIfQuiescing);
 			// Protocol workers must still be able to observe a correlated handler
 			// capacity rejection while active and queued handlers retain their pairs.
 			int observationQueueCapacity = (int) Math.min(Integer.MAX_VALUE,
 					(long) configuration.handlerQueueCapacity() + protocolObservationHeadroom);
 			this.semanticRequestObservations = new McpLegacyHttpObservationDispatcher(
 					configuration.handlerConcurrency(), observationQueueCapacity,
-					maximumSemanticSubscriptionObservationReservations, this::signalDeadlineTimer,
+					maximumSemanticSubscriptionObservationReservations, this::signalDrainIfQuiescing,
 					"soklet-mcp-observer-");
 		} catch (RuntimeException | Error failure) {
 			if (createdHttpObservations != null) createdHttpObservations.stop(true);
@@ -2107,6 +2164,7 @@ final class McpApplicationExecution {
 		exchange.bindTicket(ticket);
 		requestsByIdentity.put(transportRequest, exchange);
 		retainedExchanges.put(exchangeId, exchange);
+		requestDeadlineAdded(deadlineNanos);
 		if (clock.nanoTime() - deadlineNanos >= 0L) {
 			exchange.onDeadline();
 			return;
@@ -2116,7 +2174,6 @@ final class McpApplicationExecution {
 		switch (admission) {
 			case DISPATCHED, QUEUED -> {
 				admittedRequests.incrementAndGet();
-				signalDeadlineTimer();
 			}
 			case REJECTED -> {
 				capacityRejections.incrementAndGet();
@@ -2189,11 +2246,15 @@ final class McpApplicationExecution {
 	}
 
 	void runTimerCycle() {
-		long now = clock.nanoTime();
+		runTimerCycle(clock.nanoTime());
+	}
+
+	private void runTimerCycle(long now) {
 		if (protocolDeadlineCycle != null)
 			protocolDeadlineCycle.run(now);
 		for (Exchange exchange : retainedExchanges.values()) {
 			try {
+				observeRequestDeadline(now, exchange.deadlineNanos);
 				exchange.onTimer(now);
 			} catch (Throwable throwable) {
 				exchange.cancel(StreamTerminationReason.INTERNAL_ERROR, throwable);
@@ -2853,6 +2914,16 @@ final class McpApplicationExecution {
 	}
 
 	private void runTimerLoop() {
+		// Only the system clock advances in step with parkNanos. Injected
+		// clocks may be stationary or advanced explicitly between cycles.
+		if (!sameInstance(clock, McpApplicationClock.SYSTEM)) {
+			runPeriodicTimerLoop();
+			return;
+		}
+		runScheduledTimerLoop();
+	}
+
+	private void runPeriodicTimerLoop() {
 		while (!stopped.get()) {
 			try {
 				runTimerCycle();
@@ -2864,6 +2935,36 @@ final class McpApplicationExecution {
 			if (!stopped.get())
 				LockSupport.parkNanos(configuration.timerResolution().toNanos());
 		}
+	}
+
+	private void runScheduledTimerLoop() {
+		long interval = configuration.timerResolution().toNanos();
+		while (!stopped.get()) {
+			long sleep = interval;
+			try {
+				// Publish before either collection is scanned. An admission
+				// racing with the scan may shorten the same window.
+				TimerWindow window = new TimerWindow(clock.nanoTime(), interval);
+				timerWindow = window;
+				try {
+					runTimerCycle(window.started);
+				} finally {
+					finishGracefulDrainIfComplete();
+				}
+				sleep = window.remaining(clock.nanoTime());
+			} catch (Throwable ignored) {
+				// One cycle failure must not permanently disable request deadlines.
+			}
+			if (!stopped.get() && sleep > 0L)
+				LockSupport.parkNanos(sleep);
+		}
+	}
+
+	// A freed execution slot is relevant to graceful drain. The periodic
+	// maintenance tick remains responsible for stream and legacy work.
+	private void signalDrainIfQuiescing() {
+		if (quiescing.get())
+			signalDeadlineTimer();
 	}
 
 	void signalDeadlineTimer() {

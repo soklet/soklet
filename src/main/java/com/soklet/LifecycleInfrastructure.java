@@ -43,6 +43,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 import static com.soklet.internal.ObjectIdentity.sameInstance;
@@ -1087,6 +1088,11 @@ final class TrackedLifecycleCallRunner {
 
 /** Descriptor-neutral coordinator implementing the shared grace/force protocol. */
 final class InternalLifecycleCoordinator {
+	@FunctionalInterface
+	interface PhaseWaiter {
+		void await(long absoluteDeadlineNanos, @NonNull BooleanSupplier complete) throws InterruptedException;
+	}
+
 	interface Participant {
 		@NonNull
 		InternalLifecycleComponentType kind();
@@ -1115,12 +1121,18 @@ final class InternalLifecycleCoordinator {
 	@NonNull
 	private final NanoClock clock;
 	@NonNull
-	private final DeadlineWaiter waiter;
+	private final PhaseWaiter waiter;
 	@NonNull
 	private final TrackedLifecycleCallRunner callRunner;
 
 	InternalLifecycleCoordinator(@NonNull NanoClock clock,
 			@NonNull DeadlineWaiter waiter,
+			@NonNull TrackedLifecycleCallRunner callRunner) {
+		this(clock, waiter::await, callRunner);
+	}
+
+	InternalLifecycleCoordinator(@NonNull NanoClock clock,
+			@NonNull PhaseWaiter waiter,
 			@NonNull TrackedLifecycleCallRunner callRunner) {
 		this.clock = requireNonNull(clock);
 		this.waiter = requireNonNull(waiter);

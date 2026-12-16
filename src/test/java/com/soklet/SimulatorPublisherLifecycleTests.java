@@ -27,6 +27,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
@@ -70,6 +71,43 @@ public class SimulatorPublisherLifecycleTests {
 				}
 			});
 		} finally {
+			fixture.cleanUp();
+		}
+	}
+
+	@Test
+	public void interrupt_during_graceful_teardown_still_cancels_an_idle_publisher() throws Exception {
+		Fixture fixture = new Fixture(false, null);
+		NanoClock clock = NanoClock.system();
+		AtomicBoolean interruptNextWait = new AtomicBoolean();
+		DeadlineWaiter waiter = new DeadlineWaiter(clock, (monitor, remaining) -> {
+			// Interrupt inside the first grace wait, after teardown saved the caller's status.
+			if (interruptNextWait.getAndSet(false))
+				Thread.currentThread().interrupt();
+			TimeUnit.NANOSECONDS.timedWait(monitor, remaining);
+		});
+		try {
+			InternalShutdownResult result = SokletSimulator.run(config(fixture, Duration.ofSeconds(3)), simulator -> {
+				fixture.install(simulator, Duration.ofSeconds(5));
+				fixture.start(simulator);
+				await(fixture.subscribed);
+				fixture.deliverLateSubscription();
+				fixture.joinPublisher();
+				Assertions.assertNull(fixture.publisherFailure.get());
+				Assertions.assertEquals(1, fixture.requests.get());
+				interruptNextWait.set(true);
+			}, clock, waiter, new LifecycleWorkers());
+
+			Assertions.assertTrue(Thread.interrupted(), "Teardown must restore the caller's interrupt");
+			Assertions.assertEquals(InternalLifecycleComponentShutdownDisposition.FORCED_TERMINATION,
+					result.participantResult(InternalLifecycleComponentType.HTTP).orElseThrow().disposition());
+			fixture.joinProducer();
+			Assertions.assertInstanceOf(IllegalStateException.class, fixture.requestFailure.get());
+			Assertions.assertEquals(StreamTerminationReason.SERVER_STOPPING, fixture.termination.get().getReason());
+			Assertions.assertEquals(1, fixture.cancels.get());
+			Assertions.assertEquals(0, fixture.coordinator.snapshot().reservations());
+		} finally {
+			Thread.interrupted();
 			fixture.cleanUp();
 		}
 	}
@@ -178,9 +216,13 @@ public class SimulatorPublisherLifecycleTests {
 	}
 
 	private static SimulatorConfig config(Fixture fixture) {
+		return config(fixture, Duration.ofMillis(100));
+	}
+
+	private static SimulatorConfig config(Fixture fixture, Duration forcedTimeout) {
 		return SimulatorConfig.builder().httpServer()
 				.lifecyclePolicy(LifecyclePolicy.builder().gracefulShutdownTimeout(Duration.ofMillis(100))
-						.forcedShutdownTimeout(Duration.ofMillis(100)).build())
+						.forcedShutdownTimeout(forcedTimeout).build())
 				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(Fixture.class)))
 				.instanceProvider(new InstanceProvider() {
 					@Override public <T> T provide(Class<T> type) {

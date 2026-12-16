@@ -27,6 +27,8 @@ import java.util.ArrayList;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -41,6 +43,74 @@ class McpLegacySessionHttpRouteMetricsTests {
 
 	@AfterEach
 	void endRequestBudget() { McpLegacySessionTransportPublicRuntimeTests.RawClient.endRequestBudget(); }
+
+	@Test
+	void finishingOnTheDispatcherDoesNotRetainRequestsOnTheProtocolWorker() throws Exception {
+		DefaultMetricsCollector collector = DefaultMetricsCollector.defaultInstance();
+		// Inspect the starting worker directly. Both indexes and the gauge can be empty
+		// while its thread-local still retains the request, even after a full GC.
+		var field = DefaultMetricsCollector.class.getDeclaredField("requestStateByThread");
+		field.setAccessible(true);
+		ThreadLocal<?> local = (ThreadLocal<?>) field.get(collector);
+		try (var dispatcher = Executors.newSingleThreadExecutor()) {
+			for (HttpMethod method : List.of(HttpMethod.GET, HttpMethod.DELETE)) {
+				Request request = Request.fromPath(method, "/mcp");
+				collector.didStartMcpHttpRequestHandling(request, "/mcp");
+				dispatcher.submit(() -> collector.didFinishRequestHandling(ServerType.HTTP, request, null,
+						MarshaledResponse.fromStatusCode(200), Duration.ZERO, List.of())).get(5, TimeUnit.SECONDS);
+				assertEquals(0, collector.getActiveRequests());
+				assertEquals(0, collector.getRequestsInFlightByIdentityCount());
+				assertEquals(0, collector.getRequestsInFlightByIdCount());
+				assertCompletedPoint(collector, method, "/mcp", "2xx", 1L);
+				assertNull(local.get(), "The protocol worker retained the completed " + method + " request");
+			}
+		} finally {
+			local.remove();
+		}
+	}
+
+	@Test
+	void mcpCallbacksPreserveOrdinaryHttpInterceptorFallbacksOnBothWorkers() throws Exception {
+		DefaultMetricsCollector collector = DefaultMetricsCollector.defaultInstance();
+		Request first = Request.fromPath(HttpMethod.POST, "/first");
+		Request second = Request.fromPath(HttpMethod.POST, "/second");
+		Request control = Request.fromPath(HttpMethod.DELETE, "/mcp");
+		MarshaledResponse response = MarshaledResponse.fromStatusCode(204);
+		collector.didStartRequestHandling(ServerType.HTTP, first, null);
+		collector.didStartMcpHttpRequestHandling(control, "/mcp");
+		try (var dispatcher = Executors.newSingleThreadExecutor()) {
+			dispatcher.submit(() -> {
+				collector.didStartRequestHandling(ServerType.HTTP, second, null);
+				collector.didFinishRequestHandling(ServerType.HTTP, control, null, response, Duration.ZERO, List.of());
+				collector.didFinishRequestHandling(ServerType.HTTP, second.copy().id("changed-second").finish(),
+						null, response, Duration.ZERO, List.of());
+			}).get(5, TimeUnit.SECONDS);
+		}
+		collector.didFinishRequestHandling(ServerType.HTTP, first.copy().id("changed-first").finish(),
+				null, response, Duration.ZERO, List.of());
+		assertEquals(0, collector.getActiveRequests());
+		assertCompletedPoint(collector, HttpMethod.DELETE, "/mcp", "2xx", 1L);
+		var key = new MetricsCollector.HttpServerRouteStatusKey(HttpMethod.POST,
+				MetricsCollector.RouteType.UNMATCHED, null, "2xx");
+		assertEquals(2, collector.snapshot().orElseThrow().getHttpRequestDurations().get(key).getCount());
+	}
+
+	@Test
+	void sameThreadMcpCallbacksDoNotDisplaceAnOrdinaryHttpObservation() {
+		DefaultMetricsCollector collector = DefaultMetricsCollector.defaultInstance();
+		Request ordinary = Request.fromPath(HttpMethod.POST, "/ordinary");
+		Request control = Request.fromPath(HttpMethod.GET, "/mcp");
+		MarshaledResponse response = MarshaledResponse.fromStatusCode(200);
+		collector.didStartRequestHandling(ServerType.HTTP, ordinary, null);
+		collector.didStartMcpHttpRequestHandling(control, "/mcp");
+		collector.didStartMcpHttpRequestHandling(control, "/mcp");
+		assertEquals(2, collector.getActiveRequests());
+		collector.didFinishRequestHandling(ServerType.HTTP, control, null, response, Duration.ZERO, List.of());
+		collector.didFinishRequestHandling(ServerType.HTTP, ordinary.copy().id("changed").finish(),
+				null, response, Duration.ZERO, List.of());
+		assertEquals(0, collector.getActiveRequests());
+		assertCompletedPoint(collector, HttpMethod.GET, "/mcp", "2xx", 1L);
+	}
 
 	@Test
 	@Timeout(90)
