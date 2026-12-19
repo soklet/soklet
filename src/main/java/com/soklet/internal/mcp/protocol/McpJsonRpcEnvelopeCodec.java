@@ -73,6 +73,18 @@ final class McpJsonRpcEnvelopeCodec {
 	}
 
 	byte @NonNull [] encode(@NonNull McpJsonRpcMessage message) {
+		if (message instanceof McpJsonRpcMessage.ResultResponse response) {
+			var mirror = response.result().largeMirror();
+			if (mirror != null) {
+				byte[] bytes = mirror.tryEncode(response, jsonCodec);
+				if (bytes != null)
+					return bytes;
+			} else if (response.result().fieldBytes() > 0) {
+				int size = McpLargeMirror.envelopeBytes(response, jsonCodec, response.result().fieldBytes());
+				if (size > 0)
+					return jsonCodec.toUtf8Bytes(response.toJsonObject(), size);
+			}
+		}
 		return jsonCodec.toUtf8Bytes(requireNonNull(message).toJsonObject());
 	}
 
@@ -93,6 +105,8 @@ final class McpJsonRpcEnvelopeCodec {
 					Optional.empty(), Optional.empty());
 
 		Map<@NonNull String, @NonNull McpJsonValue> members = object.members();
+		// Reuse a valid ID. Only parse an invalid one again after checking the
+		// envelope, preserving diagnostic precedence and method correlation.
 		Optional<@NonNull McpJsonRpcId> readableId = readableId(members);
 		Optional<@NonNull String> readableMethod = readableMethod(members);
 		McpJsonValue versionValue = members.get("jsonrpc");
@@ -136,7 +150,7 @@ final class McpJsonRpcEnvelopeCodec {
 					method.value(), params, extensionFields);
 
 		return new McpJsonRpcEnvelope.Request(
-				parseId(members.get("id"), readableMethod),
+				readableId.orElseGet(() -> parseId(members.get("id"), readableMethod)),
 				method.value(), params, extensionFields);
 	}
 
@@ -152,7 +166,7 @@ final class McpJsonRpcEnvelopeCodec {
 					Optional.empty());
 
 		return new McpJsonRpcEnvelope.ResultResponse(
-				parseId(requireNonNull(members.get("id"))),
+				readableId.orElseGet(() -> parseId(requireNonNull(members.get("id")))),
 				requireNonNull(members.get("result")), extensionFields(members));
 	}
 
@@ -162,9 +176,9 @@ final class McpJsonRpcEnvelopeCodec {
 			@NonNull Optional<@NonNull McpJsonRpcId> readableId) {
 		rejectFields(members, readableId, Optional.empty(),
 				"error response", "method", "params", "result");
-		Optional<@NonNull McpJsonRpcId> id = members.containsKey("id")
+		Optional<@NonNull McpJsonRpcId> id = readableId.isEmpty() && members.containsKey("id")
 				? Optional.of(parseId(requireNonNull(members.get("id"))))
-				: Optional.empty();
+				: readableId;
 		return new McpJsonRpcEnvelope.ErrorResponse(
 				id, requireNonNull(members.get("error")), extensionFields(members));
 	}
@@ -215,7 +229,7 @@ final class McpJsonRpcEnvelopeCodec {
 				McpJsonObject.empty());
 
 		try {
-			jsonCodec.toUtf8Bytes(fallback.toJsonObject());
+			jsonCodec.validateEncodable(fallback.toJsonObject());
 		} catch (IllegalArgumentException exception) {
 			throw invalidEnvelope(
 					"The id field cannot be correlated within the configured output limit.",

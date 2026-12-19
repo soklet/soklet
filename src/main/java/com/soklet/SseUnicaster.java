@@ -19,6 +19,9 @@ package com.soklet;
 import org.jspecify.annotations.NonNull;
 
 import javax.annotation.concurrent.ThreadSafe;
+import java.util.List;
+
+import static java.util.Objects.requireNonNull;
 
 /**
  * Unicasts a <a href="https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events">Server-Sent Event</a> or comment payload to a specific client listening on a {@link ResourcePath}.
@@ -98,6 +101,25 @@ public interface SseUnicaster {
 	 * or the initializer has returned
 	 */
 	void unicastEvent(@NonNull SseEvent sseEvent);
+
+	/**
+	 * Unicasts several Server-Sent Events, in list order, to a specific client listening to this unicaster's {@link ResourcePath}.
+	 * <p>
+	 * The result is the same as calling {@link #unicastEvent(SseEvent)} for each element in order, and each event counts
+	 * as one pending write against {@link SseServer.Builder#connectionQueueCapacity(Integer)}. The call also states
+	 * that the events belong together, so a transport may admit and write the list, or consecutive runs of it, as one
+	 * unit. See {@link SseBroadcaster#broadcastEvents(List)} for what that changes.
+	 * <p>
+	 * An empty list does nothing. The list is read once, before anything is queued.
+	 *
+	 * @param sseEvents the events to unicast, in order
+	 * @throws IllegalStateException if the initializer queue is full, the connection has terminated,
+	 * or the initializer has returned
+	 */
+	default void unicastEvents(@NonNull List<@NonNull SseEvent> sseEvents) {
+		for (SseEvent sseEvent : List.copyOf(requireNonNull(sseEvents)))
+			unicastEvent(sseEvent);
+	}
 
 	/**
 	 * Unicasts a single Server-Sent Event comment to a specific client listening to this unicaster's {@link ResourcePath}.

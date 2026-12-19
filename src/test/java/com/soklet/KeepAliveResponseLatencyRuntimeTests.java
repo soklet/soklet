@@ -13,6 +13,7 @@ import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Arrays;
@@ -45,6 +46,9 @@ class KeepAliveResponseLatencyRuntimeTests {
                 byte[] request = "GET /small HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
                         .getBytes(StandardCharsets.US_ASCII);
                 assertLowMedianLatency(client, request, SmallResource.BODY, "HTTP");
+                byte[] bufferRequest = "GET /buffer HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                        .getBytes(StandardCharsets.US_ASCII);
+                assertLowMedianLatency(client, bufferRequest, SmallResource.BODY, "HTTP byte buffer");
             }
         });
     }
@@ -110,6 +114,11 @@ class KeepAliveResponseLatencyRuntimeTests {
         private static final String BODY = "x".repeat(1024);
         @GET("/small") public MarshaledResponse small() {
             return MarshaledResponse.withStatusCode(200).body(BODY.getBytes(StandardCharsets.US_ASCII)).build();
+        }
+        @GET("/buffer") public MarshaledResponse buffer() {
+            ByteBuffer body = ByteBuffer.allocateDirect(BODY.length());
+            body.put(BODY.getBytes(StandardCharsets.US_ASCII)).flip();
+            return MarshaledResponse.withStatusCode(200).body(body).build();
         }
     }
 

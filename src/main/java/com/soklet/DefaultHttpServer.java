@@ -1451,15 +1451,13 @@ final class DefaultHttpServer implements HttpServer {
 		for (ResponseCookie cookie : marshaledResponse.getCookies())
 			headers.add(new Header("Set-Cookie", cookie.toSetCookieHeaderRepresentation()));
 
-		// Stable, case-insensitive ordering keeps occurrences of the same HTTP field
-		// in their original order, including raw and structured Set-Cookie values.
-		headers.sort(RESPONSE_HEADER_NAME_ORDER);
-
 		String reasonPhrase = reasonPhraseForStatusCode(marshaledResponse.getStatusCode());
 		StreamingResponseBody streamingResponseBody = marshaledResponse.getStreamingResponseBody().orElse(null);
 		if (streamingResponseBody == null || marshaledResponse.getStatusCode() == 426)
 			headers = transportResponseHeaders(headers, marshaledResponse,
 					request != null && request.getHttpMethod() == HttpMethod.HEAD);
+		else
+			headers.sort(RESPONSE_HEADER_NAME_ORDER);
 
 		if (streamingResponseBody != null) {
 			Request streamingRequest = requireNonNull(request);
@@ -1686,19 +1684,22 @@ final class DefaultHttpServer implements HttpServer {
 			preserveHeadLength = lengths.size() == 1 && !lengths.get(0).value().isEmpty()
 					&& lengths.get(0).value().chars().allMatch(character -> character >= '0' && character <= '9');
 		}
-		List<Header> result = new ArrayList<>(headers.size());
-		for (Header header : headers) {
-			boolean representationLength = preserveHeadLength && header.name().equalsIgnoreCase("Content-Length");
-			boolean upgradeAdvertisement = upgradeRequired && header.name().equalsIgnoreCase("Upgrade");
-			if (representationLength || upgradeAdvertisement
-					|| (!TRANSPORT_OWNED_HEADER_NAMES.contains(header.name())
-					&& (connectionNamedHeaders == null || !connectionNamedHeaders.contains(header.name()))))
-				result.add(header);
-		}
-		if (upgradeRequired) result.add(new Header("Connection", close ? "Upgrade, close" : "Upgrade"));
-		else if (close) result.add(new Header("Connection", "close"));
-		result.sort(RESPONSE_HEADER_NAME_ORDER);
-		return result;
+		// Both the live and simulated paths own this mutable list. Filter it
+		// before the one stable sort, preserving the order of repeated fields.
+		Set<String> nominated = connectionNamedHeaders;
+		boolean keepLength = preserveHeadLength;
+		headers.removeIf(header -> {
+			String name = header.name();
+			if ((keepLength && name.equalsIgnoreCase("Content-Length"))
+					|| (upgradeRequired && name.equalsIgnoreCase("Upgrade")))
+				return false;
+			return TRANSPORT_OWNED_HEADER_NAMES.contains(name)
+					|| (nominated != null && nominated.contains(name));
+		});
+		if (upgradeRequired) headers.add(new Header("Connection", close ? "Upgrade, close" : "Upgrade"));
+		else if (close) headers.add(new Header("Connection", "close"));
+		headers.sort(RESPONSE_HEADER_NAME_ORDER);
+		return headers;
 	}
 
 	// Stable sorts in this order keep repeated fields, including Set-Cookie, in their original order.
@@ -1719,20 +1720,20 @@ final class DefaultHttpServer implements HttpServer {
 	private static List<@NonNull Header> finiteContentLengthHeaders(@NonNull List<@NonNull Header> headers, @Nullable Request request,
 			int statusCode, long bodyLength, @Nullable Long headRepresentationLength) {
 		if (statusCode == 204 || statusCode == 304) return headers;
-		if (statusCode == 205) {
-			List<Header> result = new ArrayList<>(headers);
-			result.add(new Header("Content-Length", "0"));
-			result.sort(RESPONSE_HEADER_NAME_ORDER);
-			return result;
-		}
 		boolean head = request != null && request.getHttpMethod() == HttpMethod.HEAD;
-		if (head && headers.stream().anyMatch(header -> header.name().equalsIgnoreCase("Content-Length"))) return headers;
-		Long length = head && bodyLength == 0L ? headRepresentationLength : Long.valueOf(bodyLength);
-		if (length == null) return headers;
-		List<Header> result = new ArrayList<>(headers);
-		result.add(new Header("Content-Length", Long.toString(length)));
-		result.sort(RESPONSE_HEADER_NAME_ORDER);
-		return result;
+		if (head && hasHeader(headers, "Content-Length")) return headers;
+		if (statusCode == 205) bodyLength = 0L;
+		else if (head && bodyLength == 0L) {
+			if (headRepresentationLength == null) return headers;
+			bodyLength = headRepresentationLength;
+		}
+		// All transport and compression paths supply an owned, sorted list.
+		Header length = new Header("Content-Length", Long.toString(bodyLength));
+		int index = 0;
+		while (index < headers.size() && RESPONSE_HEADER_NAME_ORDER.compare(headers.get(index), length) <= 0)
+			index++;
+		headers.add(index, length);
+		return headers;
 	}
 
 	private boolean isResponseCompressionCandidate(@Nullable Request request,
@@ -2026,7 +2027,7 @@ final class DefaultHttpServer implements HttpServer {
 	) {}
 
 	@NonNull
-	private Boolean hasHeader(@NonNull List<@NonNull Header> headers,
+	private static Boolean hasHeader(@NonNull List<@NonNull Header> headers,
 														@NonNull String name) {
 		requireNonNull(headers);
 		requireNonNull(name);

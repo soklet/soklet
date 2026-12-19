@@ -169,16 +169,18 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 		requireNonNull(request);
 		requireNonNull(resourceMethod);
 		requireNonNull(sokletConfig);
-		ResourceMethodBindingValidation.validate(resourceMethod);
+		List<ResourceMethodBindingValidation.Binding> bindings = ResourceMethodBindingValidation.validate(resourceMethod);
+		List<@Nullable Object> parametersToPass = new ArrayList<>(bindings.size());
 
-		Parameter[] parameters = resourceMethod.getBindingMethod().getParameters();
-		List<@Nullable Object> parametersToPass = new ArrayList<>(parameters.length);
-
-		for (int i = 0; i < parameters.length; ++i) {
-			Parameter parameter = parameters[i];
+		for (int i = 0; i < bindings.size(); ++i) {
+			ResourceMethodBindingValidation.Binding binding = bindings.get(i);
+			Parameter parameter = binding.parameter();
 
 			try {
-				parametersToPass.add(extractParameterValueToPassToResourceMethod(request, resourceMethod, parameter));
+				// The provider can also be invoked directly, outside normal startup validation.
+				if (i == 0)
+					SokletFrameworkSetup.validateNoRemovedHttpServerInjection(resourceMethod);
+				parametersToPass.add(extractParameterValueToPassToResourceMethod(request, resourceMethod, binding));
 			} catch (BadRequestException | RequestValueConversionFailure e) {
 				throw e;
 			} catch (Exception e) {
@@ -191,23 +193,11 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 	}
 
 	@Nullable
-	protected Object extractParameterValueToPassToResourceMethod(@NonNull Request request,
-																															 @NonNull ResourceMethod resourceMethod,
-																															 @NonNull Parameter parameter) {
-		requireNonNull(request);
-		requireNonNull(resourceMethod);
-		requireNonNull(parameter);
-
-		// Defense in depth.  The direct owner validates the complete startup
-		// snapshot and Soklet validates each dynamically resolved method before
-		// instance acquisition; the default provider must never reintroduce the
-		// removed configured-HttpServer injection path.
-		SokletFrameworkSetup.validateNoRemovedHttpServerInjection(resourceMethod);
-
-		// First, support a few special injections based on type.
-		Type bindingType = resourceMethod.getBindingParameterType(parameter);
-		Class<?> basicParameterType = GenericTypes.erasure(bindingType);
-
+	private Object extractParameterValueToPassToResourceMethod(@NonNull Request request,
+			@NonNull ResourceMethod resourceMethod, ResourceMethodBindingValidation.@NonNull Binding binding) {
+		Parameter parameter = binding.parameter();
+		Type bindingType = binding.type();
+		Class<?> basicParameterType = binding.erasure();
 		Object basicTypeInjection = extractBasicTypeInjection(request, resourceMethod, basicParameterType);
 
 		if (basicTypeInjection != null)
@@ -216,10 +206,10 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 		// Ok, we're done with the basic by-type injections.
 		// Now, examine annotation data to determine special injections (e.g. query parameter value, request body, ...)
 
-		ParameterType parameterType = new ParameterType(bindingType);
-		PathParameter pathParameter = parameter.getAnnotation(PathParameter.class);
+		ParameterType parameterType = binding.parameterType();
+		Annotation annotation = binding.annotation();
 
-		if (pathParameter != null) {
+		if (annotation instanceof PathParameter pathParameter) {
 			if (parameterType.isWrappedInOptional())
 				throw new IllegalStateException(format("@%s-annotated parameters cannot be marked %s. Offending resource method: %s",
 						PathParameter.class.getSimpleName(), Optional.class.getSimpleName(), resourceMethod));
@@ -263,35 +253,25 @@ final class DefaultResourceMethodParameterProvider implements ResourceMethodPara
 			};
 		}
 
-		QueryParameter queryParameter = parameter.getAnnotation(QueryParameter.class);
-
-		if (queryParameter != null)
+		if (annotation instanceof QueryParameter queryParameter)
 			return extractQueryParameterValue(request, resourceMethod, parameter, queryParameter, parameterType);
 
-		FormParameter formParameter = parameter.getAnnotation(FormParameter.class);
-
-		if (formParameter != null)
+		if (annotation instanceof FormParameter formParameter)
 			return extractFormParameterValue(request, resourceMethod, parameter, formParameter, parameterType);
 
-		RequestHeader requestHeader = parameter.getAnnotation(RequestHeader.class);
-
-		if (requestHeader != null)
+		if (annotation instanceof RequestHeader requestHeader)
 			return extractRequestHeaderValue(request, resourceMethod, parameter, requestHeader, parameterType);
 
-		RequestCookie requestCookie = parameter.getAnnotation(RequestCookie.class);
-
-		if (requestCookie != null)
+		if (annotation instanceof RequestCookie requestCookie)
 			return extractRequestCookieValue(request, resourceMethod, parameter, requestCookie, parameterType);
 
-		Multipart multipart = parameter.getAnnotation(Multipart.class);
+		Multipart multipart = annotation instanceof Multipart explicit ? explicit : null;
 
 		// Multipart is either indicated by @Multipart annotation or the parameter is of type MultipartField
 		if (multipart != null || parameterType.isMultipartField())
 			return extractRequestMultipartValue(request, resourceMethod, parameter, multipart, parameterType);
 
-		RequestBody requestBody = parameter.getAnnotation(RequestBody.class);
-
-		if (requestBody != null) {
+		if (annotation instanceof RequestBody requestBody) {
 			boolean requestBodyOptional = requestBody.optional() || parameterType.isWrappedInOptional();
 			boolean requestBodyExpectsString = String.class.equals(parameterType.getNormalizedType());
 			boolean requestBodyExpectsByteArray = byte[].class.equals(parameterType.getNormalizedType());

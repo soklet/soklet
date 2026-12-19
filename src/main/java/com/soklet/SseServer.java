@@ -169,7 +169,10 @@ public interface SseServer extends ServerListener {
 	 * event, comment, or heartbeat. The built-in server admits a frame at the final
 	 * open check after the write observers run and before the write deadline is
 	 * scheduled. Its single writer may finish all or part of one already admitted
-	 * frame. Queued frames are discarded. Bytes already accepted by the transport can still arrive.
+	 * frame. For events published together through {@link SseBroadcaster#broadcastEvents(java.util.List)}
+	 * or {@link SseUnicaster#unicastEvents(java.util.List)}, the admitted unit is one group of at most
+	 * 8 events and 16 KiB in place of one frame. Queued frames and groups are discarded. Bytes already
+	 * accepted by the transport can still arrive.
 	 * <p>
 	 * The first termination reason wins. When this operation wins, observers and
 	 * metrics collectors receive {@link StreamTerminationReason#APPLICATION_CANCELED}
@@ -470,6 +473,10 @@ public interface SseServer extends ServerListener {
 		 * The timeout bounds each complete write, not a pause between bytes. An event
 		 * that takes longer than this to deliver ends the stream even while the client
 		 * is still reading, so allow for the largest event on the slowest connection.
+		 * Events published together through {@link SseBroadcaster#broadcastEvents(java.util.List)} or
+		 * {@link SseUnicaster#unicastEvents(java.util.List)} are written in units, and a unit that a connection's
+		 * queue takes whole is one write. A unit of two or more events holds at most 8 events and 16 KiB; a larger
+		 * event is written alone.
 		 * <p>
 		 * Passing {@code null} restores the built-in default of 30 seconds. Use
 		 * {@link Duration#ZERO} to disable all of these write timeouts, including
@@ -666,7 +673,10 @@ public interface SseServer extends ServerListener {
 		 * before connection activation. With replay initialization, held live broadcasts and
 		 * replay writes together count toward this bound. An initializer may fill the capacity exactly;
 		 * Soklet's optional one-time connection-verification heartbeat does not
-		 * consume an application slot. Passing {@code null} restores the built-in
+		 * consume an application slot. Each event of a group published through
+		 * {@link SseBroadcaster#broadcastEvents(java.util.List)} or
+		 * {@link SseUnicaster#unicastEvents(java.util.List)} counts as one pending write.
+		 * Passing {@code null} restores the built-in
 		 * default of 128 pending application writes per connection.
 		 * <p>
 		 * A broadcast that finds a connection's queue full closes that connection

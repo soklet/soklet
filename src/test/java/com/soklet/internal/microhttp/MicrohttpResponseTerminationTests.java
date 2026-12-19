@@ -8,7 +8,11 @@ import org.junit.jupiter.api.Test;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -21,6 +25,45 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 public class MicrohttpResponseTerminationTests {
+	@Test
+	public void coalescedBufferWritesRespectTheOriginalSliceAndCanBeRepeated() throws Exception {
+		for (ByteBuffer storage : List.of(ByteBuffer.allocate(16), ByteBuffer.allocateDirect(16))) {
+			storage.position(3).put(ascii("xbodyy")).flip().position(3);
+			ByteBuffer view = storage.slice().asReadOnlyBuffer().position(1).limit(5);
+			MicrohttpResponse response = MicrohttpResponse.withByteBufferBody(200, "OK", List.of(), view);
+			view.clear();
+			AtomicInteger terminated = new AtomicInteger();
+			MicrohttpResponse observed = response.withBodyTerminationListener((reason, cause) -> terminated.incrementAndGet());
+			try (var listener = ServerSocketChannel.open().bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+					 var sender = SocketChannel.open(listener.getLocalAddress());
+					 var receiver = listener.accept()) {
+				receiver.socket().setSoTimeout(2000);
+				for (var copy : List.of(response, observed, observed)) {
+					try (WritableSource source = copy.writableSource(ascii("head"))) {
+						if (copy == response)
+							Assertions.assertInstanceOf(ByteBufferWritableSource.class, source);
+						while (source.hasRemaining())
+							Assertions.assertTrue(source.writeTo(sender, 3) > 0);
+						Assertions.assertArrayEquals(ascii("headbody"), receiver.socket().getInputStream().readNBytes(8));
+					}
+					copy.reserveBodyTermination(StreamTerminationReason.COMPLETED, null);
+					copy.deliverBodyTermination();
+				}
+			}
+			Assertions.assertEquals(1, terminated.get());
+			Assertions.assertEquals(0, view.position());
+		}
+	}
+
+	@Test
+	public void bufferCoalescingLimitIncludesTheHead() throws Exception {
+		var response = MicrohttpResponse.withByteBufferBody(200, "OK", List.of(), ByteBuffer.allocate(32 * 1024 - 1));
+		try (var exact = response.writableSource(new byte[1]); var over = response.writableSource(new byte[2])) {
+			Assertions.assertInstanceOf(ByteBufferWritableSource.class, exact);
+			Assertions.assertInstanceOf(CompositeWritableSource.class, over);
+		}
+	}
+
 	@Test
 	public void terminalReservationIsDeliveredExactlyOnce() throws Exception {
 		AtomicInteger sourceCount = new AtomicInteger();

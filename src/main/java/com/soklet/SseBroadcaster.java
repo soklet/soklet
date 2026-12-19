@@ -19,6 +19,7 @@ package com.soklet;
 import org.jspecify.annotations.NonNull;
 
 import javax.annotation.concurrent.ThreadSafe;
+import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -114,6 +115,62 @@ public interface SseBroadcaster {
 		Optional<Boolean> selected = Optional.of(Boolean.TRUE);
 		broadcastEventBy(connection -> connectionPredicate.test(connection)
 				? selected : Optional.empty(), key -> sseEvent);
+	}
+
+	/**
+	 * Broadcasts several Server-Sent Events, in list order, to all clients listening to this broadcaster's {@link ResourcePath}.
+	 * <p>
+	 * The result is the same as calling {@link #broadcastEvent(SseEvent)} for each element in order: the same bytes in
+	 * the same order, one did-write or failed-write callback for each event whose will-write callback ran, and one
+	 * pending write counted for each event against {@link SseServer.Builder#connectionQueueCapacity(Integer)}.
+	 * <p>
+	 * What the call adds is the statement that these events belong together. A transport may admit and write the list,
+	 * or consecutive runs of it, as one unit for each connection. Soklet's default {@link SseServer} does so for a
+	 * connection whose queue has room for the whole unit, which costs less than one write per event. A unit is
+	 * admitted whole or not at all, and that is where the result can differ from separate calls:
+	 * <ul>
+	 * <li>After {@link SseServer#terminateConnections(java.util.function.Predicate)} returns, the rest of one already
+	 * admitted unit may still be written, where for separately broadcast events it is the rest of one event. Do not
+	 * group events that must stop at such a boundary.</li>
+	 * <li>If a connection closes before a unit is admitted, no event of the unit is written to it. The events whose
+	 * will-write callback already ran report a failed write and the rest report nothing.</li>
+	 * <li>If the write of a unit fails, every event of it that the socket did not accept in full reports a failed
+	 * write, where separately broadcast events behind a failed write report nothing.</li>
+	 * <li>Events written as one unit share one write deadline and report the same write duration and delivery lag.
+	 * The will-write callbacks of a unit all run before it is written and its did-write callbacks after.</li>
+	 * <li>A connection takes a unit in one step. A report about one event, such as a drop on another connection, can
+	 * therefore arrive after later events of the unit were queued, and the broadcast totals of each event count
+	 * every connection that took the unit.</li>
+	 * </ul>
+	 * <p>
+	 * An empty list does nothing. The list is read once, before anything is queued. The audience is looked up for
+	 * each unit, so a client that connects during the call receives the units that follow.
+	 *
+	 * @param sseEvents the events to broadcast, in order
+	 */
+	default void broadcastEvents(@NonNull List<@NonNull SseEvent> sseEvents) {
+		for (SseEvent sseEvent : List.copyOf(requireNonNull(sseEvents)))
+			broadcastEvent(sseEvent);
+	}
+
+	/**
+	 * Broadcasts several Server-Sent Events, in list order, to connections that satisfy the predicate.
+	 * Grouping follows {@link #broadcastEvents(List)}; selection and failure handling follow
+	 * {@link #broadcastEvent(Predicate, SseEvent)}.
+	 * <p>
+	 * Soklet's default {@link SseServer} evaluates the predicate once for each connection, before anything is
+	 * queued, and sends the whole list to the connections it selects. A client that connects during the call
+	 * receives all of the list or none of it. A transport without group support evaluates the predicate once for
+	 * each event, so a predicate whose answer changes between events can select a connection for part of it there.
+	 *
+	 * @param connectionPredicate selects the connections that receive the events
+	 * @param sseEvents the events to broadcast, in order
+	 */
+	default void broadcastEvents(@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate,
+															@NonNull List<@NonNull SseEvent> sseEvents) {
+		requireNonNull(connectionPredicate);
+		for (SseEvent sseEvent : List.copyOf(requireNonNull(sseEvents)))
+			broadcastEvent(connectionPredicate, sseEvent);
 	}
 
 	/**

@@ -120,7 +120,7 @@ public final class MicrohttpResponse {
         ByteBuffer responseBuffer = byteBuffer.asReadOnlyBuffer();
 
         return new MicrohttpResponse(status, reason, headers, responseBuffer.remaining(),
-                () -> new ByteBufferWritableSource(responseBuffer),
+                new BufferBody(responseBuffer),
                 null,
                 false);
     }
@@ -302,11 +302,18 @@ public final class MicrohttpResponse {
 
     private @NonNull WritableSource writableSource(byte @NonNull [] headBytes, int headSize,
                                                     boolean ownsHeadBytes) throws IOException {
-        if (body != null && !streaming && (long) headSize + body.length <= 32 * 1024) {
-            int length = headSize + body.length;
+        if ((body != null || bodySourceFactory instanceof BufferBody) && !streaming
+                && bodyLength <= 32 * 1024 - headSize) {
+            int length = headSize + (int) bodyLength;
             byte[] combined = ownsHeadBytes && headBytes.length >= length
                     ? headBytes : Arrays.copyOf(headBytes, length);
-            System.arraycopy(body, 0, combined, headSize, body.length);
+            if (body != null) {
+                System.arraycopy(body, 0, combined, headSize, body.length);
+            } else {
+                ByteBuffer buffer = ((BufferBody) bodySourceFactory).buffer();
+                // Absolute reads leave the original view available for another write.
+                buffer.get(buffer.position(), combined, headSize, buffer.remaining());
+            }
             WritableSource single = new ByteBufferWritableSource(ByteBuffer.wrap(combined, 0, length));
             return bodyTerminationState == null ? single : new BodyTerminationWritableSource(single, bodyTerminationState);
         }
@@ -504,6 +511,13 @@ public final class MicrohttpResponse {
 
         private byte @NonNull [] toByteArray() {
             return Arrays.copyOf(this.bytes, this.size);
+        }
+    }
+
+    private record BufferBody(@NonNull ByteBuffer buffer) implements BodySourceFactory {
+        @Override
+        public @NonNull WritableSource create() {
+            return new ByteBufferWritableSource(buffer);
         }
     }
 

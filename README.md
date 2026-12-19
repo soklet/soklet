@@ -870,6 +870,30 @@ by the handshake. Group keys must capture all differences in the authorized
 payload, such as locale and which records the viewer can see. Comments offer
 the same forms through `broadcastComment` and `broadcastCommentBy`.
 
+Starting in 4.2, when several events are ready together, you can publish them
+in order with one call. Each event keeps its own ID and SSE frame.
+
+```java
+List<SseEvent> events = List.of(
+    SseEvent.withData("first").id("41").build(),
+    SseEvent.withData("second").id("42").build());
+sseServer.acquireBroadcaster(ResourcePath.fromPath("/chat"))
+    .ifPresent(broadcaster -> broadcaster.broadcastEvents(events));
+```
+
+The built-in server also accepts `broadcastEvents(predicate, events)` to
+select connections once for the list. An initializer can send catch-up
+events with `unicaster.unicastEvents(events)`. Custom implementations and
+the simulator can use the default methods, which forward events individually
+and evaluate a supplied predicate for each event.
+
+The live writer combines up to eight frames or 16 KiB per write, whichever
+limit comes first. A larger frame travels alone. Each event uses one queue
+slot and has its own lifecycle callbacks. Events written together share a
+deadline and write duration. A disconnect or a full queue can leave a client
+with only part of a list. Keep sending individual events when the application
+needs to check for termination between frames.
+
 Use `sseServer.terminateConnections(predicate)` to close selected streams
 after a session or grant changes. The predicate receives the same
 `SseConnection` used for broadcast selection. It may run on a handshake
@@ -885,8 +909,9 @@ check the page ID against the authenticated session on each reconnect. HTTP 204
 stops a superseded source. See the
 [replacement example](MIGRATING_TO_4_1.md#ending-connections).
 
-Termination discards queued frames. One frame already admitted by the live writer
-may still finish. Lifecycle capacity is released after pending work and callbacks
+Termination discards queued frames. The live writer may finish one admitted
+frame or, for grouped sends, one admitted group of up to eight frames.
+Lifecycle capacity is released after pending work and callbacks
 finish. With a native `EventSource`, HTTP 503 leaves the source in `CLOSED`.
 To retry a transient capacity failure, create a new source after jittered backoff.
 The new source starts with an empty event ID and omits `Last-Event-ID` on its

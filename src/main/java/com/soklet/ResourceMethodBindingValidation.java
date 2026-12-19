@@ -29,6 +29,8 @@ import org.jspecify.annotations.Nullable;
 
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Parameter;
+import java.lang.reflect.Type;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
@@ -68,16 +70,26 @@ final class ResourceMethodBindingValidation {
 		return null;
 	}
 
-	static void validate(@NonNull ResourceMethod resourceMethod) {
-		if (resourceMethod.hasValidatedBindings())
-			return;
-		for (Parameter parameter : resourceMethod.getBindingMethod().getParameters()) {
-			Class<?> bindingClass = GenericTypes.erasure(resourceMethod.getBindingParameterType(parameter));
+	record Binding(@NonNull Parameter parameter, @NonNull Type type, @NonNull Class<?> erasure,
+			DefaultResourceMethodParameterProvider.@NonNull ParameterType parameterType, @Nullable Annotation annotation) {}
+
+	@NonNull
+	static List<@NonNull Binding> validate(@NonNull ResourceMethod resourceMethod) {
+		List<Binding> cached = resourceMethod.validatedBindings();
+		if (cached != null)
+			return cached;
+		Parameter[] parameters = resourceMethod.getBindingMethod().getParameters();
+		List<Binding> bindings = new ArrayList<>(parameters.length);
+		for (Parameter parameter : parameters) {
+			Type type = resourceMethod.getBindingParameterType(parameter);
+			Class<?> bindingClass = GenericTypes.erasure(type);
+			Annotation binding = null;
 			int bindingCount = 0;
 			boolean optionalPrimitive = false;
 			for (Annotation annotation : parameter.getAnnotations()) {
 				if (!BINDING_ANNOTATIONS.contains(annotation.annotationType()))
 					continue;
+				binding = annotation;
 				++bindingCount;
 				boolean optional = (annotation instanceof QueryParameter query && query.optional())
 						|| (annotation instanceof FormParameter form && form.optional())
@@ -100,7 +112,9 @@ final class ResourceMethodBindingValidation {
 						resourceMethod.getMethod().toGenericString(), failure));
 			if (pathParameter != null || !parameter.isNamePresent())
 				DefaultResourceMethodParameterProvider.validateParameterName(resourceMethod, parameter);
+			bindings.add(new Binding(parameter, type, bindingClass,
+					new DefaultResourceMethodParameterProvider.ParameterType(type), binding));
 		}
-		resourceMethod.markBindingsValidated();
+		return resourceMethod.cacheValidatedBindings(bindings);
 	}
 }

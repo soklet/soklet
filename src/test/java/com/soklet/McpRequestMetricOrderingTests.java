@@ -58,6 +58,26 @@ public class McpRequestMetricOrderingTests {
 	private static final String CANCELLATION = "cancel";
 
 	@Test
+	public void disabledMetricsRetainNeitherDeferredRecordsNorHandlerReservations() throws Exception {
+		DefaultMcpServer server = server(MetricsCollector.disabledInstance());
+		var observer = (McpApplicationExecutionObserver.Reserving) observer(server);
+		var sequence = observer.newRequestMetricSequence();
+		Object delivery = delivery(server);
+		try (MetricScope scope = observer.useMetricSequence(sequence);
+				 MetricDeferral transition = observer.beginRequestTransitionDeferral()) {
+			var pending = observer.recordRequestAccepted();
+			observer.reserveHandlerMetric(McpApplicationExecutionObserver.HandlerEvent.QUEUED, sequence);
+			observer.recordHandlerDequeued();
+			assertSame(sequence, observer.currentMetricSequence());
+			for (String queue : List.of("pendingEvents", "incoming"))
+				assertTrue(((java.util.Collection<?>) field(delivery.getClass(), queue).get(delivery)).isEmpty());
+			observer.discardPendingMetric(pending);
+		}
+		observer.drain();
+		assertNull(observer.currentMetricSequence());
+	}
+
+	@Test
 	public void ownerLifecycleEventsRemainIndependentOfTheCallingRequestsSequence() throws Exception {
 		RecordingCollector collector = new RecordingCollector();
 		DefaultMcpServer server = server(collector);

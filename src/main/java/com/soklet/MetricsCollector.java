@@ -482,7 +482,9 @@ public interface MetricsCollector {
 	 *
 	 * @param sseConnection the connection the event was written to
 	 * @param sseEvent           the event that was written
-	 * @param writeDuration             how long it took to write the event
+	 * @param writeDuration             how long it took to write the event; events written as one unit
+	 *                                  (see {@link SseBroadcaster#broadcastEvents(java.util.List)}) each report the
+	 *                                  unit's write duration and delivery lag
 	 * @param deliveryLag               elapsed time between enqueue and write start, or {@code null} if unknown
 	 * @param payloadBytes              size of the serialized payload in bytes, or {@code null} if unknown
 	 * @param queueDepth                number of queued elements remaining at write time, or {@code null} if unknown
@@ -501,7 +503,9 @@ public interface MetricsCollector {
 	 *
 	 * @param sseConnection the connection the event was written to
 	 * @param sseEvent           the event that was written
-	 * @param writeDuration             how long it took to attempt the write
+	 * @param writeDuration             how long it took to attempt the write; events written as one unit
+	 *                                  (see {@link SseBroadcaster#broadcastEvents(java.util.List)}) each report the
+	 *                                  unit's write duration and delivery lag
 	 * @param throwable                 the failure cause
 	 * @param deliveryLag               elapsed time between enqueue and write start, or {@code null} if unknown
 	 * @param payloadBytes              size of the serialized payload in bytes, or {@code null} if unknown

@@ -406,14 +406,20 @@ public final class McpToolRegistration<A> {
 
 	boolean isStructuredOutputValid(@NonNull McpJsonValue structuredOutput,
 			com.soklet.internal.mcp.protocol.@Nullable McpJsonValue retainedTree) {
+		return validatedOutputBytes(structuredOutput, retainedTree) >= 0;
+	}
+
+	// Valid untyped and replaced results have no reusable byte count.
+	int validatedOutputBytes(@NonNull McpJsonValue structuredOutput,
+			com.soklet.internal.mcp.protocol.@Nullable McpJsonValue retainedTree) {
 		requireNonNull(structuredOutput);
-		return this.outputValidator == null
-				|| this.outputValidator.isValid(structuredOutput, retainedTree);
+		return this.outputValidator == null ? 0
+				: this.outputValidator.validatedBytes(structuredOutput, retainedTree);
 	}
 
 	@FunctionalInterface
 	private interface OutputValidator {
-		boolean isValid(@NonNull McpJsonValue publicValue,
+		int validatedBytes(@NonNull McpJsonValue publicValue,
 				com.soklet.internal.mcp.protocol.@Nullable McpJsonValue retainedTree);
 	}
 
@@ -647,7 +653,7 @@ public final class McpToolRegistration<A> {
 					McpRuntimeToolOutputSchemaBridge.compileToolOutput(outputSchema);
 			return new CompleteHandlerStage<>(this.name, this.protocolVersions, McpJsonObject.class,
 					new McpToolSchema(inputSchema), input.getMirroredHeaderPlan(), input::decode,
-					null, new McpToolSchema(outputSchema), (value, retained) -> output.isValid(value), (value, features) -> value);
+					null, new McpToolSchema(outputSchema), (value, retained) -> output.isValid(value) ? 0 : -1, (value, features) -> value);
 		}
 
 		@NonNull
@@ -663,7 +669,7 @@ public final class McpToolRegistration<A> {
 					new McpToolSchema(inputBridge.getSchemaDocument()),
 					inputBridge.getMirroredHeaderPlan(), inputBridge::decode,
 					outputType, new McpToolSchema(outputBridge.getSchemaDocument()),
-					outputBridge::isValidOutput, (value, features) -> {
+					outputBridge::validatedOutputBytes, (value, features) -> {
 						if (features instanceof TypedResultCapture capture) {
 							var projection = outputBridge.projectForDeferredValidation(value);
 							capture.remember(projection);

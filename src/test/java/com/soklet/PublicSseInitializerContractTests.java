@@ -32,7 +32,7 @@ import java.util.function.Consumer;
 public class PublicSseInitializerContractTests {
 	@Test
 	public void unicaster_has_only_initialization_writes_and_resource_path() throws Exception {
-		Assertions.assertEquals(Set.of("unicastEvent", "unicastComment", "getResourcePath"),
+		Assertions.assertEquals(Set.of("unicastEvent", "unicastEvents", "unicastComment", "getResourcePath"),
 				Arrays.stream(SseUnicaster.class.getDeclaredMethods()).map(Method::getName).collect(java.util.stream.Collectors.toSet()));
 		Assertions.assertEquals(ResourcePath.class, SseUnicaster.class.getMethod("getResourcePath").getReturnType());
 	}

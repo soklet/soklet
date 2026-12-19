@@ -155,6 +155,10 @@ final class DefaultSseServer implements SseServer {
 	@NonNull
 	private static final Integer DEFAULT_SSE_BUILDER_CAPACITY;
 	private static final DefaultSseConnection.@NonNull PreSerializedPayload HEARTBEAT_PRE_SERIALIZED_COMMENT;
+	// The most frames and bytes that one admitted write unit of a caller-declared event group may carry.
+	// One unit shares one final open check, one write deadline and one socket write.
+	private static final int EVENT_GROUP_MAXIMUM_FRAMES = 8;
+	private static final int EVENT_GROUP_MAXIMUM_BYTES = 16 * 1_024;
 
 	static {
 		DEFAULT_HOST = "0.0.0.0";
@@ -516,6 +520,107 @@ final class DefaultSseServer implements SseServer {
 		}
 
 		@Override
+		public void broadcastEvents(@NonNull List<@NonNull SseEvent> sseEvents) {
+			// Units are the outer loop, so a long list reaches each connection one unit at a time,
+			// as consecutive broadcastEvent calls reach it one event at a time.
+			SseEventUnits units = new SseEventUnits(List.copyOf(requireNonNull(sseEvents)));
+			for (DefaultSseConnection.PreSerializedPayload[] unit = units.next(); unit != null; unit = units.next())
+				broadcastUnit(getSseConnections(), unit);
+		}
+
+		@Override
+		public void broadcastEvents(@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate,
+				@NonNull List<@NonNull SseEvent> sseEvents) {
+			requireNonNull(connectionPredicate);
+			List<SseEvent> events = List.copyOf(requireNonNull(sseEvents));
+			if (events.isEmpty())
+				return;
+
+			// The predicate is evaluated once for each connection, before anything is queued. A connection that
+			// registers during this scan receives the whole list or none of it, and a later one none.
+			List<DefaultSseConnection> selected = new ArrayList<>();
+			for (DefaultSseConnection connection : getSseConnections()) {
+				if (!connection.lifecycle.isOpen()) continue;
+				try {
+					if (connectionPredicate.test(connection.getSnapshot()))
+						selected.add(connection);
+				} catch (Throwable failure) {
+					getLogEventConsumer().accept(LogEvent.with(LogEventType.SSE_SERVER_BROADCAST_GENERATION_FAILED,
+							format("Failed to select a connection for broadcast on %s", getResourcePath()))
+							.throwable(failure).build());
+				}
+			}
+
+			// With nobody selected nothing is encoded, as for a single event.
+			if (selected.isEmpty())
+				return;
+
+			SseEventUnits units = new SseEventUnits(events);
+			for (DefaultSseConnection.PreSerializedPayload[] unit = units.next(); unit != null; unit = units.next())
+				broadcastUnit(selected, unit);
+		}
+
+		private void broadcastUnit(@NonNull Iterable<@NonNull DefaultSseConnection> connections,
+				DefaultSseConnection.@NonNull PreSerializedPayload @NonNull [] unit) {
+			if (unit.length == 1) {
+				BroadcastCounts counts = new BroadcastCounts();
+				for (DefaultSseConnection connection : connections) {
+					if (connection.lifecycle.isOpen())
+						enqueueForBroadcast(connection, unit[0], counts);
+				}
+				recordBroadcastOutcome(counts, null);
+				return;
+			}
+
+			DefaultSseConnection.PreSerializedGroup group = new DefaultSseConnection.PreSerializedGroup(unit);
+			int enqueuedAsGroup = 0;
+			List<DefaultSseConnection> refused = null;
+
+			for (DefaultSseConnection connection : connections) {
+				if (!connection.lifecycle.isOpen()) continue;
+				EnqueueResult outcome;
+				try {
+					DefaultSseConnection.WriteQueueElement element =
+							DefaultSseConnection.WriteQueueElement.withPreSerializedGroup(group, System.nanoTime());
+					outcome = offerIfOpen(connection, element);
+				} catch (SseReplayOverflowException overflow) {
+					// A replay that has already overflowed is reported by the per-event path below.
+					outcome = EnqueueResult.QUEUE_FULL;
+				} catch (Throwable failure) {
+					getLogEventConsumer().accept(LogEvent.with(LogEventType.SSE_SERVER_INTERNAL_ERROR,
+							format("Failed to enqueue an SSE broadcast on %s", getResourcePath()))
+							.throwable(failure).build());
+					continue;
+				}
+				if (outcome == EnqueueResult.CLOSED) continue;
+				if (outcome == EnqueueResult.ENQUEUED) {
+					enqueuedAsGroup++;
+					continue;
+				}
+				// The whole group does not fit this connection.
+				if (refused == null)
+					refused = new ArrayList<>();
+				refused.add(connection);
+			}
+
+			// Each event is offered by itself to the connections that refused the group, and then reported.
+			// On those connections the events that fit, the event that is dropped, the termination and the
+			// order of the reports are those of separate broadcasts. The connections that took the group
+			// already hold all of its events, and each event's totals count them.
+			for (int i = 0; i < unit.length; i++) {
+				BroadcastCounts counts = new BroadcastCounts();
+				counts.enqueued = enqueuedAsGroup;
+				if (refused != null) {
+					for (DefaultSseConnection connection : refused) {
+						if (connection.lifecycle.isOpen())
+							enqueueForBroadcast(connection, unit[i], counts);
+					}
+				}
+				recordBroadcastOutcome(counts, null);
+			}
+		}
+
+		@Override
 		public <T> void broadcastEventBy(
 				@NonNull Function<? super @NonNull SseConnection, ? extends @NonNull Optional<? extends @NonNull T>> keySelector,
 				@NonNull Function<? super @NonNull T, ? extends @NonNull SseEvent> eventProvider) {
@@ -566,19 +671,25 @@ final class DefaultSseServer implements SseServer {
 
 		private enum EnqueueResult { ENQUEUED, QUEUE_FULL, CLOSED }
 
+		@NonNull
+		private static EnqueueResult offerIfOpen(@NonNull DefaultSseConnection connection,
+				DefaultSseConnection.@NonNull WriteQueueElement element) {
+			return connection.lifecycle.runIfOpen(
+					() -> connection.offer(element, true) ? EnqueueResult.ENQUEUED : EnqueueResult.QUEUE_FULL,
+					EnqueueResult.CLOSED);
+		}
+
 		private void enqueueForBroadcast(@NonNull DefaultSseConnection connection,
 				DefaultSseConnection.@NonNull PreSerializedPayload payload, @NonNull BroadcastCounts counts) {
 			try {
-				BlockingQueue<DefaultSseConnection.WriteQueueElement> queue = connection.getWriteQueue();
 				DefaultSseConnection.WriteQueueElement element =
 						DefaultSseConnection.WriteQueueElement.withPreSerializedPayload(payload, System.nanoTime());
-				EnqueueResult outcome = connection.lifecycle.runIfOpen(
-						() -> connection.offer(element, true) ? EnqueueResult.ENQUEUED : EnqueueResult.QUEUE_FULL, EnqueueResult.CLOSED);
+				EnqueueResult outcome = offerIfOpen(connection, element);
 				switch (outcome) {
 					case ENQUEUED -> counts.enqueued++;
 					case QUEUE_FULL -> {
 						counts.dropped++;
-						handleFullQueue(connection, payload, queue.size(), null);
+						handleFullQueue(connection, payload, connection.getPendingWriteCount(), null);
 					}
 					case CLOSED -> { /* No queue offer occurred. */ }
 				}
@@ -780,6 +891,36 @@ final class DefaultSseServer implements SseServer {
 			requireNonNull(sseEvent);
 			DefaultSseBroadcaster b = getBroadcastersByResourcePath().get(resourcePath);
 			if (b != null) b.broadcastEvent(sseEvent);
+		}
+
+		@Override
+		public void broadcastEvents(@NonNull List<@NonNull SseEvent> sseEvents) {
+			List<SseEvent> events = List.copyOf(requireNonNull(sseEvents));
+			// Separate calls look the broadcaster up for each event. Here it is looked up for each unit, so a
+			// long list follows an audience that leaves and returns during the call. While there is no
+			// audience, events are passed over one at a time and not encoded, as a separate call does nothing.
+			SseEventUnits units = new SseEventUnits(events);
+			while (true) {
+				DefaultSseBroadcaster b = getBroadcastersByResourcePath().get(resourcePath);
+				if (b == null) {
+					if (!units.skip())
+						return;
+					continue;
+				}
+				DefaultSseConnection.PreSerializedPayload[] unit = units.next();
+				if (unit == null)
+					return;
+				b.broadcastUnit(b.getSseConnections(), unit);
+			}
+		}
+
+		@Override
+		public void broadcastEvents(@NonNull Predicate<? super @NonNull SseConnection> connectionPredicate,
+				@NonNull List<@NonNull SseEvent> sseEvents) {
+			requireNonNull(connectionPredicate);
+			List<SseEvent> events = List.copyOf(requireNonNull(sseEvents));
+			DefaultSseBroadcaster b = getBroadcastersByResourcePath().get(resourcePath);
+			if (b != null) b.broadcastEvents(connectionPredicate, events);
 		}
 
 		@Override
@@ -1131,6 +1272,67 @@ final class DefaultSseServer implements SseServer {
 		return new DefaultSseConnection.PreSerializedPayload(sseEvent, null, payloadBytes);
 	}
 
+	/**
+	 * Splits a list of events into consecutive write units, encoding each event once and one unit at a time.
+	 * A unit holds at most {@link #EVENT_GROUP_MAXIMUM_FRAMES} frames and {@link #EVENT_GROUP_MAXIMUM_BYTES}
+	 * bytes; an event larger than the byte limit is a unit by itself.
+	 */
+	@NotThreadSafe
+	private static final class SseEventUnits {
+		private final @NonNull List<@NonNull SseEvent> sseEvents;
+		private int nextIndex;
+		// The encoded event that did not fit the previous unit and starts the next one.
+		private DefaultSseConnection.@Nullable PreSerializedPayload carried;
+
+		private SseEventUnits(@NonNull List<@NonNull SseEvent> sseEvents) {
+			this.sseEvents = requireNonNull(sseEvents);
+		}
+
+		/** @return the next unit, or {@code null} after the last one */
+		private DefaultSseConnection.@NonNull PreSerializedPayload @Nullable [] next() {
+			List<DefaultSseConnection.PreSerializedPayload> unit = new ArrayList<>(EVENT_GROUP_MAXIMUM_FRAMES);
+			int unitBytes = 0;
+
+			while (true) {
+				DefaultSseConnection.PreSerializedPayload payload = this.carried;
+				this.carried = null;
+				if (payload == null) {
+					if (this.nextIndex == this.sseEvents.size())
+						break;
+					payload = preSerializeSseEvent(this.sseEvents.get(this.nextIndex++));
+				}
+
+				int payloadBytes = payload.getPayloadBytes().length;
+				if (!unit.isEmpty() && (unit.size() == EVENT_GROUP_MAXIMUM_FRAMES
+						|| payloadBytes > EVENT_GROUP_MAXIMUM_BYTES - unitBytes)) {
+					this.carried = payload;
+					break;
+				}
+
+				unit.add(payload);
+				unitBytes += payloadBytes;
+			}
+
+			return unit.isEmpty() ? null : unit.toArray(new DefaultSseConnection.PreSerializedPayload[0]);
+		}
+
+		/**
+		 * Passes over the next event without encoding it.
+		 *
+		 * @return {@code false} if no event was left
+		 */
+		private boolean skip() {
+			if (this.carried != null) {
+				this.carried = null;
+				return true;
+			}
+			if (this.nextIndex == this.sseEvents.size())
+				return false;
+			this.nextIndex++;
+			return true;
+		}
+	}
+
 	private static DefaultSseConnection.@NonNull PreSerializedPayload preSerializeSseComment(@NonNull SseComment sseComment) {
 		requireNonNull(sseComment);
 
@@ -1179,6 +1381,33 @@ final class DefaultSseServer implements SseServer {
 		try {
 			while (buffer.hasRemaining())
 				channel.write(buffer);
+		} catch (IOException failure) {
+			throw new SseSocketIoException(failure);
+		}
+	}
+
+	/**
+	 * Writes a whole event group, as {@link #writeFully(SocketChannel, ByteBuffer)} does. Each time the socket
+	 * has accepted a complete frame, the frame after it stops counting as a pending write.
+	 */
+	private static void writeGroupFully(@NonNull SocketChannel channel, @NonNull ByteBuffer buffer,
+			@NonNull DefaultSseConnection connection, DefaultSseConnection.@NonNull PreSerializedGroup group,
+			int @NonNull [] pendingEventsHeld) throws IOException {
+		int eventCount = group.getEventCount();
+		try {
+			while (buffer.hasRemaining()) {
+				channel.write(buffer);
+				int accepted = buffer.position();
+				int taken = 0;
+				// Frames held are the last pendingEventsHeld[0] of the group; the first of them is the next to take.
+				while (taken < pendingEventsHeld[0]
+						&& group.getFrameEndOffset(eventCount - 1 - pendingEventsHeld[0] + taken) <= accepted)
+					taken++;
+				if (taken > 0) {
+					pendingEventsHeld[0] -= taken;
+					connection.releaseGroupSurplus(taken);
+				}
+			}
 		} catch (IOException failure) {
 			throw new SseSocketIoException(failure);
 		}
@@ -2803,6 +3032,30 @@ final class DefaultSseServer implements SseServer {
 		}
 	}
 
+	// Called inside the write's try/finally so even a scheduler rejection pairs every
+	// will-write notification with an outcome. Never issue an unprotected timed write.
+	private TimeoutScheduler.@Nullable ScheduledTask scheduleWriteDeadline(
+			@NonNull DefaultSseConnection connection, @Nullable TimeoutScheduler scheduler,
+			@NonNull AtomicReference<@Nullable SseWriteOutcome> outcome) throws ClosedChannelException {
+		if (getWriteTimeout().isZero() || scheduler == null)
+			return null;
+		try {
+			return scheduler.schedule(() -> {
+				// Cancellation cannot retract an already selected callback. Elect the
+				// timeout before closing the socket so the peer reader cannot win.
+				if (outcome.get() != null)
+					return;
+				SseWriteOutcome timeout = SseWriteOutcome.timedOut();
+				if (outcome.compareAndSet(null, timeout))
+					terminateAfterWriteFailure(connection, requireNonNull(timeout.timeoutFailure()));
+			}, getWriteTimeout());
+		} catch (RejectedExecutionException rejected) {
+			if (scheduler.isShutdown())
+				throw new ClosedChannelException();
+			throw rejected;
+		}
+	}
+
 	private void processEstablishedConnection(@NonNull ClientSocketChannelRegistration registration,
 																						@NonNull ReentrantLock channelLock) {
 		requireNonNull(registration);
@@ -2862,6 +3115,19 @@ final class DefaultSseServer implements SseServer {
 				if (writeQueueElement.isPoisonPill() || !sseConnection.lifecycle.isOpen())
 					break;
 
+				DefaultSseConnection.PreSerializedGroup preSerializedGroup =
+						writeQueueElement.getPreSerializedGroup();
+				if (preSerializedGroup != null) {
+					Throwable groupWriteThrowable = writeSseEventGroup(sseConnection, clientSocketChannel, preSerializedGroup,
+							writeQueueElement.getEnqueuedAtNanos(), requestHandlerTimeoutScheduler);
+					if (groupWriteThrowable == null)
+						continue;
+					throwable = groupWriteThrowable;
+					if (groupWriteThrowable instanceof InterruptedException)
+						Thread.currentThread().interrupt();
+					break;
+				}
+
 				DefaultSseConnection.PreSerializedPayload preSerializedPayload =
 						writeQueueElement.getPreSerializedPayload();
 				if (preSerializedPayload == null)
@@ -2916,33 +3182,21 @@ final class DefaultSseServer implements SseServer {
 
 				payloadByteCount = payloadBytes.length;
 
-				queueDepth = writeQueue.size();
+				queueDepth = sseConnection.getPendingWriteCount();
 
 				long writeStartedNanos = System.nanoTime();
 				Throwable writeThrowable = null;
-				AtomicReference<SseWriteOutcome> writeOutcome = new AtomicReference<>();
+				AtomicReference<@Nullable SseWriteOutcome> writeOutcome = new AtomicReference<>();
 				TimeoutScheduler.ScheduledTask writeTimeoutTask = null;
 
 				// The final open check orders frame admission with terminal election.
 				// Only an admitted frame can start a write deadline or reach the socket.
 				boolean frameAdmitted = sseConnection.lifecycle.isOpen();
-				if (frameAdmitted && !getWriteTimeout().isZero() && requestHandlerTimeoutScheduler != null && !requestHandlerTimeoutScheduler.isShutdown()) {
-					writeTimeoutTask = requestHandlerTimeoutScheduler.schedule(() -> {
-						// Canceling a task cannot retract a callback already selected by
-						// the scheduler. Only the winning deadline may close this socket.
-						if (writeOutcome.get() != null) return;
-						SseWriteOutcome timedOut = SseWriteOutcome.timedOut();
-						if (!writeOutcome.compareAndSet(null, timedOut)) return;
-						// Elect the timeout before closing the socket. The concurrent
-						// peer-close reader must not reclassify our close as a disconnect.
-						terminateAfterWriteFailure(sseConnection, requireNonNull(timedOut.timeoutFailure()));
-					}, getWriteTimeout());
-				}
-
 				try {
-					if (frameAdmitted)
+					if (frameAdmitted) {
+						writeTimeoutTask = scheduleWriteDeadline(sseConnection, requestHandlerTimeoutScheduler, writeOutcome);
 						writeFully(clientSocketChannel, byteBuffer);
-					else
+					} else
 						writeThrowable = new ClosedChannelException();
 				} catch (Throwable t) {
 					writeThrowable = t;
@@ -3070,6 +3324,174 @@ final class DefaultSseServer implements SseServer {
 		} finally {
 			terminateConnection(registration, channelLock, throwable);
 		}
+	}
+
+	/**
+	 * Writes one event group that the writer has taken from the queue: one final open check, one write
+	 * deadline and one socket write for all of its frames. Lifecycle and metrics callbacks still run once
+	 * for each event.
+	 *
+	 * @return the write failure that ends this connection's writer, or {@code null} if every frame was written
+	 */
+	private @Nullable Throwable writeSseEventGroup(@NonNull DefaultSseConnection sseConnection,
+			@NonNull SocketChannel clientSocketChannel,
+			DefaultSseConnection.@NonNull PreSerializedGroup preSerializedGroup,
+			long enqueuedAtNanos,
+			@Nullable TimeoutScheduler requestHandlerTimeoutScheduler) {
+		requireNonNull(sseConnection);
+		requireNonNull(preSerializedGroup);
+
+		SseConnection connectionSnapshot = sseConnection.getSnapshot();
+		Request connectionRequest = connectionSnapshot.getRequest();
+		ResourceMethod connectionResourceMethod = connectionSnapshot.getResourceMethod();
+		int eventCount = preSerializedGroup.getEventCount();
+		// The group left the queue as one element, but its events after the first still count as pending
+		// writes, as they would if queued separately. Each stops counting when the frame before it has been
+		// accepted by the socket, which is when the writer would have taken it from the queue.
+		int[] pendingEventsHeld = {eventCount - 1};
+		// The events whose will-write callbacks ran. Each of them gets one did-write or failed-write callback.
+		int announcedCount = eventCount;
+
+		for (int i = 0; i < eventCount; i++) {
+			// A connection that closed during an earlier callback will not admit the group. As for events
+			// queued separately behind a failed write, the rest report nothing.
+			if (i > 0 && !sseConnection.lifecycle.isOpen()) {
+				announcedCount = i;
+				break;
+			}
+
+			SseEvent sseEvent = preSerializedGroup.getSseEvent(i);
+
+			try (LifecycleExecutionContext.Scope ignored = getLifecycleAdapter().enterCallbackExecution()) {
+				getLifecycleObserver().willWriteSseEvent(connectionSnapshot, sseEvent);
+			} catch (Throwable t) {
+				safelyLog(LogEvent.with(LogEventType.LIFECYCLE_OBSERVER_WILL_WRITE_SSE_FAILED, format("An exception occurred while invoking %s::willWriteSseEvent", LifecycleObserver.class.getSimpleName()))
+						.throwable(t)
+						.build());
+			}
+
+			safelyCollectMetrics(
+					"An exception occurred while invoking MetricsCollector::willWriteSseEvent",
+					connectionRequest,
+					connectionResourceMethod,
+					(metricsCollector) -> metricsCollector.willWriteSseEvent(connectionSnapshot, sseEvent));
+		}
+
+		Duration deliveryLag = enqueuedAtNanos > 0L
+				? Duration.ofNanos(Math.max(0L, System.nanoTime() - enqueuedAtNanos)) : null;
+		int pendingWrites = sseConnection.getPendingWriteCount();
+		int queueDepthBehindGroup = Math.max(0, pendingWrites - pendingEventsHeld[0]);
+		ByteBuffer byteBuffer = ByteBuffer.wrap(preSerializedGroup.getPayloadBytes());
+
+		long writeStartedNanos = System.nanoTime();
+		Throwable writeThrowable = null;
+		AtomicReference<@Nullable SseWriteOutcome> writeOutcome = new AtomicReference<>();
+		TimeoutScheduler.ScheduledTask writeTimeoutTask = null;
+
+		// The final open check orders admission of the whole group with terminal election.
+		// Only an admitted group can start its one write deadline or reach the socket.
+		boolean groupAdmitted = sseConnection.lifecycle.isOpen();
+
+		try {
+			if (groupAdmitted) {
+				writeTimeoutTask = scheduleWriteDeadline(sseConnection, requestHandlerTimeoutScheduler, writeOutcome);
+				writeGroupFully(clientSocketChannel, byteBuffer, sseConnection, preSerializedGroup, pendingEventsHeld);
+			} else
+				writeThrowable = new ClosedChannelException();
+		} catch (Throwable t) {
+			writeThrowable = t;
+		} finally {
+			// Whatever the outcome, nothing of this group is pending any longer.
+			sseConnection.releaseGroupSurplus(pendingEventsHeld[0]);
+			pendingEventsHeld[0] = 0;
+			writeOutcome.compareAndSet(null, SseWriteOutcome.completed());
+			cancelTimeout(writeTimeoutTask);
+			SocketTimeoutException timeoutFailure = requireNonNull(writeOutcome.get()).timeoutFailure();
+			if (timeoutFailure != null
+					&& (writeThrowable == null || socketFailureCause(writeThrowable) instanceof ClosedChannelException)) {
+				writeThrowable = timeoutFailure;
+			}
+
+			Duration writeDuration = Duration.ofNanos(Math.max(0L,
+					System.nanoTime() - writeStartedNanos));
+			Throwable writeThrowableSnapshot = socketFailureCause(writeThrowable);
+			if (groupAdmitted && writeThrowableSnapshot != null)
+				terminateAfterWriteFailure(sseConnection, requireNonNull(writeThrowable));
+
+			// On failure, the frame in flight is the first one the socket did not accept in full, or the
+			// last frame when the failure was elected after every byte was accepted. Earlier frames were
+			// written; the frame in flight and those after it were not.
+			int firstFailedIndex = eventCount;
+			if (writeThrowableSnapshot != null) {
+				int acceptedBytes = byteBuffer.position();
+				firstFailedIndex = eventCount - 1;
+				for (int i = 0; i < eventCount; i++) {
+					if (preSerializedGroup.getFrameEndOffset(i) > acceptedBytes) {
+						firstFailedIndex = i;
+						break;
+					}
+				}
+			}
+
+			for (int i = 0; i < announcedCount; i++) {
+				SseEvent sseEvent = preSerializedGroup.getSseEvent(i);
+				Duration deliveryLagSnapshot = deliveryLag;
+				Integer payloadByteCountSnapshot = preSerializedGroup.getFrameByteCount(i);
+				// As for separately queued events, the events still to be written count as pending. A group
+				// that was not admitted reports the count as read, as a single event in that position does.
+				Integer queueDepthSnapshot = groupAdmitted ? queueDepthBehindGroup + (eventCount - 1 - i) : pendingWrites;
+
+				if (i >= firstFailedIndex) {
+					Throwable frameFailure = requireNonNull(writeThrowableSnapshot);
+
+					try (LifecycleExecutionContext.Scope ignored = getLifecycleAdapter().enterCallbackExecution()) {
+						getLifecycleObserver().didFailToWriteSseEvent(connectionSnapshot, sseEvent, writeDuration, frameFailure);
+					} catch (Throwable t) {
+						safelyLog(LogEvent.with(LogEventType.LIFECYCLE_OBSERVER_DID_WRITE_SSE_FAILED, format("An exception occurred while invoking %s::didFailToWriteSseEvent", LifecycleObserver.class.getSimpleName()))
+								.throwable(t)
+								.build());
+					}
+
+					safelyCollectMetrics(
+							"An exception occurred while invoking MetricsCollector::didFailToWriteSseEvent",
+							connectionRequest,
+							connectionResourceMethod,
+							(metricsCollector) -> metricsCollector.didFailToWriteSseEvent(
+									connectionSnapshot,
+									sseEvent,
+									writeDuration,
+									frameFailure,
+									deliveryLagSnapshot,
+									payloadByteCountSnapshot,
+									queueDepthSnapshot));
+				} else {
+					try (LifecycleExecutionContext.Scope ignored = getLifecycleAdapter().enterCallbackExecution()) {
+						getLifecycleObserver().didWriteSseEvent(connectionSnapshot, sseEvent, writeDuration);
+					} catch (Throwable t) {
+						safelyLog(LogEvent.with(LogEventType.LIFECYCLE_OBSERVER_DID_WRITE_SSE_FAILED, format("An exception occurred while invoking %s::didWriteSseEvent", LifecycleObserver.class.getSimpleName()))
+								.throwable(t)
+								.build());
+					}
+
+					safelyCollectMetrics(
+							"An exception occurred while invoking MetricsCollector::didWriteSseEvent",
+							connectionRequest,
+							connectionResourceMethod,
+							(metricsCollector) -> metricsCollector.didWriteSseEvent(
+									connectionSnapshot,
+									sseEvent,
+									writeDuration,
+									deliveryLagSnapshot,
+									payloadByteCountSnapshot,
+									queueDepthSnapshot));
+				}
+			}
+
+			if (groupAdmitted && writeThrowableSnapshot != null)
+				recordWriteTransportFailure(requireNonNull(writeThrowable));
+		}
+
+		return writeThrowable;
 	}
 
 	private void terminateAfterWriteFailure(@NonNull DefaultSseConnection connection, @NonNull Throwable failure) {
@@ -3603,6 +4025,13 @@ final class DefaultSseServer implements SseServer {
 		private final int queueCapacity;
 		// Written while holding the lifecycle's open-state lock or after termination has excluded all writers.
 		private @Nullable ArrayDeque<@NonNull WriteQueueElement> replayBroadcasts;
+		// Events held in replayBroadcasts beyond one for each of its elements. Guarded as replayBroadcasts is.
+		private int replayGroupSurplus;
+		// Pending writes beyond one for each element of writeQueue: an event group is one element but each of
+		// its events counts as one pending write. Raised under the open-state lock before the group is offered.
+		// The writer lowers it as the group's frames are accepted by the socket, so pending writes are counted
+		// as they are for the same events queued separately.
+		private final @NonNull AtomicInteger groupSurplus = new AtomicInteger();
 		private @Nullable SseReplayOverflowException replayOverflow;
 		private @Nullable Runnable replayRegistrationCleanup;
 		@NonNull
@@ -3659,10 +4088,76 @@ final class DefaultSseServer implements SseServer {
 			}
 		}
 
+		/** Two or more encoded events that are admitted and written as one unit. */
+		@ThreadSafe
+		static final class PreSerializedGroup {
+			private final @NonNull SseEvent @NonNull [] sseEvents;
+			private final int @NonNull [] frameEndOffsets;
+			private final @NonNull Integer @NonNull [] frameByteCounts;
+			private final byte @NonNull [] payloadBytes;
+
+			PreSerializedGroup(@NonNull PreSerializedPayload @NonNull [] payloads) {
+				requireNonNull(payloads);
+				if (payloads.length < 2)
+					throw new IllegalStateException("An event group must hold at least two events");
+
+				SseEvent[] sseEvents = new SseEvent[payloads.length];
+				int[] frameEndOffsets = new int[payloads.length];
+				Integer[] frameByteCounts = new Integer[payloads.length];
+				int totalBytes = 0;
+
+				for (int i = 0; i < payloads.length; i++) {
+					SseEvent sseEvent = payloads[i].getSseEvent();
+					if (sseEvent == null)
+						throw new IllegalStateException("An event group can hold only server-sent events");
+					sseEvents[i] = sseEvent;
+					totalBytes = Math.addExact(totalBytes, payloads[i].getPayloadBytes().length);
+					frameEndOffsets[i] = totalBytes;
+					frameByteCounts[i] = payloads[i].getPayloadBytes().length;
+				}
+
+				byte[] payloadBytes = new byte[totalBytes];
+				for (int i = 0; i < payloads.length; i++) {
+					byte[] frame = payloads[i].getPayloadBytes();
+					System.arraycopy(frame, 0, payloadBytes, frameEndOffsets[i] - frame.length, frame.length);
+				}
+
+				this.sseEvents = sseEvents;
+				this.frameEndOffsets = frameEndOffsets;
+				this.frameByteCounts = frameByteCounts;
+				this.payloadBytes = payloadBytes;
+			}
+
+			int getEventCount() {
+				return this.sseEvents.length;
+			}
+
+			@NonNull
+			SseEvent getSseEvent(int index) {
+				return this.sseEvents[index];
+			}
+
+			/** The offset in {@link #getPayloadBytes()} just past the frame at {@code index}. */
+			int getFrameEndOffset(int index) {
+				return this.frameEndOffsets[index];
+			}
+
+			@NonNull
+			Integer getFrameByteCount(int index) {
+				return this.frameByteCounts[index];
+			}
+
+			byte @NonNull [] getPayloadBytes() {
+				return this.payloadBytes;
+			}
+		}
+
 		@ThreadSafe
 		static final class WriteQueueElement {
 			@Nullable
 			private final PreSerializedPayload preSerializedPayload;
+			@Nullable
+			private final PreSerializedGroup preSerializedGroup;
 			private final boolean poisonPill;
 			private final long enqueuedAtNanos;
 
@@ -3673,6 +4168,20 @@ final class DefaultSseServer implements SseServer {
 																															 long enqueuedAtNanos) {
 				requireNonNull(preSerializedPayload);
 				return new WriteQueueElement(preSerializedPayload, false, enqueuedAtNanos);
+			}
+
+			@NonNull
+			public static WriteQueueElement withPreSerializedGroup(@NonNull PreSerializedGroup preSerializedGroup,
+																														 long enqueuedAtNanos) {
+				return new WriteQueueElement(requireNonNull(preSerializedGroup), enqueuedAtNanos);
+			}
+
+			private WriteQueueElement(@NonNull PreSerializedGroup preSerializedGroup,
+																long enqueuedAtNanos) {
+				this.preSerializedPayload = null;
+				this.preSerializedGroup = preSerializedGroup;
+				this.poisonPill = false;
+				this.enqueuedAtNanos = enqueuedAtNanos;
 			}
 
 			@NonNull
@@ -3692,6 +4201,7 @@ final class DefaultSseServer implements SseServer {
 				}
 
 				this.preSerializedPayload = preSerializedPayload;
+				this.preSerializedGroup = null;
 				this.poisonPill = poisonPill;
 				this.enqueuedAtNanos = enqueuedAtNanos;
 			}
@@ -3699,6 +4209,17 @@ final class DefaultSseServer implements SseServer {
 			@Nullable
 			public PreSerializedPayload getPreSerializedPayload() {
 				return this.preSerializedPayload;
+			}
+
+			@Nullable
+			public PreSerializedGroup getPreSerializedGroup() {
+				return this.preSerializedGroup;
+			}
+
+			/** How many pending writes this element counts as: one for each event it carries. */
+			int getPendingWriteCount() {
+				PreSerializedGroup group = this.preSerializedGroup;
+				return group == null ? 1 : group.getEventCount();
 			}
 
 			public long getEnqueuedAtNanos() {
@@ -3743,6 +4264,9 @@ final class DefaultSseServer implements SseServer {
 					this.replayRegistrationCleanup = null;
 				}
 				this.writeQueue.clear();
+				// The events of the groups just discarded are no longer pending either.
+				this.groupSurplus.set(0);
+				this.replayGroupSurplus = 0;
 				boolean poisonQueued = this.writeQueue.offer(WriteQueueElement.poisonPill());
 				try {
 					this.socketChannel.close();
@@ -3756,25 +4280,70 @@ final class DefaultSseServer implements SseServer {
 
 		// Called under lifecycle.whileOpen/runIfOpen. A replay overflow forbids activation,
 		// even if a publisher has not yet completed termination outside the lock.
+		//
+		// Each event of an event group counts as one pending write. A group that does not fit is refused
+		// without marking a replay overflow: the caller then offers its events one at a time, which applies
+		// the single-event rules below to the event that does not fit.
 		private boolean offer(@NonNull WriteQueueElement element, boolean broadcast) {
-			if (this.replayBroadcasts == null)
-				return this.writeQueue.offer(element);
+			int surplus = element.getPendingWriteCount() - 1;
+			if (this.replayBroadcasts == null) {
+				// A single write with no group ahead of it takes the queue's own bound.
+				if (surplus == 0 && this.groupSurplus.get() == 0)
+					return this.writeQueue.offer(element);
+				return offerCountingEvents(element, surplus);
+			}
 			if (this.replayOverflow != null)
 				throw this.replayOverflow;
-			if (this.writeQueue.remainingCapacity() <= this.replayBroadcasts.size()) {
+			int free = this.writeQueue.remainingCapacity() - this.groupSurplus.get()
+					- this.replayBroadcasts.size() - this.replayGroupSurplus;
+			if (free <= surplus) {
+				if (surplus > 0)
+					return false;
 				this.replayOverflow = new SseReplayOverflowException();
 				throw this.replayOverflow;
 			}
-			if (broadcast)
+			if (broadcast) {
 				this.replayBroadcasts.addLast(element);
-			else
+				this.replayGroupSurplus += surplus;
+			} else {
+				// Room was proved above under the open-state lock, and the writer only removes.
+				if (surplus > 0)
+					this.groupSurplus.addAndGet(surplus);
 				this.writeQueue.add(element);
+			}
 			return true;
+		}
+
+		private boolean offerCountingEvents(@NonNull WriteQueueElement element, int surplus) {
+			if (this.writeQueue.remainingCapacity() - this.groupSurplus.get() <= surplus)
+				return false;
+			// Publish the surplus first, so that the writer's release can never precede it.
+			if (surplus > 0)
+				this.groupSurplus.addAndGet(surplus);
+			if (this.writeQueue.offer(element))
+				return true;
+			if (surplus > 0)
+				this.groupSurplus.addAndGet(-surplus);
+			return false;
+		}
+
+		// Called by the writer for events of a group it has taken from the queue.
+		private void releaseGroupSurplus(int surplus) {
+			// Termination clears the count together with the queue, so a later release stops at zero.
+			if (surplus > 0)
+				this.groupSurplus.accumulateAndGet(surplus, (held, released) -> Math.max(0, held - released));
+		}
+
+		/** Pending application writes, with each event of a queued event group counted separately. */
+		private int getPendingWriteCount() {
+			return this.writeQueue.size() + this.groupSurplus.get();
 		}
 
 		private void finishReplay() {
 			if (this.replayOverflow != null)
 				throw this.replayOverflow;
+			this.groupSurplus.addAndGet(this.replayGroupSurplus);
+			this.replayGroupSurplus = 0;
 			this.writeQueue.addAll(requireNonNull(this.replayBroadcasts));
 			this.replayBroadcasts = null;
 			this.replayRegistrationCleanup = null;
@@ -3924,7 +4493,8 @@ final class DefaultSseServer implements SseServer {
 		DefaultSseUnicaster(@NonNull Request request,
 				@NonNull BlockingQueue<DefaultSseConnection.@NonNull WriteQueueElement> writeQueue,
 				@NonNull ManagedSseLifecycle lifecycle) {
-			this(request, writeQueue::offer, lifecycle);
+			// A bare queue counts elements, not events. Refusing groups makes unicastEvents offer each event.
+			this(request, element -> element.getPreSerializedGroup() == null && writeQueue.offer(element), lifecycle);
 		}
 
 		private DefaultSseUnicaster(@NonNull Request request,
@@ -3947,6 +4517,36 @@ final class DefaultSseServer implements SseServer {
 			synchronized (this.initializerLock) { requireInitializingUnderLock(); }
 			enqueue(DefaultSseConnection.WriteQueueElement.withPreSerializedPayload(
 					preSerializeSseEvent(sseEvent), System.nanoTime()));
+		}
+
+		@Override public void unicastEvents(@NonNull List<@NonNull SseEvent> sseEvents) {
+			List<SseEvent> events = List.copyOf(requireNonNull(sseEvents));
+			if (events.isEmpty())
+				return;
+			synchronized (this.initializerLock) { requireInitializingUnderLock(); }
+			SseEventUnits units = new SseEventUnits(events);
+			for (DefaultSseConnection.PreSerializedPayload[] unit = units.next(); unit != null; unit = units.next()) {
+				long enqueuedAtNanos = System.nanoTime();
+				if (unit.length > 1 && offerGroup(DefaultSseConnection.WriteQueueElement.withPreSerializedGroup(
+						new DefaultSseConnection.PreSerializedGroup(unit), enqueuedAtNanos)))
+					continue;
+				// A single event, or a group that does not fit: the per-event path applies the capacity
+				// rules and the failure handling of unicastEvent to the event that does not fit.
+				for (DefaultSseConnection.PreSerializedPayload payload : unit)
+					enqueue(DefaultSseConnection.WriteQueueElement.withPreSerializedPayload(payload, enqueuedAtNanos));
+			}
+		}
+
+		private boolean offerGroup(DefaultSseConnection.@NonNull WriteQueueElement element) {
+			try {
+				synchronized (this.initializerLock) {
+					requireInitializingUnderLock();
+					return this.lifecycle.whileOpen(() -> this.queueOffer.test(element));
+				}
+			} catch (SseReplayOverflowException overflow) {
+				this.lifecycle.terminate(StreamTerminationReason.BACKPRESSURE, overflow);
+				throw overflow;
+			}
 		}
 
 		@Override public void unicastComment(@NonNull SseComment sseComment) {

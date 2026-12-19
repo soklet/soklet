@@ -31,6 +31,7 @@ import java.lang.reflect.Parameter;
 import java.lang.reflect.Type;
 import java.lang.reflect.TypeVariable;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -65,7 +66,11 @@ public final class ResourceMethod {
 	@NonNull
 	private final Boolean sseEventSource;
 	private final int hashCode;
-	private volatile boolean bindingsValidated;
+	// Keep immutable reflection metadata with the exact resource class and path
+	// it was validated for. Dynamic methods can be collected with their plans.
+	@Nullable
+	private volatile List<ResourceMethodBindingValidation.@NonNull Binding> validatedBindings;
+	private volatile boolean injectionTypesValidated;
 
 	/**
 	 * Vends a <em>Resource Method</em> given its unique components.
@@ -235,12 +240,25 @@ public final class ResourceMethod {
 		return this.hashCode;
 	}
 
-	boolean hasValidatedBindings() {
-		return this.bindingsValidated;
+	@Nullable
+	List<ResourceMethodBindingValidation.@NonNull Binding> validatedBindings() {
+		return this.validatedBindings;
 	}
 
-	void markBindingsValidated() {
-		this.bindingsValidated = true;
+	@NonNull
+	List<ResourceMethodBindingValidation.@NonNull Binding> cacheValidatedBindings(
+			@NonNull List<ResourceMethodBindingValidation.@NonNull Binding> bindings) {
+		var immutable = List.copyOf(bindings);
+		this.validatedBindings = immutable;
+		return immutable;
+	}
+
+	boolean hasValidatedInjectionTypes() {
+		return this.injectionTypesValidated;
+	}
+
+	void markInjectionTypesValidated() {
+		this.injectionTypesValidated = true;
 	}
 
 	/**

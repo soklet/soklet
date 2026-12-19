@@ -188,13 +188,16 @@ final class SokletFrameworkSetup {
 
 	static void validateNoRemovedHttpServerInjection(
 			@NonNull ResourceMethod resourceMethod) {
-		Parameter[] parameters = requireNonNull(resourceMethod).getBindingMethod().getParameters();
+		if (requireNonNull(resourceMethod).hasValidatedInjectionTypes())
+			return;
+		Parameter[] parameters = resourceMethod.getBindingMethod().getParameters();
 		for (Parameter parameter : parameters) {
 			Type normalizedType = normalizedParameterType(resourceMethod.getBindingParameterType(parameter));
 			if (isRemovedHttpServerInjectionType(normalizedType))
 				throw unsupportedHttpServerParameter(resourceMethod, parameter,
 						normalizedType);
 		}
+		resourceMethod.markInjectionTypesValidated();
 	}
 
 	static void validateConfiguredResourceMethod(@NonNull SokletConfig config, @NonNull ResourceMethod resourceMethod) {

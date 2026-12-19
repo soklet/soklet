@@ -53,18 +53,40 @@ final class McpWireResult {
 	private final McpJsonObject precomputedJsonObject;
 	@Nullable
 	private final McpJsonObject compatibilityMirrorFallbackFields;
+	@Nullable
+	private final McpLargeMirror largeMirror;
+	private final int fieldBytes;
+
+	int fieldBytes() {
+		return fieldBytes;
+	}
+
+	@Nullable
+	McpLargeMirror largeMirror() {
+		return largeMirror;
+	}
+
+	@NonNull
+	static McpWireResult withLargeMirror(@NonNull McpLargeMirror mirror,
+			@NonNull Optional<@NonNull McpResultMetadata> metadata) {
+		return new McpWireResult(McpResultType.COMPLETE, mirror.fields(), metadata,
+				null, mirror.fallback(), mirror, 0);
+	}
 
 	private McpWireResult(@NonNull McpResultType resultType,
 			@NonNull McpJsonObject fields,
 			@NonNull Optional<@NonNull McpResultMetadata> metadata) {
-		this(resultType, fields, metadata, null, null);
+		this(resultType, fields, metadata, null, null, null, 0);
 	}
 
 	private McpWireResult(@NonNull McpResultType resultType,
 			@NonNull McpJsonObject fields,
 			@NonNull Optional<@NonNull McpResultMetadata> metadata,
 			@Nullable McpJsonObject precomputedJsonObject,
-			@Nullable McpJsonObject compatibilityMirrorFallbackFields) {
+			@Nullable McpJsonObject compatibilityMirrorFallbackFields,
+			@Nullable McpLargeMirror largeMirror, int fieldBytes) {
+		this.fieldBytes = fieldBytes;
+		this.largeMirror = largeMirror;
 		this.resultType = requireNonNull(resultType);
 		this.fields = McpProtocolSupport.requireExtensionFields(
 				fields, Set.of("resultType", "_meta"));
@@ -91,7 +113,7 @@ final class McpWireResult {
 		requireNonNull(source);
 		requireNonNull(precomputedJsonObject);
 		return new McpWireResult(source.resultType, source.fields, source.metadata,
-				precomputedJsonObject, source.compatibilityMirrorFallbackFields);
+				precomputedJsonObject, source.compatibilityMirrorFallbackFields, null, 0);
 	}
 
 	/**
@@ -116,7 +138,8 @@ final class McpWireResult {
 				? Optional.empty() : Optional.of(merged);
 		return new McpWireResult(requiredSource.resultType, requiredSource.fields,
 				optionalMerged, requiredSource.precomputedJsonObject,
-				requiredSource.compatibilityMirrorFallbackFields);
+				requiredSource.compatibilityMirrorFallbackFields, requiredSource.largeMirror,
+				requiredSource.fieldBytes);
 	}
 
 	@NonNull
@@ -139,8 +162,16 @@ final class McpWireResult {
 			@NonNull McpJsonObject mirroredFields,
 			@NonNull McpJsonObject unmirroredFields,
 			@NonNull Optional<@NonNull McpResultMetadata> metadata) {
+		return completeWithCompatibilityMirror(mirroredFields, unmirroredFields, metadata, 0);
+	}
+
+	@NonNull
+	static McpWireResult completeWithCompatibilityMirror(
+			@NonNull McpJsonObject mirroredFields,
+			@NonNull McpJsonObject unmirroredFields,
+			@NonNull Optional<@NonNull McpResultMetadata> metadata, int fieldBytes) {
 		return new McpWireResult(McpResultType.COMPLETE, mirroredFields, metadata,
-				null, unmirroredFields);
+				null, unmirroredFields, null, fieldBytes);
 	}
 
 	@NonNull

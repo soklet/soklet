@@ -2428,15 +2428,16 @@ final class DefaultMcpServer implements McpServer {
 					"A successful MCP tool result with an output schema must include structured content.");
 		var retained = projection != null && structuredContent.isPresent()
 				? projection.protocolTreeFor(structuredContent.orElseThrow()) : null;
-		if (structuredContent.isPresent()
-				&& !tool.isStructuredOutputValid(structuredContent.orElseThrow(), retained))
+		int validatedBytes = structuredContent.isPresent()
+				? tool.validatedOutputBytes(structuredContent.orElseThrow(), retained) : 0;
+		if (validatedBytes < 0)
 			throw new IllegalArgumentException(
 					"MCP structured tool output does not satisfy its output schema.");
 		if (structuredContent.isPresent()
 				&& sanitizedOutput.getContent().isEmpty()
 				&& !sanitizedOutput.isError())
 			return new ToolInvocationResult.Structured(structuredContent.orElseThrow(),
-					sanitizedResult.getMetadata(), retained);
+					sanitizedResult.getMetadata(), retained, validatedBytes);
 
 		return ToolInvocationResult.complete(toolOutputFields(sanitizedOutput),
 				sanitizedResult.getMetadata());
@@ -4314,8 +4315,17 @@ final class DefaultMcpServer implements McpServer {
 		// and any in-progress ordinary append. Incoming slots share this cap.
 		private volatile int committed;
 
+		// The disabled collector is a final, framework-owned no-op. Keep the
+		// request scopes and lifecycle gates, but retain no pending callbacks.
+		// Every other collector, including the default, uses the ordered queue.
+		private boolean disabled() {
+			return metricsCollector instanceof DisabledMetricsCollector;
+		}
+
 		private void reserve(McpApplicationExecutionObserver.@NonNull HandlerEvent kind,
 				@Nullable RequestMetricSequence sequence) {
+			if (disabled())
+				return;
 			HandlerReservation slot = new HandlerReservation(kind, sequence, this.currentTransition.get());
 			synchronized (this.reservations) {
 				if (this.committed + this.incoming.size() >= MAXIMUM_PENDING_MCP_METRIC_EVENTS)
@@ -4390,6 +4400,8 @@ final class DefaultMcpServer implements McpServer {
 		}
 
 		private McpApplicationExecutionObserver.@NonNull MetricDeferral beginTransitionDeferral() {
+			if (disabled())
+				return (McpApplicationExecutionObserver.SelfSignalingMetricDeferral) () -> {};
 			MetricTransition transition;
 			synchronized (this.lock) {
 				transition = currentTransitionWhileLocked();
@@ -4469,6 +4481,8 @@ final class DefaultMcpServer implements McpServer {
 				sequence = null;
 			McpMetricEventDeliveryEntry entry =
 					new McpMetricEventDeliveryEntry(event, sequence);
+			if (disabled())
+				return entry;
 			synchronized (this.lock) {
 				publishWhileLocked(true);
 				if (this.pendingEvents.size() >= MAXIMUM_PENDING_MCP_METRIC_EVENTS) {
@@ -4506,6 +4520,8 @@ final class DefaultMcpServer implements McpServer {
 
 		private void recordAndDrain(@NonNull McpMetricsEvent event,
 				@Nullable RequestMetricSequence sequence) {
+			if (disabled())
+				return;
 			record(event, false, sequence);
 			drain();
 			signalAsynchronousDrainIfNeeded();
@@ -4522,7 +4538,7 @@ final class DefaultMcpServer implements McpServer {
 				while (iterator.hasNext()) {
 					if (iterator.next() == requiredEntry) {
 						iterator.remove();
-						this.committed--;
+						this.committed = this.pendingEvents.size();
 						this.deferredEvents.remove(requiredEntry);
 						return;
 					}
@@ -4541,6 +4557,8 @@ final class DefaultMcpServer implements McpServer {
 		}
 
 		private void drain(boolean asynchronous) {
+			if (disabled())
+				return;
 			boolean deliveryClaimed = false;
 			Thread currentThread = Thread.currentThread();
 			try {
@@ -4620,7 +4638,7 @@ final class DefaultMcpServer implements McpServer {
 						&& withheldSequences.contains(entry.sequence()))
 					continue;
 				iterator.remove();
-				this.committed--;
+				this.committed = this.pendingEvents.size();
 				this.deferredEvents.remove(entry);
 				return entry;
 			}
@@ -4635,6 +4653,8 @@ final class DefaultMcpServer implements McpServer {
 		}
 
 		private void signalAsynchronousDrainIfNeeded() {
+			if (disabled())
+				return;
 			boolean signal;
 			synchronized (this.lock) {
 				signal = this.deferralDepth == 0 && !this.delivering

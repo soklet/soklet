@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Queue;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -250,6 +251,7 @@ class ConnectionEventLoop {
     private final @NonNull Selector selector;
     private final @NonNull Thread thread;
     private final @NonNull AtomicInteger connectionCount;
+    private final @NonNull Random batchOrder = new Random(42L);
     private final @NonNull AtomicInteger pendingRegistrationCount;
     private final @NonNull AtomicBoolean registrationsClosed;
     private final @NonNull Object lifecycleLock;
@@ -2132,7 +2134,6 @@ class ConnectionEventLoop {
 
     private void doStart() throws IOException {
         java.util.ArrayList<SelectionKey> batch = new java.util.ArrayList<>(64);
-        java.util.Random rng = new java.util.Random(42L);
         while (!stop.get()) {
             // Interrupts are not this loop's shutdown signal; stop + wakeup is.
             // A stray callback interrupt must not make select spin forever.
@@ -2145,7 +2146,7 @@ class ConnectionEventLoop {
                 it.remove();
             }
             int count = batch.size();
-            int index = count > 1 ? rng.nextInt(count) : 0;
+            int index = count > 1 ? batchOrder.nextInt(count) : 0;
             for (int remaining = count; remaining > 0; remaining--) {
                 SelectionKey selKey = batch.get(index);
                 if (++index == count) index = 0;

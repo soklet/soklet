@@ -273,13 +273,21 @@ public final class McpRuntimeTypedSchemaBridge<T> {
 	/** A typed binder checks binding limits. The final sanitized result must also meet production JSON writer limits. */
 	public boolean isValidOutput(@NonNull McpJsonValue value,
 			com.soklet.internal.mcp.protocol.@Nullable McpJsonValue retainedTree) {
-		if (retainedTree == null) return isValid(value);
+		return validatedOutputBytes(value, retainedTree) >= 0;
+	}
+
+	/** Negative for invalid output, zero for a valid replacement, otherwise the retained tree's size. */
+	public int validatedOutputBytes(@NonNull McpJsonValue value,
+			com.soklet.internal.mcp.protocol.@Nullable McpJsonValue retainedTree) {
+		if (retainedTree == null)
+			return isValid(value) ? 0 : -1;
+		int bytes;
 		try {
-			McpPublicJsonValueConverter.validateRetainedOutput(retainedTree);
+			bytes = McpPublicJsonValueConverter.validatedRetainedBytes(retainedTree);
 		} catch (IllegalArgumentException exception) {
-			return false;
+			return -1;
 		}
-		return validationOutcome(retainedTree) instanceof McpSchemaValidationOutcome.Valid;
+		return validationOutcome(retainedTree) instanceof McpSchemaValidationOutcome.Valid ? bytes : -1;
 	}
 
 	@NonNull

@@ -234,6 +234,43 @@ public class McpToolOutputSanitizerPublicRuntimeTests {
 	}
 
 	@Test
+	public void typedMirrorsUseOnlySanitizedContentOnBothSidesOfTheReuseLimit()
+			throws Exception {
+		String original = "original-" + "海".repeat(512);
+		String replacement = "replacement-" + "海".repeat(512);
+		String large = "海".repeat(50_000);
+		McpToolRegistration<TypedArguments> tool = McpToolRegistration
+				.withName("document", Set.of(McpProtocolVersion.V2026_07_28))
+				.argumentAndOutputTypes(TypedArguments.class, TypedResult.class)
+				.handler((request, arguments, features) -> new TypedResult(
+						arguments.getConvertedArguments().mode().equals("large") ? large : original))
+				.build();
+		McpToolResultSanitizer sanitizer = (request, name, arguments, result) -> {
+			if (!arguments.find("mode").orElseThrow().equals(McpJsonString.fromValue("replace")))
+				return result;
+			McpJsonObject sanitized = McpJsonObject.builder().put("value", replacement).build();
+			return result.toBuilder().payload(McpToolOutput.fromStructuredContent(sanitized)).build();
+		};
+		McpServer server = server(List.of(tool), McpHandlerInterceptor.passThroughInstance(), sanitizer);
+		Soklet.run(managedSokletConfig(server), () -> {
+			int port = boundPort(server);
+			for (String mode : List.of("keep", "replace", "large")) {
+				HttpResponse<String> response = call(port, mode, "document", "{\"mode\":\"" + mode + "\"}");
+				assertSuccess(response, mode);
+				String expected = switch (mode) {
+					case "replace" -> replacement;
+					case "large" -> large;
+					default -> original;
+				};
+				assertContains(response.body(), "\"structuredContent\":{\"value\":\"" + expected + "\"}");
+				assertContains(response.body(), "\"text\":\"{\\\"value\\\":\\\"" + expected + "\\\"}\"");
+				if (mode.equals("replace"))
+					Assertions.assertFalse(response.body().contains(original));
+			}
+		});
+	}
+
+	@Test
 	public void equalTypedReplacementPreservesSanitizedMemberOrderAndDecimalScale()
 			throws Exception {
 		List<McpToolRegistration<?>> tools = new ArrayList<>();

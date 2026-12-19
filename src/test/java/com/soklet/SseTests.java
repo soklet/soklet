@@ -4205,7 +4205,7 @@ public class SseTests {
 		}
 	}
 
-	private static class PartialWriteSocketChannel extends SocketChannel {
+	static class PartialWriteSocketChannel extends SocketChannel {
 		private final ByteArrayOutputStream output;
 		private final int maxBytesPerWrite;
 

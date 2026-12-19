@@ -84,7 +84,23 @@ public final class McpJsonCodec {
 
 	/** Checks all writer limits without retaining a second byte representation. */
 	void validateEncodable(@NonNull McpJsonValue value) {
-		new JsonWriter(new CountingUtf8Writer(limits.maximumOutputBytes())).write(requireNonNull(value));
+		validatedByteCount(value);
+	}
+
+	int validatedByteCount(@NonNull McpJsonValue value) {
+		CountingUtf8Writer counter = new CountingUtf8Writer(limits.maximumOutputBytes());
+		new JsonWriter(counter).write(requireNonNull(value));
+		return counter.count;
+	}
+
+	// A validated count is only an allocation hint. The normal writer still
+	// enforces every limit, and a mismatch must never pad or truncate a body.
+	byte @NonNull [] toUtf8Bytes(@NonNull McpJsonValue value, int expectedBytes) {
+		if (expectedBytes < 1 || expectedBytes > limits.maximumOutputBytes())
+			return toUtf8Bytes(value);
+		BoundedUtf8Writer writer = new BoundedUtf8Writer(limits.maximumOutputBytes(), expectedBytes);
+		new JsonWriter(writer).write(requireNonNull(value));
+		return writer.size == writer.bytes.length ? writer.bytes : writer.toByteArray();
 	}
 
 	@NonNull
@@ -881,8 +897,12 @@ public final class McpJsonCodec {
 		private int size;
 
 		private BoundedUtf8Writer(int maximumBytes) {
+			this(maximumBytes, Math.min(maximumBytes, 256));
+		}
+
+		private BoundedUtf8Writer(int maximumBytes, int initialCapacity) {
 			this.maximumBytes = maximumBytes;
-			this.bytes = new byte[Math.min(maximumBytes, 256)];
+			this.bytes = new byte[initialCapacity];
 		}
 
 		@Override
