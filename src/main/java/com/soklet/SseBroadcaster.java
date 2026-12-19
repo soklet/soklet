@@ -135,7 +135,9 @@ public interface SseBroadcaster {
 	 * <li>If a connection closes before a unit is admitted, no event of the unit is written to it. The events whose
 	 * will-write callback already ran report a failed write and the rest report nothing.</li>
 	 * <li>If the write of a unit fails, every event of it that the socket did not accept in full reports a failed
-	 * write, where separately broadcast events behind a failed write report nothing.</li>
+	 * write, where separately broadcast events behind a failed write report nothing. If the write deadline
+	 * wins as the socket accepts the last byte, the last event reports a timeout even though the client
+	 * may receive it. A failed-write callback alone cannot establish whether a retry would duplicate it.</li>
 	 * <li>Events written as one unit share one write deadline and report the same write duration and delivery lag.
 	 * The will-write callbacks of a unit all run before it is written and its did-write callbacks after.</li>
 	 * <li>A connection takes a unit in one step. A report about one event, such as a drop on another connection, can

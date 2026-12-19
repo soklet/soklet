@@ -304,6 +304,11 @@ public final class MicrohttpResponse {
                                                     boolean ownsHeadBytes) throws IOException {
         if ((body != null || bodySourceFactory instanceof BufferBody) && !streaming
                 && bodyLength <= 32 * 1024 - headSize) {
+            if (ownsHeadBytes && body != null && body.length >= 8 * 1024) {
+                // Send the owned head and the stable body together without copying the entire payload.
+                WritableSource pair = new HeadAndBodySource(ByteBuffer.wrap(headBytes, 0, headSize), ByteBuffer.wrap(body));
+                return bodyTerminationState == null ? pair : new BodyTerminationWritableSource(pair, bodyTerminationState);
+            }
             int length = headSize + (int) bodyLength;
             byte[] combined = ownsHeadBytes && headBytes.length >= length
                     ? headBytes : Arrays.copyOf(headBytes, length);
@@ -322,6 +327,39 @@ public final class MicrohttpResponse {
         return new CompositeWritableSource(List.of(
                 new ByteBufferWritableSource(ByteBuffer.wrap(serializedHead)),
                 newBodySource()));
+    }
+
+    private static final class HeadAndBodySource implements WritableSource {
+        private final @NonNull ByteBuffer @NonNull [] buffers;
+
+        HeadAndBodySource(@NonNull ByteBuffer head, @NonNull ByteBuffer body) {
+            buffers = new ByteBuffer[]{head, body};
+        }
+
+        @Override
+        public long writeTo(@NonNull SocketChannel channel, long maxBytes) throws IOException {
+            if (maxBytes <= 0 || !hasRemaining()) return 0;
+            int headBytes = buffers[0].remaining();
+            boolean gather = headBytes > 0 && maxBytes > headBytes;
+            ByteBuffer last = maxBytes <= headBytes ? buffers[0] : buffers[1];
+            long budget = gather ? maxBytes - headBytes : maxBytes;
+            int limit = last.limit();
+            last.limit(last.position() + (int) Math.min(budget, last.remaining()));
+            try {
+                return gather ? SocketChannelIo.writeGathering(channel, buffers, 0, 2)
+                        : SocketChannelIo.write(channel, last);
+            } finally {
+                last.limit(limit);
+            }
+        }
+
+        @Override
+        public boolean hasRemaining() {
+            return buffers[0].hasRemaining() || buffers[1].hasRemaining();
+        }
+
+        @Override
+        public void close() {}
     }
 
     void closeStreamingBody(@NonNull StreamTerminationReason cancelationReason, @Nullable Throwable cause) throws IOException {

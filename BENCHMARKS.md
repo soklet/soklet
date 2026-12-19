@@ -55,6 +55,35 @@ finalization. See [`benchmarks/README.md`](benchmarks/README.md) for the
 producer/finalizer contract. An ad hoc local invocation remains exploratory
 and is not release evidence.
 
+### Mixed MCP traffic on one CPU
+
+Run the server and load generator on separate CPUs. Send small calls on a
+fixed schedule while other connections submit CPU-intensive tools. Try both
+your expected arrival rate and saturation. For the small calls, measure p99
+from the scheduled send time as well as from the actual send time. A single
+slow response on a reused connection can delay many subsequent sends. Report
+successful calls per second and HTTP 503 counts for each workload.
+
+For a CPU-bound listener, one comparison to try alongside the defaults is a
+small platform-thread pool with matching protocol and handler concurrency.
+This example keeps each stage at 160 active plus queued operations in total.
+
+```java
+var builder = com.soklet.McpServer.withPort(8082)
+    .protocolExecutorConcurrency(4)
+    .protocolExecutorQueueCapacity(156)
+    .requestHandlerConcurrency(4)
+    .requestHandlerQueueCapacity(156)
+    .requestHandlerExecutorServiceSupplier(
+        () -> java.util.concurrent.Executors.newFixedThreadPool(4));
+```
+
+The supplier creates a fresh executor for each listener generation. Soklet
+shuts it down. Four protocol workers allow only one direct catalog or initial
+subscription invocation to wait for a handler slot, down from eight with the
+defaults. Include those operations in your comparison if you use them.
+Handlers that wait for I/O may need substantially more concurrency.
+
 ## End-To-End HTTP Smoke Run
 
 The end-to-end benchmark starts a real Soklet instance on `127.0.0.1`, resolves annotated resource methods through `ResourceMethodResolver.fromClasses(...)`, and drives the embedded HTTP server with keep-alive client sockets.
@@ -119,6 +148,38 @@ The [HTTP streaming API qualification](https://github.com/soklet/soklet/blob/070
 preserves the earlier output-path throughput/allocation and full-capacity heap
 results. Its UTF-8 helper measurements predate removal of `writeUtf8`; rerun the
 remaining workloads before treating those results as current qualification.
+
+### Separating event loops from handler concurrency
+
+Changing `serverConcurrency` also changes the default number of handlers and
+waiting slots. To measure the effect of event loops alone, keep clients,
+handlers, queue capacity, and the CPU allocation fixed. For example, run this
+from `benchmarks/` after building the benchmark jar.
+
+```sh
+for loops in 2 4 8; do
+  java -Dsoklet.e2e.serverConcurrency="$loops" \
+    -Dsoklet.e2e.handlerConcurrency=64 \
+    -Dsoklet.e2e.handlerQueueCapacity=4096 \
+    -Dsoklet.e2e.clients=32 -Dsoklet.e2e.metrics=true \
+    -Dsoklet.e2e.scenarios=post-json \
+    -Dsoklet.e2e.output="target/loops-$loops.json" \
+    -cp target/soklet-benchmarks.jar com.soklet.EndToEndHttpBenchmark
+done
+```
+
+Compare successful throughput and p99 latency together and check the error
+counts. Repeat at your expected client concurrency. An application that spends
+time waiting for a database can need more handlers even when additional
+event loops give no benefit. In application code, set `HttpServer.Builder`'s
+`concurrency`, `requestHandlerConcurrency`, and `requestHandlerQueueCapacity`
+independently when testing this tradeoff.
+
+The local harness shares a JVM with its clients. To measure CPU scaling, run
+the client separately, assign it a fixed CPU set, and vary only the server's
+CPU allocation. Record the JVM's processor count as well. Changing
+`-XX:ActiveProcessorCount` alone leaves the operating system's CPU allocation
+unchanged.
 
 ## Startup And Memory Footprint Run
 

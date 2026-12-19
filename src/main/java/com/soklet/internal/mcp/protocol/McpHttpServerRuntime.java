@@ -3655,8 +3655,7 @@ final class McpHttpServerRuntime implements AutoCloseable {
 				concurrency,
 				0L,
 				TimeUnit.MILLISECONDS,
-				new LinkedBlockingQueue<>(
-						transportConfiguration.requestProcessorQueueCapacity()),
+				new McpProtocolWorkQueue(transportConfiguration.requestProcessorQueueCapacity()),
 				threadFactory, taskProjectionConcurrency,
 				taskProjectionOwnerCapacity,
 				new ThreadPoolExecutor.AbortPolicy());

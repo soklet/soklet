@@ -16,16 +16,13 @@
 
 package com.soklet;
 
-import com.soklet.internal.spring.LinkedCaseInsensitiveMap;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.NotThreadSafe;
 import javax.annotation.concurrent.ThreadSafe;
-import java.util.Collections;
 import java.util.ArrayList;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.List;
@@ -149,24 +146,9 @@ public final class Response {
 	private Response(@NonNull Builder builder) {
 		requireNonNull(builder);
 
-		Map<String, List<String>> headers = Utilities.mutableValueLists(builder.headers, true);
-
-		if (builder.location != null && !headers.containsKey("Location"))
-			headers.put("Location", List.of(builder.location));
-
-		// Verify headers are legal
-		for (Entry<String, List<String>> entry : headers.entrySet()) {
-			String headerName = entry.getKey();
-			List<String> headerValues = entry.getValue();
-
-			for (String headerValue : headerValues)
-				Utilities.validateHeaderNameAndValue(headerName, headerValue);
-		}
-
-		headers.replaceAll((name, values) -> List.copyOf(values));
+		this.headers = Utilities.immutableResponseHeaders(builder.headers, builder.location);
 		this.statusCode = builder.statusCode;
 		this.cookies = builder.cookies == null ? List.of() : List.copyOf(builder.cookies);
-		this.headers = Collections.unmodifiableMap(headers);
 		this.body = builder.body;
 	}
 

@@ -26,6 +26,42 @@ import java.util.function.Consumer;
 
 public class MicrohttpResponseTerminationTests {
 	@Test
+	public void gatheredByteArrayWritesRespectBudgetsInsideAndAcrossTheHead() throws Exception {
+		byte[] body = new byte[16 * 1024];
+		for (int i = 0; i < body.length; i++)
+			body[i] = (byte) i;
+		AtomicInteger terminated = new AtomicInteger();
+		var response = new MicrohttpResponse(200, "OK", List.of(), body)
+				.withBodyTerminationListener((reason, cause) -> terminated.incrementAndGet());
+		byte[] head = response.serializeHead("HTTP/1.1", List.of());
+		try (var listener = ServerSocketChannel.open().bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+				 var sender = SocketChannel.open(listener.getLocalAddress());
+				 var receiver = listener.accept()) {
+			receiver.socket().setSoTimeout(2000);
+			for (int boundary : List.of(head.length, head.length + 3, head.length + body.length)) {
+				try (var source = response.writableSource(response.prepareHead("HTTP/1.1", List.of(), Integer.MAX_VALUE))) {
+					Assertions.assertEquals(0L, source.writeTo(sender, 0));
+					long written = 0;
+					while (source.hasRemaining()) {
+						long budget = written == 0 ? 1 : written < boundary ? boundary - written : 2048;
+						long count = source.writeTo(sender, budget);
+						Assertions.assertTrue(count > 0 && count <= budget);
+						written += count;
+					}
+					Assertions.assertEquals(head.length + body.length, written);
+					Assertions.assertEquals(0L, source.writeTo(sender, Long.MAX_VALUE));
+					InputStream input = receiver.socket().getInputStream();
+					Assertions.assertArrayEquals(head, input.readNBytes(head.length));
+					Assertions.assertArrayEquals(body, input.readNBytes(body.length));
+				}
+				response.reserveBodyTermination(StreamTerminationReason.COMPLETED, null);
+				response.deliverBodyTermination();
+			}
+		}
+		Assertions.assertEquals(1, terminated.get());
+	}
+
+	@Test
 	public void coalescedBufferWritesRespectTheOriginalSliceAndCanBeRepeated() throws Exception {
 		for (ByteBuffer storage : List.of(ByteBuffer.allocate(16), ByteBuffer.allocateDirect(16))) {
 			storage.position(3).put(ascii("xbodyy")).flip().position(3);

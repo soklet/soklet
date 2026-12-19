@@ -89,6 +89,41 @@ public class McpApplicationHandlerClaimTests {
 	}
 
 	@Test
+	public void claimingAnotherTicketKeepsTheExecutorLoaderAndInheritsNoRequestValues() throws Exception {
+		var dispatcher = new McpApplicationHandlerDispatcher(2, 1, executor,
+				McpApplicationExecutionObserver.disabledInstance(), () -> {}, true);
+		var marker = new InheritableThreadLocal<Integer>();
+		Thread caller = Thread.currentThread();
+		ClassLoader original = caller.getContextClassLoader();
+		ClassLoader application = new ClassLoader(original) {};
+		try {
+			caller.setContextClassLoader(application);
+			try (var handlers = McpApplicationHandlerExecutorFactory.production().create(2)) {
+				caller.setContextClassLoader(original);
+				for (int id : List.of(1, 2)) {
+					Ticket ticket = dispatcher.newTicket(() -> {
+						record(id);
+						Assertions.assertNull(marker.get());
+						Assertions.assertSame(application, Thread.currentThread().getContextClassLoader());
+					}, failures::add, failures::add, exits::incrementAndGet);
+					Assertions.assertEquals(Admission.DISPATCHED, dispatcher.admit(ticket));
+				}
+				// Launch the second worker first. It must run ticket 1 without worker 2's marker.
+				marker.set(2);
+				handlers.submit(executor.commands.removeLast()).get(5, TimeUnit.SECONDS);
+				Assertions.assertEquals(List.of(1), executed);
+				marker.set(1);
+				handlers.submit(executor.commands.removeFirst()).get(5, TimeUnit.SECONDS);
+				Assertions.assertEquals(List.of(1, 2), executed);
+				assertDrained(dispatcher, 2);
+			}
+		} finally {
+			marker.remove();
+			caller.setContextClassLoader(original);
+		}
+	}
+
+	@Test
 	public void laterWorkerTakesOldestReservationAndDrainsInOrder() throws Exception {
 		assertReverseStart(true, List.of(0, 1, 2, 4, 5));
 	}

@@ -1083,6 +1083,12 @@ public sealed interface McpServer permits DefaultMcpServer {
 		 * down every returned executor. Its own handler-slot and queue bounds remain
 		 * authoritative regardless of executor capacity.
 		 * <p>
+		 * The default executor uses virtual threads with the context class loader
+		 * captured when the executor is created. Workers can claim a different
+		 * request from the one that launched them and do not inherit the submitting
+		 * thread's {@link InheritableThreadLocal} values. Use {@link McpRequestContext}
+		 * for per-request data. A custom executor controls its own thread creation.
+		 * <p>
 		 * The executor must execute accepted work or throw on rejection; silent
 		 * discard policies are unsupported. Soklet rejects inline execution on the
 		 * submitting thread before application entry. Initial submission rejection

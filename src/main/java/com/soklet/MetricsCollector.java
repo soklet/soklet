@@ -487,7 +487,8 @@ public interface MetricsCollector {
 	 *                                  unit's write duration and delivery lag
 	 * @param deliveryLag               elapsed time between enqueue and write start, or {@code null} if unknown
 	 * @param payloadBytes              size of the serialized payload in bytes, or {@code null} if unknown
-	 * @param queueDepth                number of queued elements remaining at write time, or {@code null} if unknown
+	 * @param queueDepth                number of pending writes remaining at write time, or {@code null} if unknown.
+	 *                                  Each event in a group counts separately, as does each comment.
 	 */
 	default void didWriteSseEvent(@NonNull SseConnection sseConnection,
 																			 @NonNull SseEvent sseEvent,
@@ -509,7 +510,8 @@ public interface MetricsCollector {
 	 * @param throwable                 the failure cause
 	 * @param deliveryLag               elapsed time between enqueue and write start, or {@code null} if unknown
 	 * @param payloadBytes              size of the serialized payload in bytes, or {@code null} if unknown
-	 * @param queueDepth                number of queued elements remaining at write time, or {@code null} if unknown
+	 * @param queueDepth                number of pending writes remaining at write time, or {@code null} if unknown.
+	 *                                  Each event in a group counts separately, as does each comment.
 	 */
 	default void didFailToWriteSseEvent(@NonNull SseConnection sseConnection,
 																						 @NonNull SseEvent sseEvent,
@@ -537,7 +539,8 @@ public interface MetricsCollector {
 	 * @param writeDuration             how long it took to write the comment
 	 * @param deliveryLag               elapsed time between enqueue and write start, or {@code null} if unknown
 	 * @param payloadBytes              size of the serialized payload in bytes, or {@code null} if unknown
-	 * @param queueDepth                number of queued elements remaining at write time, or {@code null} if unknown
+	 * @param queueDepth                number of pending writes remaining at write time, or {@code null} if unknown.
+	 *                                  Each event in a group counts separately, as does each comment.
 	 */
 	default void didWriteSseComment(@NonNull SseConnection sseConnection,
 																							@NonNull SseComment sseComment,
@@ -557,7 +560,8 @@ public interface MetricsCollector {
 	 * @param throwable                 the failure cause
 	 * @param deliveryLag               elapsed time between enqueue and write start, or {@code null} if unknown
 	 * @param payloadBytes              size of the serialized payload in bytes, or {@code null} if unknown
-	 * @param queueDepth                number of queued elements remaining at write time, or {@code null} if unknown
+	 * @param queueDepth                number of pending writes remaining at write time, or {@code null} if unknown.
+	 *                                  Each event in a group counts separately, as does each comment.
 	 */
 	default void didFailToWriteSseComment(@NonNull SseConnection sseConnection,
 																										@NonNull SseComment sseComment,
@@ -577,7 +581,8 @@ public interface MetricsCollector {
 	 * @param sseEvent           the event that was dropped
 	 * @param reason                    the drop reason
 	 * @param payloadBytes              size of the serialized payload in bytes, or {@code null} if unknown
-	 * @param queueDepth                number of queued elements at drop time, or {@code null} if unknown
+	 * @param queueDepth                number of pending writes at drop time, or {@code null} if unknown.
+	 *                                  Each event in a group counts separately, as does each comment.
 	 */
 	default void didDropSseEvent(@NonNull SseConnection sseConnection,
 																			@NonNull SseEvent sseEvent,
@@ -595,7 +600,8 @@ public interface MetricsCollector {
 	 * @param sseComment    the comment that was dropped
 	 * @param reason                    the drop reason
 	 * @param payloadBytes              size of the serialized payload in bytes, or {@code null} if unknown
-	 * @param queueDepth                number of queued elements at drop time, or {@code null} if unknown
+	 * @param queueDepth                number of pending writes at drop time, or {@code null} if unknown.
+	 *                                  Each event in a group counts separately, as does each comment.
 	 */
 	default void didDropSseComment(@NonNull SseConnection sseConnection,
 																						 @NonNull SseComment sseComment,

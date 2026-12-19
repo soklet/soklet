@@ -2450,6 +2450,40 @@ public final class Utilities {
 	}
 
 	@NonNull
+	static Map<@NonNull String, @NonNull List<@NonNull String>> immutableResponseHeaders(
+			@Nullable Map<@NonNull String, @NonNull List<@NonNull String>> headers, @Nullable String location) {
+		Map<String, List<String>> copy = new LinkedCaseInsensitiveMap<>(headers == null ? 0 : headers.size());
+		boolean merged = false;
+		if (headers != null) {
+			for (Entry<String, List<String>> entry : headers.entrySet()) {
+				String name = requireNonNull(entry.getKey());
+				List<String> values = List.copyOf(entry.getValue());
+				List<String> previous = copy.putIfAbsent(name, values);
+				if (previous == null || values.isEmpty())
+					continue;
+
+				// Only alternate spellings of the same name need a mutable accumulator.
+				// replace retains the first spelling and its position in the map.
+				if (!(previous instanceof ArrayList)) {
+					previous = new ArrayList<>(previous);
+					copy.replace(name, previous);
+				}
+				previous.addAll(values);
+				merged = true;
+			}
+		}
+		if (location != null)
+			copy.putIfAbsent("Location", List.of(location));
+		if (merged)
+			freezeStringValueLists(copy);
+
+		for (Entry<String, List<String>> entry : copy.entrySet())
+			for (String value : entry.getValue())
+				validateHeaderNameAndValue(entry.getKey(), value);
+		return Collections.unmodifiableMap(copy);
+	}
+
+	@NonNull
 	static <T> Map<@NonNull String, @NonNull List<T>> immutableValueLists(
 			@Nullable Map<@NonNull String, @NonNull List<T>> valuesByName, boolean caseInsensitive) {
 		Map<String, List<T>> copy = mutableValueLists(valuesByName, caseInsensitive);

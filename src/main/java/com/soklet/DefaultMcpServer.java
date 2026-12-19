@@ -4402,33 +4402,49 @@ final class DefaultMcpServer implements McpServer {
 		private McpApplicationExecutionObserver.@NonNull MetricDeferral beginTransitionDeferral() {
 			if (disabled())
 				return (McpApplicationExecutionObserver.SelfSignalingMetricDeferral) () -> {};
-			MetricTransition transition;
-			synchronized (this.lock) {
-				transition = currentTransitionWhileLocked();
-				if (transition == null) {
-					transition = new MetricTransition();
-					this.currentTransition.set(transition);
-				}
-				transition.openScopes++;
-			}
-			MetricTransition ownedTransition = transition;
+			MetricTransition ownedTransition = openTransition();
 			AtomicBoolean closed = new AtomicBoolean();
 			return (McpApplicationExecutionObserver.SelfSignalingMetricDeferral) () -> {
 				if (!closed.compareAndSet(false, true))
 					return;
+				boolean signal;
 				synchronized (this.lock) {
 					ownedTransition.openScopes--;
 					if (ownedTransition.openScopes != 0)
 						return;
 					if (sameInstance(this.currentTransition.get(), ownedTransition))
 						this.currentTransition.remove();
-					if (this.hasIncoming || !this.pendingEvents.isEmpty())
-						this.asynchronousDrainRequired = true;
+					if (!this.hasIncoming && this.pendingEvents.isEmpty())
+						return;
+					this.asynchronousDrainRequired = true;
+					signal = this.deferralDepth == 0 && !this.delivering;
 				}
 				// Release may be on a different thread (transport failure cleanup).
 				// No collector runs on either transition or connection thread here.
-				signalAsynchronousDrainIfNeeded();
+				if (signal)
+					DefaultMcpServer.this.runtimeBridge.scheduleTransportMetricsDrain();
 			};
+		}
+
+		@NonNull
+		private MetricTransition openTransition() {
+			MetricTransition previous = this.currentTransition.get();
+			if (previous != null) {
+				// An existing scope can race with a cross-thread close. A closed
+				// marker must never be reopened, even on its original thread.
+				synchronized (this.lock) {
+					if (previous.openScopes != 0) {
+						previous.openScopes++;
+						return previous;
+					}
+				}
+			}
+			// Only this thread can see a new marker until the first reservation,
+			// ordinary record, or transfer of the returned deferral.
+			MetricTransition fresh = new MetricTransition();
+			fresh.openScopes = 1;
+			this.currentTransition.set(fresh);
+			return fresh;
 		}
 
 		@Nullable
@@ -4693,7 +4709,7 @@ final class DefaultMcpServer implements McpServer {
 		}
 	}
 
-	/** Primitive ownership marker guarded by its metric-delivery lock. */
+	/** Once shared, the scope count is guarded by the metric delivery lock. */
 	private static final class MetricTransition {
 		private int openScopes;
 	}

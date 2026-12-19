@@ -78,6 +78,43 @@ public class McpRequestMetricOrderingTests {
 	}
 
 	@Test
+	public void crossThreadCloseReleasesOnlyItsOwnTransitionBeforeTheWorkerIsReused() throws Exception {
+		RecordingCollector collector = new RecordingCollector();
+		McpApplicationExecutionObserver observer = observer(server(collector));
+		ExecutorService cleanup = Executors.newSingleThreadExecutor();
+		try {
+			// Closing the outer scope twice must leave the nested scope active.
+			observer.beginDeferral();
+			MetricDeferral outer = observer.beginRequestTransitionDeferral();
+			observer.recordRequestAccepted();
+			MetricDeferral nested = observer.beginRequestTransitionDeferral();
+			observer.recordHandlerQueued();
+			cleanup.submit(outer::close).get(5, TimeUnit.SECONDS);
+			outer.close();
+			observer.endDeferral();
+			cleanup.submit(observer::drainAsynchronously).get(5, TimeUnit.SECONDS);
+			assertTrue(collector.events.isEmpty());
+
+			// Keep the first request queued while the worker opens its next scope.
+			observer.beginDeferral();
+			cleanup.submit(nested::close).get(5, TimeUnit.SECONDS);
+			try (MetricDeferral next = observer.beginRequestTransitionDeferral()) {
+				observer.recordRequestRejected();
+				observer.endDeferral();
+				cleanup.submit(observer::drainAsynchronously).get(5, TimeUnit.SECONDS);
+				awaitEvents(collector, 2);
+				assertEquals(List.of(McpMetricsEvent.requestAccepted(), McpMetricsEvent.handlerQueued()),
+						collector.events);
+			}
+			awaitEvents(collector, 3);
+			assertEquals(McpMetricsEvent.requestRejected(), collector.events.get(2));
+		} finally {
+			cleanup.shutdownNow();
+			assertTrue(cleanup.awaitTermination(5, TimeUnit.SECONDS));
+		}
+	}
+
+	@Test
 	public void ownerLifecycleEventsRemainIndependentOfTheCallingRequestsSequence() throws Exception {
 		RecordingCollector collector = new RecordingCollector();
 		DefaultMcpServer server = server(collector);

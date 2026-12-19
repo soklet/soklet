@@ -8,6 +8,10 @@
 
 ### Performance
 
+- The built-in MCP handler executor lets each worker claim the oldest eligible request. The timer wakes early for nearer deadlines and retains its periodic maintenance interval.
+- The built-in MCP server avoids taking the shared metrics lock when opening a new request transition. Nested transitions and cleanup on another thread still preserve metric order within each request.
+- HTTP responses avoid temporary mutable lists for distinct header names. The built-in server can write a medium-sized byte-array body and its headers together without copying the payload.
+- When a burst fills the MCP protocol queue, the built-in server gives a worker one scheduling opportunity and rechecks the queue once before returning HTTP 503. The configured worker and queue limits are unchanged.
 - The default parameter provider reuses validated reflection metadata for each resource method. HTTP response preparation filters headers in place and can write small byte-buffer responses with their headers.
 - MCP reuses validated JSON-RPC IDs and counts the bytes needed for a fallback error without allocating the encoded response. For large mirrored typed results, the encoder uses lengths measured during validation to size its buffers.
 - When metrics are disabled, the built-in MCP server skips queueing metric records and reserving handler metric slots. Default and custom collectors retain ordered delivery.
@@ -27,6 +31,7 @@
 
 ### Fixes
 
+- Built-in MCP handler threads use the context class loader captured at executor creation and no longer inherit the submitting thread’s `InheritableThreadLocal` values. Use `McpRequestContext` for per-request data.
 - The built-in SSE server reports failures for announced writes if scheduling the write timeout fails.
 - HTTP and SSE release owned file channels when a postprocessor replaces an unparsed-request response with bytes, a byte buffer, or an empty body. Borrowed channels stay open.
 - HTTP and SSE send timeout responses and process other deadlines even if a handler's interrupt blocks or throws. Interrupt delivery is best effort and bounded by the configured request-handler concurrency.
@@ -38,10 +43,10 @@
 - HTTP chunked uploads receive a 413 response as soon as a chunk declaration exceeds the remaining body or request budget, without waiting for the oversized payload.
 - MCP restores valid task arguments containing long integers even when canonical scientific notation exceeds the numeric token limit. Existing persisted strings remain readable and retain their original canonical encoding.
 - Built-in metrics release completed requests even if a custom request ID changes its hash code. An interceptor that replaces a request ID can no longer take another request's handler or time-to-first-byte sample.
-- Explicit resource method discovery can invoke public routes declared on non-public classes and interfaces when the application supplies the instance and the module permits access.
+- Explicit resource method discovery can invoke public routes declared on non-public classes and interfaces when the application supplies the instance and the module permits access. If Soklet cannot resolve access, discovery fails at startup. For these method handles, invalid arguments or receivers from custom providers can now raise `NullPointerException` or `ClassCastException` in place of `IllegalArgumentException`.
 - Reusing a request copier after changing the headers now refreshes the inferred trace context. Explicit trace context overrides still take precedence.
 - HTTP and MCP accept tabs around language preference separators and reject malformed ranges and weights consistently. HTTP counts empty list members toward its limit even across multiple header lines.
-- Response cookie parsing preserves literal apostrophes in values and supports names starting with `$`. Empty cookie names are rejected.
+- Response cookie parsing preserves literal apostrophes in values and supports names starting with `$`. The builder also rejects empty names. The parser rejects a leading semicolon, a `Set-Cookie2:` prefix and single-quoted `Path` or `Domain` values. It treats `a=""` as an empty value and omits an empty `Domain`.
 
 ## 4.1.0 (2026-12-07)
 

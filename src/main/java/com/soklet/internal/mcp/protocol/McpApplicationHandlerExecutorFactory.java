@@ -55,8 +55,15 @@ final class McpApplicationHandlerExecutors {
 		if (concurrency < 1)
 			throw new IllegalArgumentException("Handler concurrency must be positive.");
 
-		// The application dispatcher owns concurrency and queue admission limits.
-		return Executors.newThreadPerTaskExecutor(
-				Thread.ofVirtual().name(THREAD_NAME_PREFIX, 1L).factory());
+		// A worker may claim a different request from the one that launched it.
+		// Keep the executor's loader, but never inherit the submitter's context.
+		ClassLoader loader = Thread.currentThread().getContextClassLoader();
+		var factory = Thread.ofVirtual().inheritInheritableThreadLocals(false)
+				.name(THREAD_NAME_PREFIX, 1L).factory();
+		return Executors.newThreadPerTaskExecutor(task -> {
+			Thread thread = factory.newThread(task);
+			thread.setContextClassLoader(loader);
+			return thread;
+		});
 	}
 }

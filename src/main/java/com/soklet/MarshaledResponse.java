@@ -35,7 +35,6 @@ import java.time.Instant;
 import java.util.Collections;
 import java.util.ArrayList;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.List;
 import java.util.function.Consumer;
@@ -315,15 +314,7 @@ public final class MarshaledResponse {
 		Map<String, List<String>> compact = SmallResponseHeaders.snapshot(headers);
 		if (compact != null) return compact;
 
-		Map<String, List<String>> copiedHeaders = Utilities.immutableValueLists(headers, true);
-
-		for (Entry<String, List<String>> entry : copiedHeaders.entrySet()) {
-			String headerName = entry.getKey();
-			for (String headerValue : entry.getValue())
-				Utilities.validateHeaderNameAndValue(headerName, headerValue);
-		}
-
-		return copiedHeaders;
+		return Utilities.immutableResponseHeaders(headers, null);
 	}
 
 

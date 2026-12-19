@@ -156,6 +156,39 @@ public class MarshaledResponseTests {
 	}
 
 	@Test
+	public void response_headers_merge_case_variants_without_sharing_mutable_lists() {
+		Map<String, List<String>> source = new LinkedHashMap<>();
+		List<String> first = new ArrayList<>(List.of("a"));
+		List<String> last = new ArrayList<>(List.of("b", "b"));
+		source.put("X-Tag", first);
+		source.put("location", List.of("/explicit"));
+		source.put("X-TAG", List.of());
+		source.put("x-tag", List.of("a"));
+		source.put("X-Other", last);
+		source.put("x-TaG", last);
+		source.put("X-Empty", List.of());
+		var logical = Response.withRedirect(RedirectType.HTTP_302_FOUND, "/default").headers(source).build();
+		var marshaled = MarshaledResponse.withStatusCode(302).headers(source).build();
+		first.clear();
+		last.clear();
+		source.clear();
+
+		for (var headers : List.of(logical.getHeaders(), marshaled.getHeaders())) {
+			Assertions.assertEquals(List.of("X-Tag", "location", "X-Other", "X-Empty"), List.copyOf(headers.keySet()));
+			Assertions.assertEquals(List.of("/explicit"), headers.get("Location"));
+			Assertions.assertEquals(List.of("a", "a", "b", "b"), headers.get("X-TAG"));
+			Assertions.assertEquals(List.of("b", "b"), headers.get("X-Other"));
+			Assertions.assertEquals(List.of(), headers.get("x-empty"));
+			Assertions.assertThrows(UnsupportedOperationException.class, () -> headers.get("X-Tag").clear());
+		}
+
+		source.put("X-Tag", List.of("ok"));
+		source.put("x-Tag", List.of("bad\r\nvalue"));
+		Assertions.assertThrows(IllegalArgumentException.class, () -> Response.withStatusCode(200).headers(source).build());
+		Assertions.assertThrows(IllegalArgumentException.class, () -> MarshaledResponse.withStatusCode(200).headers(source).build());
+	}
+
+	@Test
 	public void public_builder_header_contract_matches_latin1_wire_format() {
 		String obsText = "\u0080\u0085\u00FF";
 		MarshaledResponse response = MarshaledResponse.withStatusCode(200)

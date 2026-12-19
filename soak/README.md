@@ -40,6 +40,14 @@ for HTTP, and 16 file descriptors, 128 MiB of heap, and 96 threads for MCP and
 SSE. The canonical configuration in the report records all operation counts,
 queue and subscription bounds, timing, and resource thresholds byte-for-byte.
 
+HTTP abort clients set zero linger and register their loopback port before
+connecting. Each waits for the matching `didAcceptConnection` callback within
+the existing connect deadline. This keeps resets from disappearing in the OS
+backlog and ensures that each counted abort reaches Soklet. Clients still reset
+the socket without sending bytes, after partial headers, or after requesting a
+large response without reading it. Only a failed connect can be retried.
+Missing acceptance, socket option errors and failed writes fail the scenario.
+
 Every profile probes file-descriptor, thread, heap, and active-gauge leaks by
 driving repeated live loopback or off-network simulator activity and then
 asserting resources return near a warmed, scenario-specific baseline. The HTTP

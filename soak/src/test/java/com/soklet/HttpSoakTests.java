@@ -18,6 +18,7 @@ package com.soklet;
 
 import com.soklet.annotation.GET;
 import org.jspecify.annotations.NonNull;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -33,6 +34,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -59,7 +61,7 @@ public class HttpSoakTests {
 		MetricsCollector metricsCollector = MetricsCollector.defaultInstance();
 		int port = findFreePort();
 		HttpServer httpServer = httpServer(port, PROFILE.serverConcurrency());
-		SokletConfig config = sokletConfig(httpServer, metricsCollector);
+		SokletConfig config = sokletConfig(httpServer, metricsCollector, new QuietLifecycle());
 		SoakResourceSnapshot baseline;
 
 		Soklet soklet = Soklet.run(config);
@@ -107,7 +109,8 @@ public class HttpSoakTests {
 		MetricsCollector metricsCollector = MetricsCollector.defaultInstance();
 		int port = findFreePort();
 		HttpServer httpServer = httpServer(port, PROFILE.serverConcurrency());
-		SokletConfig config = sokletConfig(httpServer, metricsCollector);
+		AbortLifecycle aborts = new AbortLifecycle();
+		SokletConfig config = sokletConfig(httpServer, metricsCollector, aborts);
 		SoakResourceSnapshot baseline;
 
 		Soklet soklet = Soklet.run(config);
@@ -121,18 +124,12 @@ public class HttpSoakTests {
 
 			RunResult result = runConcurrent(PROFILE.concurrentClients(), PROFILE.abortIterationsPerClient(), (clientIndex, iteration) -> {
 				int mode = Math.floorMod(clientIndex + iteration, 3);
-
-				if (mode == 0) {
-					connectAndClose(port);
-				} else if (mode == 1) {
-					writePartialHeadersAndClose(port);
-				} else {
-					closeBeforeReadingLargeResponse(port);
-				}
+				withConnection(port, PROFILE.abortConnectTimeoutMillis(), aborts, socket -> writeBeforeAbort(socket, port, mode));
 			});
 
 			Assertions.assertTrue(result.failures().isEmpty(), () -> "Unexpected abort churn failures: " + result.failures());
 			Assertions.assertEquals(PROFILE.concurrentClients() * PROFILE.abortIterationsPerClient(), result.completed());
+			Assertions.assertTrue(aborts.pending.isEmpty(), "Unreleased abort registrations");
 			assertActiveRequestsReturnToZero(metricsCollector, PROFILE.settleTimeout());
 			SoakResourceSnapshot finalSnapshot = SoakResourceSnapshot.assertReturnsNear(
 					"HTTP abort churn",
@@ -168,10 +165,11 @@ public class HttpSoakTests {
 
 	@NonNull
 	private static SokletConfig sokletConfig(@NonNull HttpServer httpServer,
-																					 @NonNull MetricsCollector metricsCollector) {
+																					 @NonNull MetricsCollector metricsCollector,
+																					 @NonNull LifecycleObserver lifecycleObserver) {
 		return SokletConfig.withHttpServer(httpServer)
 				.metricsCollector(metricsCollector)
-				.lifecycleObserver(new QuietLifecycle())
+				.lifecycleObserver(lifecycleObserver)
 				.lifecyclePolicy(LifecyclePolicy.builder()
 						.gracefulShutdownTimeout(Duration.ofSeconds(3))
 						.forcedShutdownTimeout(Duration.ZERO)
@@ -234,7 +232,7 @@ public class HttpSoakTests {
 	}
 
 	private static void assertOkResponse(int port) throws Exception {
-		try (Socket socket = connectWithRetry("127.0.0.1", port, 2_000)) {
+		withConnection(port, 2_000, null, socket -> {
 			socket.setSoTimeout(2_000);
 			writeAscii(socket, """
 					GET /health HTTP/1.1\r
@@ -246,26 +244,16 @@ public class HttpSoakTests {
 			String response = readAscii(socket.getInputStream());
 			Assertions.assertTrue(response.startsWith("HTTP/1.1 200"), "Unexpected response: " + firstLine(response));
 			Assertions.assertTrue(response.endsWith("ok"), "Unexpected response body: " + response);
-		}
+		});
 	}
 
-	private static void connectAndClose(int port) throws Exception {
-		try (Socket socket = connectWithRetry("127.0.0.1", port, PROFILE.abortConnectTimeoutMillis())) {
-			socket.setSoLinger(true, 0);
-			// Open and close without sending bytes.
-		}
-	}
+	private static void writeBeforeAbort(@NonNull Socket socket, int port, int mode) throws IOException {
+		if (mode == 0)
+			return; // Close without sending bytes.
 
-	private static void writePartialHeadersAndClose(int port) throws Exception {
-		try (Socket socket = connectWithRetry("127.0.0.1", port, PROFILE.abortConnectTimeoutMillis())) {
-			socket.setSoLinger(true, 0);
+		if (mode == 1) {
 			writeAscii(socket, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:" + port);
-		}
-	}
-
-	private static void closeBeforeReadingLargeResponse(int port) throws Exception {
-		try (Socket socket = connectWithRetry("127.0.0.1", port, PROFILE.abortConnectTimeoutMillis())) {
-			socket.setSoLinger(true, 0);
+		} else {
 			writeAscii(socket, """
 					GET /large HTTP/1.1\r
 					Host: 127.0.0.1:%s\r
@@ -316,25 +304,45 @@ public class HttpSoakTests {
 		}
 	}
 
-	@NonNull
-	private static Socket connectWithRetry(@NonNull String host,
-																				 int port,
-																				 int timeoutMillis) throws IOException, InterruptedException {
-		long deadline = System.currentTimeMillis() + timeoutMillis;
+	@FunctionalInterface
+	private interface SocketOperation {
+		void run(@NonNull Socket socket) throws IOException;
+	}
+
+	private static void withConnection(int port, int timeoutMillis,
+																		 @Nullable AbortLifecycle aborts,
+																		 @NonNull SocketOperation operation) throws IOException, InterruptedException {
+		InetSocketAddress address = new InetSocketAddress("127.0.0.1", port);
+		long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
 		IOException last = null;
 
-		while (System.currentTimeMillis() < deadline) {
-			try {
-				Socket socket = new Socket();
-				socket.connect(new InetSocketAddress(host, port), Math.max(250, timeoutMillis / 2));
-				return socket;
-			} catch (IOException e) {
-				last = e;
+		while (System.nanoTime() < deadline) {
+			if (last != null) {
 				Thread.sleep(30L);
+				if (System.nanoTime() >= deadline)
+					break;
+			}
+
+			try (Socket socket = new Socket();
+					 PendingAbort pending = aborts == null ? null : new PendingAbort(aborts, socket)) {
+				try {
+					long remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+					int attemptMillis = Math.clamp(remainingMillis, 1, Math.max(250, timeoutMillis / 2));
+					socket.connect(address, attemptMillis);
+				} catch (IOException e) {
+					last = e;
+					continue;
+				}
+
+				if (pending != null)
+					pending.awaitAcceptance(deadline);
+
+				operation.run(socket);
+				return;
 			}
 		}
 
-		throw last != null ? last : new IOException("Unable to connect to " + host + ":" + port);
+		throw last != null ? last : new IOException("Unable to connect to " + address);
 	}
 
 	private static void writeAscii(@NonNull Socket socket,
@@ -383,6 +391,46 @@ public class HttpSoakTests {
 		@Override
 		public void didReceiveLogEvent(@NonNull LogEvent logEvent) {
 			// Keep soak-test output focused on assertion failures.
+		}
+	}
+
+	// A successful connect can still be pending in the OS backlog. Match each
+	// loopback socket before resetting it so every abort reaches the server.
+	private static final class AbortLifecycle extends QuietLifecycle {
+		private final ConcurrentHashMap<Integer, CountDownLatch> pending = new ConcurrentHashMap<>();
+
+		@Override
+		public void didAcceptConnection(@NonNull ServerType serverType, @Nullable InetSocketAddress remoteAddress) {
+			if (serverType == ServerType.HTTP && remoteAddress != null) {
+				CountDownLatch accepted = pending.get(remoteAddress.getPort());
+				if (accepted != null)
+					accepted.countDown();
+			}
+		}
+	}
+
+	private static final class PendingAbort implements AutoCloseable {
+		private final AbortLifecycle lifecycle;
+		private final int localPort;
+		private final CountDownLatch accepted = new CountDownLatch(1);
+
+		private PendingAbort(@NonNull AbortLifecycle lifecycle, @NonNull Socket socket) throws IOException {
+			this.lifecycle = lifecycle;
+			socket.setSoLinger(true, 0);
+			// Register before connect, as the callback can precede its return.
+			socket.bind(new InetSocketAddress("127.0.0.1", 0));
+			this.localPort = socket.getLocalPort();
+			Assertions.assertNull(lifecycle.pending.putIfAbsent(localPort, accepted), "Duplicate abort registration");
+		}
+
+		private void awaitAcceptance(long deadline) throws InterruptedException {
+			if (!accepted.await(deadline - System.nanoTime(), TimeUnit.NANOSECONDS))
+				throw new AssertionError("Server did not accept client port " + localPort);
+		}
+
+		@Override
+		public void close() {
+			lifecycle.pending.remove(localPort, accepted);
 		}
 	}
 
