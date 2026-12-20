@@ -88,15 +88,13 @@ The application supplies each connection's client context at handshake time and 
 
 Publish policy changes before terminating matching streams on each serving node. Predicates see connections from every SSE endpoint on that server. A predicate exception selects that connection for closure, and the first failure is attached to the log event. Application exception messages and causes can reach the configured logger.
 
-An accepted HTTP response, including its headers and cookies, can reach the client before a deferred predicate closes the stream. Termination discards queued frames. One frame already admitted by the writer can still finish. Transport buffers can also hold multiple previously written frames, all of which a slow client may receive after termination returns. See the [SSE guide](https://www.soklet.com/docs/server-sent-events#ending-selected-connections).
+An accepted HTTP response, including its headers and cookies, can reach the client before a deferred predicate closes the stream. Termination discards queued frames. The writer can finish a write it has already admitted, which can include up to eight frames. Transport buffers can also hold multiple previously written frames, all of which a slow client may receive after termination returns. See the [SSE guide](https://www.soklet.com/docs/server-sent-events#ending-selected-connections).
 
 ## MCP Deployment Security
 
 See the [MCP privacy boundary](release/MCP_PRIVACY_BOUNDARY.md) for the exact
 division between Soklet-owned redacted diagnostics and built-in metrics,
 application callback values, simulator fixtures, and operator retention.
-`com.soklet:soklet-otel:2.1.0` is the supported OpenTelemetry integration for
-Soklet 4.0.0, 4.1.0 and 4.2.0. Core security updates follow the [supported versions](#supported-versions) policy.
 
 Soklet's MCP 2026-07-28 support runs on a dedicated `McpServer` listener. It is
 not mounted on the ordinary HTTP or SSE listener. The MCP listener binds to

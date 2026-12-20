@@ -164,7 +164,7 @@ Before deploying pages that reference the 4.1 migration guide or new API
 members, check those destinations on the public core branch and Javadoc sites.
 
 Use the packaged Javadoc JARs for Soklet 4.2.0 and the javax, Jakarta, and
-OpenTelemetry adapters 2.1.0. Each Javadoc site checkout has an importer that
+OpenTelemetry adapters 2.1.1. Each Javadoc site checkout has an importer that
 verifies the JAR's SHA-256 and extracts it into a new directory for inspection:
 
 ```sh

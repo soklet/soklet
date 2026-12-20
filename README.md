@@ -95,15 +95,7 @@ Soklet is a single JAR, available on Maven Central.
 
 JDK 21+ is required for Soklet and its Servlet and OpenTelemetry adapters.
 
-**Upgrading from 4.1.0?** Use 4.2.0 for both the library and the annotation
-processor. The new [SSE list methods](#server-sent-events-sse) have default
-implementations. Existing broadcasters and unicasters can keep their
-single-event methods. See the [changelog](CHANGELOG.md) for behavior changes.
-
-If you use 4.0.0, check the [4.1.0 migration guide](MIGRATING_TO_4_1.md#breaking-java-api-changes)
-if your code uses custom value converters, in-memory MCP task workers,
-verification-key removal or grouped SSE broadcasts. For an upgrade from
-3.5.1, start with the [4.0.0 migration guide](MIGRATING_TO_4_0.md).
+Use the same Soklet version for the library and the annotation processor.
 
 Building an MCP server? Start with the copy/paste [MCP quickstart](MCP_QUICKSTART.md).
 
@@ -1058,8 +1050,6 @@ writes and consumer registration while cleanup remains supervised.
 
 For a complete buildable endpoint, compiler configuration, application start,
 and localhost/Inspector recipe, use the [MCP quickstart](MCP_QUICKSTART.md).
-
-The MCP examples in this section use Soklet `4.2.0`.
 
 ##### Recommended MCP setup
 
@@ -2153,8 +2143,8 @@ SokletConfig config = SokletConfig.withHttpServer(
 ).build();
 ```
 
-`com.soklet:soklet-otel:2.1.0` is the supported OpenTelemetry integration for
-Soklet 4.0.0, 4.1.0 and 4.2.0. Declare your Soklet core dependency separately.
+To export metrics and traces through [OpenTelemetry](https://www.soklet.com/docs/metrics-collection#opentelemetry),
+add `com.soklet:soklet-otel:2.1.1` alongside your Soklet dependency.
 
 ##### Snapshots and export
 
@@ -2180,9 +2170,8 @@ MCP request-duration buckets extend from one millisecond through 15, 30, 60,
 120 and 300 seconds, followed by overflow. Request-stream and subscription
 histograms extend from one second through four hours. Default snapshots/text
 use nanoseconds; OpenTelemetry uses seconds and corresponding bucket advice,
-which SDK views can override. Histogram sums use `Double`; large totals can
-lose integer precision. Recheck exact `le` filters and dashboards when
-migrating. See the [histogram migration](MIGRATING_TO_4_0.md#histogram-sums-and-snapshot-values).
+which SDK views can override. Histogram sums use `Double` and can lose
+integer precision for large totals.
 
 ##### MCP observation and diagnostics
 

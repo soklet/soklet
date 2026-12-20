@@ -14,8 +14,6 @@ the ordinary `HttpServer` or `SseServer`. The API and implementation ship in
 the zero-runtime-dependency `com.soklet:soklet` artifact; there is no separate
 `soklet-mcp` component.
 
-The examples in this guide use Soklet `4.2.0`.
-
 Start with the copy/paste [MCP quickstart](MCP_QUICKSTART.md): it includes the
 dependency and annotation-processor setup, `-parameters`, one annotated tool,
 endpoint/server construction, application lifecycle, raw localhost discovery,
@@ -57,7 +55,7 @@ exactly which host/tool versions were manually exercised.
 
 ## Exact protocol revisions
 
-The 4.0 development API requires at least one exact `McpProtocolVersion` on
+Soklet requires at least one exact `McpProtocolVersion` on
 every endpoint and independently callable operation. `@McpServerEndpoint`,
 `@McpTool`, `@McpPrompt`, `@McpResource`, `@McpResourceList`,
 `@McpPromptCompletion`, and `@McpResourceCompletion` have required
@@ -286,14 +284,10 @@ trace-correlation fingerprint is returned by
 `McpServerDiagnostics.getTraceCorrelationFingerprint()`, and exposes
 `getValue()`; applications do not construct it.
 
-The downstream OpenTelemetry metric migration, modern admitted-request span
-policy, naming, parenting, and terminal behavior, and bounded off-network MCP
-simulation are implemented. `MCP_TRACE_CORRELATION` is also implemented: one
-bounded record is attempted at an admitted request's exactly-once finish
-authority when the pseudonymous token or separately opted-in raw validated MCP
-trace ID is available. It carries neither the full trace context nor request,
-throwable, method, or response objects. The simulator is a local test facility
-and does not cause Soklet to advertise a protocol capability.
+When an admitted request finishes, Soklet attempts to emit one bounded
+`MCP_TRACE_CORRELATION` record if it has a pseudonymous token or an explicitly
+enabled, validated MCP trace ID. The record excludes the full trace context
+and the request, throwable, method and response objects.
 
 ## Skills
 
@@ -3478,9 +3472,8 @@ Use lifecycle observers for request tracing and audit hooks, and metrics
 collectors for bounded counters, gauges and histograms. `McpHandlerInterceptor`
 is an application-handler hook, not a replacement for either observation API.
 
-`com.soklet:soklet-otel:2.1.0` is the supported OpenTelemetry integration for
-Soklet 4.0.0, 4.1.0 and 4.2.0. Its POM declares core as a provided dependency.
-Declare the core version directly in your application.
+To export [OpenTelemetry metrics and spans](#opentelemetry-metrics-and-request-spans),
+add `com.soklet:soklet-otel:2.1.1` alongside your Soklet dependency.
 
 ### Request and server lifecycle
 
@@ -3813,8 +3806,7 @@ minutes; larger samples use overflow. All supported MCP revisions share it.
 Request-stream and subscription durations use finite boundaries of `1`, `5`,
 `10`, `30`, `60`, `120`, `300`, `600`, `1800`, `3600`, `7200` and `14400`
 seconds plus overflow, also exported in nanoseconds. These layouts are
-independent of ordinary HTTP request histograms. Recheck queries and filters
-that select exact `le` values when migrating.
+independent of ordinary HTTP request histograms.
 
 `reset()` clears cumulative counters, maps and histograms while preserving
 live request, handler, handler-queue, request-stream and subscription gauges.
@@ -3826,8 +3818,7 @@ no shared transaction or conservation invariant.
 Histogram count is derived from the captured final cumulative bucket. Sum,
 min, max, buckets and reset observations do not form one atomic sample.
 `Double` sums retain the original unit and can lose integer precision for
-large totals. See [histogram migration](MIGRATING_TO_4_0.md#histogram-sums-and-snapshot-values)
-for the boxed/List API and precision contract.
+large totals.
 
 ### OpenTelemetry metrics and request spans
 
