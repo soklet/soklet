@@ -1,7 +1,7 @@
 # Public API compatibility report
 
 Run `sh scripts/api-diff/verify.sh` with Maven, Node.js, and JDK 21 to compare
-the current public and protected API with the published 4.0.0 JAR. The
+the current public and protected API with the published 4.1.0 JAR. The
 comparison produces the full and modified japicmp XML reports, a JSONL list of
 incompatibilities, and a Markdown summary under `target/japicmp/`. Normal CI
 posts the summary for review. Intentional API changes can appear directly in
@@ -23,7 +23,7 @@ scripts/api-diff/verify.sh --historical-3.5.1
 ```
 
 CI selects JDK 21 explicitly; the script itself uses the caller-selected JDK.
-The Maven profile defaults to the 4.0.0 baseline and pins the japicmp version.
+The Maven profile defaults to the 4.1.0 baseline and pins the japicmp version.
 The historical command selects 3.5.1 and checks the older ledger. Running it
 on 4.1 development sources will report changes made since that ledger was recorded.
 It disables japicmp's text diff report because that renderer sorts generic

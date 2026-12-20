@@ -47,7 +47,7 @@ JARs so they can be compared with the preparation record.
 For the ordinary Linux and macOS CI jobs, use a pull request or a push to a
 branch covered by CI. A manual CI dispatch runs the nightly jobs. Release
 Verification is a separate dispatch. Select the final core commit, the adapter
-revisions, the combined Toy Store port, and a Barebones revision containing the
+revisions, the Toy Store revision, and a Barebones revision containing the
 exact JDK 21 candidate JAR. Use the publication date for the changelog heading
 when the release is cut.
 

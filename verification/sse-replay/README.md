@@ -3,7 +3,7 @@
 From the core checkout on macOS or Linux, run the test against a built Soklet JAR with JDK 21+, Node.js 24+, and a local Chrome or Chromium executable.
 
 ```sh
-node verification/sse-replay/run.mjs "$JAVA_HOME/bin/java" target/soklet-4.1.0.jar "$CHROME"
+node verification/sse-replay/run.mjs "$JAVA_HOME/bin/java" target/soklet-4.2.0.jar "$CHROME"
 ```
 
 Each scenario starts two loopback listeners and an isolated headless browser. Two live writes fill the bounded SSE queue while the initializer selects a snapshot for an old cursor. The native `EventSource` reconnects after the overflow. In the first scenario the browser receives the application’s `resync` signal. In the second, live writes fill the replay queue again and discard that signal. After the second transient disconnect at the same committed cursor, the browser fetches the snapshot over HTTP.

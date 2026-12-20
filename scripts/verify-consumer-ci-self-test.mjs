@@ -14,33 +14,57 @@ const gradleVersion = '9.1.0';
 const archiveSha256 = 'a17ddd85a26b6a7f5ddb71ff8b05fc5104c0202c6e64782429790c933686c806';
 
 export function verifyConsumerCiContract(workflow, installationScript, consumerReadme) {
+  const producerStart = workflow.indexOf('\n  consumer-package:\n');
   const start = workflow.indexOf('\n  packaged-consumer:\n');
   const end = workflow.indexOf('\n  api-diff:\n', start);
-  assert.ok(start >= 0 && end > start, 'Packaged consumer CI job is missing');
+  assert.ok(producerStart >= 0 && start > producerStart && end > start, 'Consumer build or matrix is missing');
+  const producer = workflow.slice(producerStart, start);
   const job = workflow.slice(start, end);
+  for (const part of [producer, job]) {
+    for (const required of [
+      "if: github.event_name == 'push' || github.event_name == 'pull_request'",
+      'runs-on: ubuntu-24.04', 'timeout-minutes: 30',
+      'install-pinned-node-linux-x64.sh', 'install-pinned-corretto-linux-x64.sh',
+      'install-pinned-maven-linux-x64.sh', 'name: consumer-core-${{ github.run_id }}',
+    ]) assert.ok(part.includes(required), `Consumer CI contract omitted ${required}`);
+    assert.ok(!part.includes('actions/setup-java@'), 'Consumer CI must use checksum-pinned Java');
+  }
   for (const required of [
-    "if: github.event_name == 'push' || github.event_name == 'pull_request'",
-    'runs-on: ubuntu-24.04', 'timeout-minutes: 30', 'fail-fast: false',
+    'actions/cache@', 'path: ${{ runner.temp }}/consumer-repository',
+    'inputs="${RUNNER_TEMP}/consumer-inputs"', '-DlocalRepositoryPath="$inputs"',
+    'org.apache.maven.plugins:maven-install-plugin:3.1.4:install-file',
+    'cmp "$candidate" "$installed.jar"', 'cmp pom.xml "$installed.pom"',
+    'sha256: ${{ steps.package.outputs.sha256 }}',
+    'actions/upload-artifact@', 'path: ${{ runner.temp }}/consumer-inputs',
+    'overwrite: true', 'if-no-files-found: error',
+  ]) assert.ok(producer.includes(required), `Consumer producer omitted ${required}`);
+  const packaging = producer.indexOf('-Dgpg.skip=true -DskipTests clean package');
+  for (const pin of ['java', 'javadocJava']) {
+    const installation = producer.indexOf(pin + ' "${RUNNER_TEMP}"');
+    assert.ok(installation >= 0 && installation < packaging, `Install pinned ${pin} before packaging`);
+  }
+  assert.ok(!producer.includes('matrix.') && !job.includes('-Dgpg.skip=true -DskipTests clean package'),
+    'Package core once outside the consumer matrix');
+  for (const required of [
+    'needs: consumer-package', 'fail-fast: false',
     'mode: [maven, gradle, javac]',
     "{ jdk: '21', pin: coreJdk21, environment: SOKLET_RELEASE_CORE_JDK_21_HOME }",
     "{ jdk: '25', pin: toystoreJava, environment: SOKLET_RELEASE_TOYSTORE_JAVA_HOME }",
-    'install-pinned-node-linux-x64.sh', 'install-pinned-corretto-linux-x64.sh',
-    'install-pinned-maven-linux-x64.sh', 'install-pinned-gradle-linux-x64.sh',
-    'javadocJava "${RUNNER_TEMP}"',
-    '-Dgpg.skip=true -DskipTests clean package',
-    'org.apache.maven.plugins:maven-install-plugin:3.1.4:install-file',
+    'install-pinned-gradle-linux-x64.sh', 'actions/cache/restore@', 'actions/download-artifact@',
+    'EXPECTED_SHA256: ${{ needs.consumer-package.outputs.sha256 }}',
+    'cmp pom.xml "$installed.pom"', '--jar "$SOKLET_JAR" --sha256 "$EXPECTED_SHA256"',
+    'consumer-prewarm/pom.xml',
     'node verification/consumer-build/self-test.mjs',
     'node verification/consumer-build/verify.mjs "${arguments[@]}"',
-    'sha256sum --check --strict "${RUNNER_TEMP}/consumer-inputs.sha256"',
     'These PR/push results are not immutable-candidate release receipts.',
   ]) assert.ok(job.includes(required), `Consumer CI contract omitted ${required}`);
-  assert.ok(job.indexOf('java "${RUNNER_TEMP}"') < job.indexOf('-DskipTests clean package'),
-    'Canonical JDK 21 must be installed before packaging');
-  assert.ok(job.indexOf('javadocJava "${RUNNER_TEMP}"') < job.indexOf('-DskipTests clean package'),
-    'Separate checksum-pinned Javadoc JDK must be installed before packaging');
-  assert.ok(job.indexOf('consumer-prewarm/pom.xml') < job.indexOf('node verification/consumer-build/verify.mjs'),
-    'Maven plugin preparation must precede the independent consumer run');
-  assert.ok(!job.includes('actions/setup-java@'), 'Consumer CI must use checksum-pinned Java');
+  const check = 'sha256sum --check --strict "${RUNNER_TEMP}/consumer-inputs.sha256"';
+  const prewarm = job.indexOf('consumer-prewarm/pom.xml');
+  const verify = job.indexOf('node verification/consumer-build/verify.mjs');
+  assert.ok(job.indexOf('actions/cache/restore@') < job.indexOf('actions/download-artifact@')
+    && job.indexOf('actions/download-artifact@') < job.indexOf(check) && job.indexOf(check) < prewarm
+    && prewarm < verify && verify < job.lastIndexOf(check),
+    'Verify the downloaded inputs before preparing plugins and again after the offline consumer');
   assert.ok(installationScript.includes(`gradle_version=${gradleVersion}`));
   assert.ok(installationScript.includes(`archive_sha256=${archiveSha256}`));
   assert.ok(installationScript.includes('https://services.gradle.org/distributions/$archive'));
@@ -138,7 +162,12 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const workflow = readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8');
   const consumerReadme = readFileSync(join(root, 'verification/consumer-build/README.md'), 'utf8');
   verifyConsumerCiContract(workflow, installerText, consumerReadme);
-  for (const removed of ['mode: [maven, gradle, javac]', "{ jdk: '25', pin: toystoreJava, environment: SOKLET_RELEASE_TOYSTORE_JAVA_HOME }", 'node verification/consumer-build/verify.mjs "${arguments[@]}"'])
+  for (const removed of [
+    'mode: [maven, gradle, javac]', "{ jdk: '25', pin: toystoreJava, environment: SOKLET_RELEASE_TOYSTORE_JAVA_HOME }",
+    'node verification/consumer-build/verify.mjs "${arguments[@]}"', 'needs: consumer-package',
+    '-DlocalRepositoryPath="$inputs"', 'actions/cache/restore@', 'actions/download-artifact@',
+    'sha256sum --check --strict "${RUNNER_TEMP}/consumer-inputs.sha256"', '--sha256 "$EXPECTED_SHA256"',
+  ])
     assert.throws(() => verifyConsumerCiContract(workflow.replace(removed, ''), installerText, consumerReadme));
   assert.throws(() => verifyConsumerCiContract(workflow, installerText.replace(archiveSha256, '0'.repeat(64)), consumerReadme));
   assert.throws(() => verifyConsumerCiContract(workflow, installerText.replace('| sha256sum --check --strict', ''), consumerReadme));
@@ -149,5 +178,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     consumerReadme.replace(archiveSha256, ''),
   ]) assert.throws(() => verifyConsumerCiContract(workflow, installerText, changedReadme));
   installerFlowSelfTest();
-  console.log('Consumer CI matrix/Gradle installer self-test passed (nine contract mutations, six installer flows).');
+  console.log('Consumer CI producer, matrix and Gradle installer self-tests passed.');
 }

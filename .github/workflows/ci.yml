@@ -69,7 +69,18 @@ jobs:
         with:
           distribution: corretto
           java-version: ${{ matrix.jdk }}
-          cache: maven
+          cache-jdk: true
+
+      # The first writer wins for each cache key. Keep each job's plugins
+      # across runs, including japicmp, SpotBugs and the static-analysis tools.
+      - &maven-dependencies
+        name: Cache Maven dependencies for this job
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.m2/repository
+          key: ci-maven-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('**/pom.xml', '.mvn/extensions.xml', 'scripts/api-diff/verify.sh') }}
+          restore-keys: |
+            ci-maven-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-
 
       - name: Verify pinned JSON Schema Test Suite
         run: node scripts/json-schema-test-suite/verify.mjs
@@ -118,9 +129,89 @@ jobs:
           node verification/interoperability/apps/ci-contracts.mjs
           "target/soklet-$(sh scripts/soklet-version.sh).jar" "${JAVA_HOME}/bin/java"
 
+  consumer-package:
+    name: Package core for consumer tests (JDK 21)
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install checksum-pinned Node and npm
+        run: >-
+          bash conformance/official/scripts/install-pinned-node-linux-x64.sh
+          "${RUNNER_TEMP}" "${GITHUB_PATH}"
+          "${RUNNER_TEMP}/consumer-node-distribution.txt"
+
+      - name: Self-test pinned Gradle installer and consumer CI contract
+        run: node scripts/verify-consumer-ci-self-test.mjs
+
+      - name: Install checksum-pinned Corretto 21 for packaging
+        run: >-
+          bash release/scripts/install-pinned-corretto-linux-x64.sh
+          java "${RUNNER_TEMP}" "${GITHUB_PATH}" "${GITHUB_ENV}"
+          "${RUNNER_TEMP}/consumer-build-java-distribution.txt"
+
+      - name: Install checksum-pinned Maven
+        run: >-
+          bash release/scripts/install-pinned-maven-linux-x64.sh
+          "${RUNNER_TEMP}" "${GITHUB_PATH}"
+          "${RUNNER_TEMP}/consumer-maven-distribution.txt"
+
+      - name: Install checksum-pinned Corretto 26 for Javadoc only
+        shell: bash
+        run: >-
+          bash release/scripts/install-pinned-corretto-linux-x64.sh
+          javadocJava "${RUNNER_TEMP}" "${GITHUB_PATH}" "${GITHUB_ENV}"
+          "${RUNNER_TEMP}/packaged-consumer-javadoc-java-distribution.txt"
+
+      # Only third-party dependencies cross runs. The install below writes to
+      # a separate, run-specific repository, including for snapshot versions.
+      - name: Cache Maven dependencies for packaging
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with: &consumer-maven-cache
+          path: ${{ runner.temp }}/consumer-repository
+          key: consumer-maven-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pom.xml', 'verification/consumer-build/pom.xml', 'release/release-validation-manifest.json') }}
+          restore-keys: |
+            consumer-maven-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Package and install exact core JAR and POM
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          repository="${RUNNER_TEMP}/consumer-repository"
+          inputs="${RUNNER_TEMP}/consumer-inputs"
+          soklet_version=$(sh scripts/soklet-version.sh)
+          candidate="target/soklet-$soklet_version.jar"
+          installed="$inputs/com/soklet/soklet/$soklet_version/soklet-$soklet_version"
+          mvn -B -ntp -Dmaven.repo.local="$repository" -Dgpg.skip=true -DskipTests clean package
+          mvn -B -ntp -Dmaven.repo.local="$repository" \
+            org.apache.maven.plugins:maven-install-plugin:3.1.4:install-file \
+            -DlocalRepositoryPath="$inputs" -Dfile="$candidate" -DpomFile=pom.xml
+          cmp "$candidate" "$installed.jar"
+          cmp pom.xml "$installed.pom"
+          printf 'sha256=%s\n' "$(sha256sum "$candidate" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Share this run's installed core with the six consumer jobs
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          # A consumer-only retry can reuse the successful build.
+          name: consumer-core-${{ github.run_id }}
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 30
+          path: ${{ runner.temp }}/consumer-inputs
+
   packaged-consumer:
     name: Packaged consumer (${{ matrix.mode }}, JDK ${{ matrix.runtime.jdk }})
     if: github.event_name == 'push' || github.event_name == 'pull_request'
+    needs: consumer-package
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -142,27 +233,27 @@ jobs:
           "${RUNNER_TEMP}" "${GITHUB_PATH}"
           "${RUNNER_TEMP}/consumer-node-distribution.txt"
 
-      - name: Install checksum-pinned Corretto 21 for packaging
-        run: >-
-          bash release/scripts/install-pinned-corretto-linux-x64.sh
-          java "${RUNNER_TEMP}" "${GITHUB_PATH}" "${GITHUB_ENV}"
-          "${RUNNER_TEMP}/consumer-build-java-distribution.txt"
-
       - name: Install checksum-pinned consumer runtime
-        if: matrix.runtime.pin != 'java'
         run: >-
           bash release/scripts/install-pinned-corretto-linux-x64.sh
           ${{ matrix.runtime.pin }} "${RUNNER_TEMP}" "${GITHUB_PATH}" "${GITHUB_ENV}"
           "${RUNNER_TEMP}/consumer-runtime-java-distribution.txt"
 
+      - name: Select the consumer JDK for build tools and self-tests
+        shell: bash
+        env:
+          RUNTIME: ${{ matrix.runtime.environment }}
+        run: |
+          set -euo pipefail
+          printf 'JAVA_HOME=%s\n' "${!RUNTIME}" >> "$GITHUB_ENV"
+          printf '%s/bin\n' "${!RUNTIME}" >> "$GITHUB_PATH"
+
       - name: Install checksum-pinned Maven
+        if: matrix.mode == 'maven'
         run: >-
           bash release/scripts/install-pinned-maven-linux-x64.sh
           "${RUNNER_TEMP}" "${GITHUB_PATH}"
           "${RUNNER_TEMP}/consumer-maven-distribution.txt"
-
-      - name: Self-test pinned Gradle installer and consumer CI contract
-        run: node scripts/verify-consumer-ci-self-test.mjs
 
       - name: Install checksum-pinned Gradle
         if: matrix.mode == 'gradle'
@@ -171,29 +262,31 @@ jobs:
           "${RUNNER_TEMP}" "${GITHUB_PATH}"
           "${RUNNER_TEMP}/consumer-gradle-distribution.txt"
 
-      - name: Install checksum-pinned Corretto 26 for Javadoc only
-        shell: bash
-        run: >-
-          bash release/scripts/install-pinned-corretto-linux-x64.sh
-          javadocJava "${RUNNER_TEMP}" "${GITHUB_PATH}" "${GITHUB_ENV}"
-          "${RUNNER_TEMP}/packaged-consumer-javadoc-java-distribution.txt"
+      - name: Reuse Maven plugins from the packaging job
+        if: matrix.mode == 'maven'
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with: *consumer-maven-cache
 
-      - name: Package and install exact core JAR and POM
+      - name: Download this run's installed core
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: consumer-core-${{ github.run_id }}
+          path: ${{ runner.temp }}/consumer-repository
+
+      - name: Verify the producer's JAR and the checked-out POM before use
         shell: bash
+        env:
+          EXPECTED_SHA256: ${{ needs.consumer-package.outputs.sha256 }}
         run: |
           set -euo pipefail
-          repository="${RUNNER_TEMP}/consumer-repository"
-          soklet_version=$(sh scripts/soklet-version.sh)
-          candidate="target/soklet-$soklet_version.jar"
-          installed="$repository/com/soklet/soklet/$soklet_version/soklet-$soklet_version"
-          mvn -B -ntp -Dmaven.repo.local="$repository" -Dgpg.skip=true -DskipTests clean package
-          sha256sum "$candidate" pom.xml > "${RUNNER_TEMP}/consumer-inputs.sha256"
-          mvn -B -ntp -Dmaven.repo.local="$repository" \
-            org.apache.maven.plugins:maven-install-plugin:3.1.4:install-file \
-            -Dfile="$candidate" -DpomFile=pom.xml
-          cmp "$candidate" "$installed.jar"
+          version=$(sh scripts/soklet-version.sh)
+          installed="${RUNNER_TEMP}/consumer-repository/com/soklet/soklet/$version/soklet-$version"
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$installed.jar" > "${RUNNER_TEMP}/consumer-inputs.sha256"
           cmp pom.xml "$installed.pom"
-          printf 'SOKLET_VERSION=%s\n' "$soklet_version" >> "$GITHUB_ENV"
+          sha256sum pom.xml "$installed.pom" >> "${RUNNER_TEMP}/consumer-inputs.sha256"
+          sha256sum --check --strict "${RUNNER_TEMP}/consumer-inputs.sha256"
+          printf 'SOKLET_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
+          printf 'SOKLET_JAR=%s.jar\n' "$installed" >> "$GITHUB_ENV"
 
       - name: Provision Maven fixture build dependencies
         if: matrix.mode == 'maven'
@@ -205,21 +298,18 @@ jobs:
           # uses a fresh copy and must complete its own offline build and controls.
           cp -R verification/consumer-build "${RUNNER_TEMP}/consumer-prewarm"
           mvn -B -ntp -Dmaven.repo.local="${RUNNER_TEMP}/consumer-repository" \
-            -f "${RUNNER_TEMP}/consumer-prewarm/pom.xml" -Dsoklet.version="$SOKLET_VERSION" -DskipTests package
+            -f "${RUNNER_TEMP}/consumer-prewarm/pom.xml" -Dsoklet.version="$SOKLET_VERSION" -DskipTests clean package
 
       - name: Verify packaged consumer and generated-index negative controls
         shell: bash
         env:
           SOKLET_CONSUMER_MODE: ${{ matrix.mode }}
-          SOKLET_CONSUMER_JAVA_ENVIRONMENT: ${{ matrix.runtime.environment }}
+          EXPECTED_SHA256: ${{ needs.consumer-package.outputs.sha256 }}
         run: |
           set -euo pipefail
           node verification/consumer-build/self-test.mjs
-          candidate="${GITHUB_WORKSPACE}/target/soklet-$SOKLET_VERSION.jar"
-          candidate_sha256=$(sha256sum "$candidate" | cut -d ' ' -f 1)
-          consumer_java_home=${!SOKLET_CONSUMER_JAVA_ENVIRONMENT}
-          arguments=(--mode "$SOKLET_CONSUMER_MODE" --java-home "$consumer_java_home"
-            --jar "$candidate" --sha256 "$candidate_sha256"
+          arguments=(--mode "$SOKLET_CONSUMER_MODE" --java-home "$JAVA_HOME"
+            --jar "$SOKLET_JAR" --sha256 "$EXPECTED_SHA256"
             --repository "${RUNNER_TEMP}/consumer-repository" --output "${RUNNER_TEMP}/consumer-result")
           case "$SOKLET_CONSUMER_MODE" in
             maven) arguments+=(--maven "$(command -v mvn)");;
@@ -229,7 +319,6 @@ jobs:
           esac
           node verification/consumer-build/verify.mjs "${arguments[@]}"
           sha256sum --check --strict "${RUNNER_TEMP}/consumer-inputs.sha256"
-          cmp pom.xml "${RUNNER_TEMP}/consumer-repository/com/soklet/soklet/$SOKLET_VERSION/soklet-$SOKLET_VERSION.pom"
 
       - name: Upload development-only consumer evidence
         continue-on-error: true
@@ -260,7 +349,9 @@ jobs:
         with:
           distribution: corretto
           java-version: '21'
-          cache: maven
+          cache-jdk: true
+
+      - *maven-dependencies
 
       - name: Report public API compatibility with the previous release
         run: |
@@ -333,7 +424,9 @@ jobs:
         with:
           distribution: corretto
           java-version: '25'
-          cache: maven
+          cache-jdk: true
+
+      - *maven-dependencies
 
       - name: Verify preserved JSON corpus
         run: node scripts/verify-json-corpus.mjs
@@ -355,7 +448,9 @@ jobs:
         with:
           distribution: corretto
           java-version: '25'
-          cache: maven
+          cache-jdk: true
+
+      - *maven-dependencies
 
       - name: Test soak evidence verifier
         run: node scripts/verify-soak-evidence-self-test.mjs
@@ -395,7 +490,9 @@ jobs:
         with:
           distribution: corretto
           java-version: '21'
-          cache: maven
+          cache-jdk: true
+
+      - *maven-dependencies
 
       - name: Error Prone + NullAway
         run: mvn -B -ntp -Pstatic-analysis clean compile
@@ -416,7 +513,9 @@ jobs:
         with:
           distribution: corretto
           java-version: '21'
-          cache: maven
+          cache-jdk: true
+
+      - *maven-dependencies
 
       - name: Test SpotBugs exclusion-target verifier
         run: node scripts/verify-spotbugs-exclusions-self-test.mjs
@@ -443,7 +542,9 @@ jobs:
         with:
           distribution: corretto
           java-version: '21'
-          cache: maven
+          cache-jdk: true
+
+      - *maven-dependencies
 
       - name: Initialize MCP conformance evidence
         shell: bash

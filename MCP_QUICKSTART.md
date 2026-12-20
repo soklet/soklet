@@ -20,7 +20,7 @@ explicitly:
   <dependency>
     <groupId>com.soklet</groupId>
     <artifactId>soklet</artifactId>
-    <version>4.1.0</version>
+    <version>4.2.0</version>
   </dependency>
 </dependencies>
 
@@ -36,7 +36,7 @@ explicitly:
           <path>
             <groupId>com.soklet</groupId>
             <artifactId>soklet</artifactId>
-            <version>4.1.0</version>
+            <version>4.2.0</version>
           </path>
         </annotationProcessorPaths>
         <annotationProcessors>
@@ -68,8 +68,8 @@ repositories {
 }
 
 dependencies {
-  implementation 'com.soklet:soklet:4.1.0'
-  annotationProcessor 'com.soklet:soklet:4.1.0'
+  implementation 'com.soklet:soklet:4.2.0'
+  annotationProcessor 'com.soklet:soklet:4.2.0'
 }
 
 tasks.withType(JavaCompile).configureEach {
@@ -78,7 +78,7 @@ tasks.withType(JavaCompile).configureEach {
 ```
 
 Gradle does not discover processors from the implementation classpath. Add
-`testAnnotationProcessor 'com.soklet:soklet:4.1.0'` if test sources also declare
+`testAnnotationProcessor 'com.soklet:soklet:4.2.0'` if test sources also declare
 annotated endpoints. Explicit processor selection also makes the Maven recipe
 work on JDK 23+, which does not enable processing from a dependency alone.
 
@@ -180,7 +180,7 @@ Then run:
 
 ```sh
 mvn -B -ntp clean package
-java -cp target/classes:$HOME/.m2/repository/com/soklet/soklet/4.1.0/soklet-4.1.0.jar \
+java -cp target/classes:$HOME/.m2/repository/com/soklet/soklet/4.2.0/soklet-4.2.0.jar \
   example.CatalogMcpApp
 ```
 

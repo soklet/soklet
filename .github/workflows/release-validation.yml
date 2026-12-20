@@ -20,7 +20,7 @@ on:
         required: false
         type: string
       toystore_ref:
-        description: Git ref containing the combined Toy Store 4.1.0 port
+        description: Git ref for the Toy Store app to test against the selected core JAR
         required: true
         type: string
       barebones_ref:

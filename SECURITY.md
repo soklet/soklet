@@ -10,7 +10,7 @@ You should receive an acknowledgment within 3 business days. We will work with y
 
 ## Supported Versions
 
-Security and maintenance fixes target the latest published 4.x release. The 4.1 line receives these fixes with the 4.1.0 release. The 3.x line has reached end of life. Snapshots and unreleased builds are for development.
+Security and maintenance fixes target the latest published 4.x release. The 3.x line has reached end of life. Snapshots and unreleased builds are for development.
 
 4.x patch releases preserve public API binary compatibility. Minor releases can include documented source and binary incompatibilities. See the [4.1.0 migration guide](MIGRATING_TO_4_1.md#breaking-java-api-changes) for the interfaces that applications and extensions must recompile.
 
@@ -96,7 +96,7 @@ See the [MCP privacy boundary](release/MCP_PRIVACY_BOUNDARY.md) for the exact
 division between Soklet-owned redacted diagnostics and built-in metrics,
 application callback values, simulator fixtures, and operator retention.
 `com.soklet:soklet-otel:2.1.0` is the supported OpenTelemetry integration for
-Soklet 4.0.0 and 4.1.0. Core security updates follow the [supported versions](#supported-versions) policy.
+Soklet 4.0.0, 4.1.0 and 4.2.0. Core security updates follow the [supported versions](#supported-versions) policy.
 
 Soklet's MCP 2026-07-28 support runs on a dedicated `McpServer` listener. It is
 not mounted on the ordinary HTTP or SSE listener. The MCP listener binds to

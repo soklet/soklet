@@ -95,8 +95,16 @@ Soklet is a single JAR, available on Maven Central.
 
 JDK 21+ is required for Soklet and its Servlet and OpenTelemetry adapters.
 
-Upgrading from 3.5.1? Read the [4.0.0 migration guide](MIGRATING_TO_4_0.md).
-4.1.0 breaks binary compatibility for custom value converters, in-memory MCP task workers, verification-key removal, and grouped SSE broadcasts. Migrate grouped callers to `broadcastEventBy` and `broadcastCommentBy`, implement both methods in custom broadcasters, and rebuild affected applications and extensions. [4.1.0 migration guide](MIGRATING_TO_4_1.md#breaking-java-api-changes).
+**Upgrading from 4.1.0?** Use 4.2.0 for both the library and the annotation
+processor. The new [SSE list methods](#server-sent-events-sse) have default
+implementations. Existing broadcasters and unicasters can keep their
+single-event methods. See the [changelog](CHANGELOG.md) for behavior changes.
+
+If you use 4.0.0, check the [4.1.0 migration guide](MIGRATING_TO_4_1.md#breaking-java-api-changes)
+if your code uses custom value converters, in-memory MCP task workers,
+verification-key removal or grouped SSE broadcasts. For an upgrade from
+3.5.1, start with the [4.0.0 migration guide](MIGRATING_TO_4_0.md).
+
 Building an MCP server? Start with the copy/paste [MCP quickstart](MCP_QUICKSTART.md).
 
 For the required annotation processor configuration, see [Building and Running](#building-and-running).
@@ -107,7 +115,7 @@ For the required annotation processor configuration, see [Building and Running](
 <dependency>
   <groupId>com.soklet</groupId>
   <artifactId>soklet</artifactId>
-  <version>4.1.0</version>
+  <version>4.2.0</version>
 </dependency>
 ```
 
@@ -115,17 +123,18 @@ For the required annotation processor configuration, see [Building and Running](
 
 ```groovy
 dependencies {
-  implementation 'com.soklet:soklet:4.1.0'
+  implementation 'com.soklet:soklet:4.2.0'
+  annotationProcessor 'com.soklet:soklet:4.2.0'
 }
 ```
 
 #### Direct Download
 
-If you don't use Maven or Gradle, you can drop [soklet-4.1.0.jar](https://repo1.maven.org/maven2/com/soklet/soklet/4.1.0/soklet-4.1.0.jar) directly into your project. No other dependencies are required.
+If you don't use Maven or Gradle, you can drop [soklet-4.2.0.jar](https://repo1.maven.org/maven2/com/soklet/soklet/4.2.0/soklet-4.2.0.jar) directly into your project. No other dependencies are required.
 
 ### Code Sample
 
-Here we demonstrate building and running a single-file Soklet application with nothing but the [soklet-4.1.0.jar](https://repo1.maven.org/maven2/com/soklet/soklet/4.1.0/soklet-4.1.0.jar) and the JDK. There are no other libraries or frameworks, no Servlet container, no Maven or Gradle build process - no special setup is required.
+Here we demonstrate building and running a single-file Soklet application with nothing but the [soklet-4.2.0.jar](https://repo1.maven.org/maven2/com/soklet/soklet/4.2.0/soklet-4.2.0.jar) and the JDK. There are no other libraries or frameworks, no Servlet container, no Maven or Gradle build process - no special setup is required.
 
 Soklet systems can be structurally as simple as a "hello world" app.
 
@@ -250,7 +259,7 @@ This example requires JDK 21+ to be installed on your machine ([or see the Docke
 ##### Build
 
 ```shell
-javac -parameters -cp soklet-4.1.0.jar -processor com.soklet.SokletProcessor -d build src/com/soklet/example/App.java
+javac -parameters -cp soklet-4.2.0.jar -processor com.soklet.SokletProcessor -d build src/com/soklet/example/App.java
 ```
 
 When recompiling only part of an application, also include the output directory
@@ -263,7 +272,7 @@ and package the generated `META-INF/soklet` resources with the classfiles.
 ##### Run
 
 ```shell
-java -cp soklet-4.1.0.jar:build com/soklet/example/App
+java -cp soklet-4.2.0.jar:build com/soklet/example/App
 ```
 
 ##### Test
@@ -335,7 +344,7 @@ the dependency is not sufficient on JDK 23 and later:
       <path>
         <groupId>com.soklet</groupId>
         <artifactId>soklet</artifactId>
-        <version>4.1.0</version>
+        <version>4.2.0</version>
       </path>
     </annotationProcessorPaths>
     <annotationProcessors>
@@ -364,8 +373,8 @@ repositories {
 }
 
 dependencies {
-  implementation 'com.soklet:soklet:4.1.0'
-  annotationProcessor 'com.soklet:soklet:4.1.0'
+  implementation 'com.soklet:soklet:4.2.0'
+  annotationProcessor 'com.soklet:soklet:4.2.0'
 }
 
 tasks.withType(JavaCompile).configureEach {
@@ -375,7 +384,7 @@ tasks.withType(JavaCompile).configureEach {
 
 Gradle discovers processors through `annotationProcessor`, not `implementation`.
 If test sources declare annotated routes or endpoints, also configure
-`testAnnotationProcessor 'com.soklet:soklet:4.1.0'`.
+`testAnnotationProcessor 'com.soklet:soklet:4.2.0'`.
 
 ##### Packaging and static analysis
 
@@ -861,7 +870,7 @@ public class ChatResource {
 }
 ```
 
-In 4.1, use `broadcastEvent(predicate, event)` to send one event to selected
+Use `broadcastEvent(predicate, event)` to send one event to selected
 connections. Use `broadcastEventBy(selector, provider)` to generate one event
 per group. The selector receives an `SseConnection` and returns an
 `Optional` group key. An empty key skips that connection. Use
@@ -870,7 +879,7 @@ by the handshake. Group keys must capture all differences in the authorized
 payload, such as locale and which records the viewer can see. Comments offer
 the same forms through `broadcastComment` and `broadcastCommentBy`.
 
-Starting in 4.2, when several events are ready together, you can publish them
+When several events are ready together, you can publish them
 in order with one call. Each event keeps its own ID and SSE frame.
 
 ```java
@@ -892,7 +901,9 @@ limit comes first. A larger frame travels alone. Each event uses one queue
 slot and has its own lifecycle callbacks. Events written together share a
 deadline and write duration. A disconnect or a full queue can leave a client
 with only part of a list. Keep sending individual events when the application
-needs to check for termination between frames.
+needs to check for termination between frames. A timeout can race with the
+last byte reaching the socket. If you retry, use event IDs to let clients
+recognize duplicates.
 
 Use `sseServer.terminateConnections(predicate)` to close selected streams
 after a session or grant changes. The predicate receives the same
@@ -1048,7 +1059,7 @@ writes and consumer registration while cleanup remains supervised.
 For a complete buildable endpoint, compiler configuration, application start,
 and localhost/Inspector recipe, use the [MCP quickstart](MCP_QUICKSTART.md).
 
-The MCP examples in this section use Soklet `4.1.0`.
+The MCP examples in this section use Soklet `4.2.0`.
 
 ##### Recommended MCP setup
 
@@ -1598,6 +1609,30 @@ Implement [`LifecycleObserver`](https://javadoc.soklet.com/com/soklet/LifecycleO
 [`RequestInterceptor`](https://javadoc.soklet.com/com/soklet/RequestInterceptor.html) to hook into server and request lifecycles.
 Use [`SokletConfig.Builder::lifecycleObservers`](<https://javadoc.soklet.com/com/soklet/SokletConfig.Builder.html#lifecycleObservers(java.util.Collection)>) when you want multiple observers, for example an audit observer plus an OpenTelemetry tracing observer.
 
+For log events alone, use `LifecycleObserver.fromLogEventHandler`. The
+handler runs on the emitting thread, which can be a selector thread. Calls
+can overlap. Keep the handler thread-safe and quick. This example puts a
+copy of two fields on a bounded queue for an application worker to drain.
+
+```java
+record Entry(LogEventType type, String message) {}
+var pending = new java.util.concurrent.ArrayBlockingQueue<Entry>(256);
+var dropped = new java.util.concurrent.atomic.LongAdder();
+var logs = LifecycleObserver.fromLogEventHandler(event -> {
+  if (!pending.offer(new Entry(event.getLogEventType(), event.getMessage())))
+    dropped.increment();
+});
+
+SokletConfig config = SokletConfig.withHttpServer(HttpServer.fromPort(8080))
+    .lifecycleObserver(logs)
+    .build();
+```
+
+Registering `logs` replaces the default stderr logger. To send events to
+both, use `.lifecycleObservers(List.of(LifecycleObserver.defaultInstance(), logs))`
+instead of `.lifecycleObserver(logs)`. Check messages for sensitive data before
+exporting them. Keeping an entire `LogEvent` can retain request and response data.
+
 HTTP Server Start/Stop: observe [`HttpServer`](https://javadoc.soklet.com/com/soklet/HttpServer.html)
 startup and shutdown. Transition callbacks are asynchronous, best-effort
 observations: they cannot veto, delay, or change lifecycle. Do not put required
@@ -2119,7 +2154,7 @@ SokletConfig config = SokletConfig.withHttpServer(
 ```
 
 `com.soklet:soklet-otel:2.1.0` is the supported OpenTelemetry integration for
-Soklet 4.0.0 and 4.1.0. Declare your Soklet core dependency separately.
+Soklet 4.0.0, 4.1.0 and 4.2.0. Declare your Soklet core dependency separately.
 
 ##### Snapshots and export
 

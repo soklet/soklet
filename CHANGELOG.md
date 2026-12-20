@@ -4,32 +4,20 @@
 
 ### New features
 
-- `LifecycleObserver.fromLogEventHandler(handler)` routes Soklet log events to an application callback. It runs on the emitting thread. Include `LifecycleObserver.defaultInstance()` explicitly to keep stderr logging alongside the handler.
-
-- `SseBroadcaster.broadcastEvents(events)`, `broadcastEvents(predicate, events)`, and `SseUnicaster.unicastEvents(events)` publish ordered lists of SSE events. The built-in server can write up to eight frames or 16 KiB together. Each event retains its wire format, queue accounting, and callbacks. Termination may let one admitted group finish. Existing implementations inherit single-event defaults.
+- `SseBroadcaster.broadcastEvents(events)`, `broadcastEvents(predicate, events)` and `SseUnicaster.unicastEvents(events)` send ordered lists of server-sent events. Existing implementations inherit defaults that call the single-event methods. The built-in server can write up to eight frames or 16 KiB together. Each event keeps its own queue slot, wire format and callbacks. A group already admitted for writing can finish after termination is requested.
+- `LifecycleObserver.fromLogEventHandler(handler)` forwards log events to a thread-safe application callback on the emitting thread. Register `LifecycleObserver.defaultInstance()` alongside it to keep stderr logging. With only log handlers configured, Soklet skips unnecessary HTTP callbacks and the lifecycle transition observer worker.
 
 ### Performance
 
-- The built-in MCP handler executor lets each worker claim the oldest eligible request. The timer wakes early for nearer deadlines and retains its periodic maintenance interval.
-- The built-in MCP server avoids taking the shared metrics lock when opening a new request transition. Nested transitions and cleanup on another thread still preserve metric order within each request.
-- HTTP responses avoid temporary mutable lists for distinct header names. The built-in server can write a medium-sized byte-array body and its headers together without copying the payload.
-- When a burst fills the MCP protocol queue, the built-in server gives a worker one scheduling opportunity and rechecks the queue once before returning HTTP 503. The configured worker and queue limits are unchanged.
-- The default parameter provider reuses validated reflection metadata for each resource method. HTTP response preparation filters headers in place and can write small byte-buffer responses with their headers.
-- MCP reuses validated JSON-RPC IDs and counts the bytes needed for a fallback error without allocating the encoded response. For large mirrored typed results, the encoder uses lengths measured during validation to size its buffers.
-- When metrics are disabled, the built-in MCP server skips queueing metric records and reserving handler metric slots. Default and custom collectors retain ordered delivery.
-- The built-in MCP server avoids scheduling redundant metrics delivery after successful transport operations.
-- The MCP dispatcher reserves space for handler metrics without taking the delivery lock, reducing contention while preserving event order within each request.
-- The built-in HTTP and MCP servers vary which ready connection they service first in each batch, improving fairness under sustained load.
-- The built-in HTTP server reuses its response header buffer for small byte-array responses when the body fits, reducing allocation per response.
-- HTTP responses with few headers use a compact representation that reduces allocation and preserves header order and case-insensitive lookup.
-- MCP reduces CPU use and allocation by reusing encoded JSON for typed tool results and finite responses. For mirrored results, the encoder can reuse up to 256 KiB of structured JSON and quoted text combined. Response size limits and mirroring behavior are unchanged.
-- Typed MCP tools reuse the result’s JSON tree for schema validation and response encoding when the output sanitizer retains the original structured value. This reduces CPU time and allocation for nested results.
-- The HTTP server reduces copying for fragmented fixed-length uploads and chunked request bodies. Canceled timeouts release their references to requests immediately.
-- MCP JSON parsing and encoding allocate less temporary storage for strings. Typed binding shares common path prefixes, and schema validation skips unnecessary reference tracking and property sorting.
-- MCP tool registration builds a JSON Pointer index only for schemas that use local pointer references and skips mirrored-header checks when no headers are declared.
-- Reading plain request cookies skips an unnecessary UTF-8 round trip. Percent-encoded values still use the full decoder.
-- MCP Skills reuse the encoded binary content of registered files when the default handler interceptor is in use.
-- The SSE simulator retains connection state only for paths with subscribers. Previously acquired broadcasters still reach clients that connect later.
+- **HTTP requests.** The server reduces copying for fragmented fixed-length and chunked uploads. The default parameter provider reuses validated reflection metadata, and plain request cookies skip a UTF-8 round trip. Percent-encoded cookies still use the full decoder.
+- **HTTP responses.** Small header sets use a compact representation that preserves order and case-insensitive lookup. Response preparation filters headers in place. The server can reuse header buffer space for small byte arrays and write headers together with a byte buffer or a medium-sized byte array without copying the payload.
+- **Connection fairness and timeouts.** HTTP and MCP vary which ready connection they service first in each batch. Canceled HTTP timeouts release request references immediately.
+- **MCP execution.** Each built-in handler worker can claim the oldest eligible request. The timer wakes early for nearer deadlines and retains its periodic maintenance interval. When the protocol queue fills, the server gives a worker one scheduling opportunity and rechecks capacity once before returning HTTP 503. Worker and queue limits are unchanged.
+- **MCP metrics.** The server reduces lock contention when opening request transitions and reserving handler metric slots. It avoids redundant delivery work after successful transport operations and skips records and reservations when metrics are disabled. Retained events still arrive in order within each request, including nested transitions and cleanup on other threads.
+- **MCP parsing and validation.** String parsing and encoding allocate less temporary storage. Typed binding shares common path prefixes, and schema validation skips unnecessary reference tracking and property sorting. Registration builds a JSON Pointer index only for local pointer references and skips mirrored-header checks when no headers are declared.
+- **MCP responses.** Typed tools can reuse the validated result tree when sanitization preserves it. Finite responses reuse encoded JSON. Mirrored results can reuse up to 256 KiB of structured JSON and quoted text combined. Larger results use measured lengths to size buffers. Soklet also reuses validated JSON-RPC IDs and measures fallback errors without allocating the encoded response. Response size limits and mirroring behavior are unchanged.
+- **MCP Skills.** The default handler interceptor reuses encoded binary content for registered files.
+- **SSE simulation.** The simulator retains connection state only for paths with subscribers. Previously acquired broadcasters still reach clients that connect later.
 
 ### Fixes
 

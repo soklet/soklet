@@ -26,13 +26,13 @@ candidates against the selected core JAR. By default it uses the reviewed adapte
 commits pinned in the [workflow](../.github/workflows/release-validation.yml).
 Use `javax_ref`, `jakarta_ref`, and `otel_ref` to select subsequent commits or
 release tags. A second job builds the published `v2.0.0` adapter sources against
-the same JAR. Supply `toystore_ref` for the Toy Store revision containing the
-combined 4.1 port and `barebones_ref` for the Barebones revision containing
-the exact candidate JAR. After committing the final core sources, refresh the
-bundled JAR from that revision's JDK 21 publication build and compare its SHA-256
-before committing the Barebones update.
+the same JAR. Set `toystore_ref` to the Toy Store revision under test and
+`barebones_ref` to the Barebones revision containing the exact candidate JAR.
+After committing the final core sources, refresh the bundled JAR from that
+revision's JDK 21 publication build and compare its SHA-256 before committing
+the Barebones update.
 
-For example, dispatch **Release Verification** from `sse-audience-selection` with
+For example, dispatch **Release Verification** from the branch under test with
 the full core commit SHA in `candidate_commit` and the corresponding full Toy
 Store and Barebones commit SHAs in `toystore_ref` and `barebones_ref`.
 
@@ -47,9 +47,11 @@ consumer reuses the successful JDK 21 build; rerunning that build replaces the
 artifact. Upload failure fails the producer so a failed-job retry can recover.
 Diagnostic test-result artifacts remain separate for each attempt.
 
-Pushes to `sse-audience-selection` run normal CI, which retains static analysis,
-protocol conformance, documentation, packaged consumer, fuzz, and soak checks.
-The advisory API report compares the candidate with the published 4.0.0 JAR
+Pull requests and pushes to `feature/**`, `develop`, `master` and
+`sse-audience-selection` run static analysis, protocol conformance,
+documentation checks, packaged consumer builds, fuzz corpus replay and
+a soak smoke test. Nightly runs exercise longer fuzz and soak tests.
+The advisory API report compares the candidate with the published 4.1.0 JAR
 and lists removed or incompatible public and protected symbols.
 Run it locally with `sh scripts/api-diff/verify.sh`.
 
@@ -156,12 +158,12 @@ The site's own documentation, build, and source-link checks remain useful.
 Before deploying pages that reference the 4.1 migration guide or new API
 members, check those destinations on the public core branch and Javadoc sites.
 
-Use the packaged Javadoc JARs for Soklet 4.1.0 and the javax, Jakarta, and
+Use the packaged Javadoc JARs for Soklet 4.2.0 and the javax, Jakarta, and
 OpenTelemetry adapters 2.1.0. Each Javadoc site checkout has an importer that
 verifies the JAR's SHA-256 and extracts it into a new directory for inspection:
 
 ```sh
-python3 scripts/import-javadoc.py --jar /path/to/soklet-4.1.0-javadoc.jar \
+python3 scripts/import-javadoc.py --jar /path/to/soklet-4.2.0-javadoc.jar \
   --sha256 "$JAVADOC_SHA256" --output /path/to/new-preview
 ```
 

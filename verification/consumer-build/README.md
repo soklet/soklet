@@ -8,6 +8,19 @@ verify their SHA-256 identities before and after each run. Maven uses
 `-Dmaven.repo.local=/absolute/rehearsal/repository`; Gradle uses
 `-Dsoklet.consumer.repository=/absolute/rehearsal/repository`.
 
+On pushes and pull requests, [CI](../../.github/workflows/ci.yml) packages core
+once with JDK 21 and Javadoc 26. The producer caches downloaded Maven
+dependencies separately from the installed Soklet JAR and POM. All six
+consumer jobs download the same build from the current workflow run. Each
+checks the producer's JAR digest and the checked-out POM before building
+and verifies both files again afterward.
+
+Only the Maven jobs restore the producer's dependency cache. A separate
+fixture build can fetch missing plugins if the cache was evicted. The
+verified Maven and Gradle builds still run offline in fresh directories.
+Retrying a consumer reuses the successful producer's artifact. Rerunning
+the producer replaces it.
+
 The driver creates a fresh copy, verifies candidate JAR identity before and after
 the build, runs the packaged application, and retains logs and a development-only
 result (never an immutable release receipt):

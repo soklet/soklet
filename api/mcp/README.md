@@ -1,14 +1,14 @@
 # MCP API reports and convention checks
 
 Normal CI compares the current public and protected API with the published
-`com.soklet:soklet:4.0.0` JAR. Its advisory summary lists removed or incompatible symbols
+`com.soklet:soklet:4.1.0` JAR. Its advisory summary lists removed or incompatible symbols
 and the changes japicmp found. Run the same comparison locally with
 `sh scripts/api-diff/verify.sh`.
 
 To summarize an extracted report:
 
 ```sh
-node scripts/api-diff/summarize.mjs --since 4.0.0 \
+node scripts/api-diff/summarize.mjs --since 4.1.0 \
   target/japicmp/mcp-api-diff.incompatibilities.jsonl
 ```
 

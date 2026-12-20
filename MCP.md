@@ -14,7 +14,7 @@ the ordinary `HttpServer` or `SseServer`. The API and implementation ship in
 the zero-runtime-dependency `com.soklet:soklet` artifact; there is no separate
 `soklet-mcp` component.
 
-The examples in this guide use Soklet `4.1.0`.
+The examples in this guide use Soklet `4.2.0`.
 
 Start with the copy/paste [MCP quickstart](MCP_QUICKSTART.md): it includes the
 dependency and annotation-processor setup, `-parameters`, one annotated tool,
@@ -2255,9 +2255,14 @@ bound. Forced cancelation and the original request deadlines still apply. Worker
 reuse is iterative, retains the handler and queue bounds, and adds no retry jobs
 or replacement workers. Soklet clears
 interrupt status between tickets and reapplies each ticket's own requested
-interruption. Executor task boundaries may cover multiple application
-invocations; application-owned thread-local cleanup remains the application's
-responsibility.
+interruption.
+
+The built-in handler executor captures the context class loader when it is
+created. Its workers do not inherit the submitting thread's
+`InheritableThreadLocal` values. Use `McpRequestContext` for per-request data.
+One worker can run several handlers. If you set thread-local values, restore
+or remove them in a `finally` block after each invocation, even when you
+supply your own executor.
 
 That application-handler mapping is distinct from a deadline that expires
 while Soklet still owns framework protocol work, before an application handoff.
@@ -3474,7 +3479,7 @@ collectors for bounded counters, gauges and histograms. `McpHandlerInterceptor`
 is an application-handler hook, not a replacement for either observation API.
 
 `com.soklet:soklet-otel:2.1.0` is the supported OpenTelemetry integration for
-Soklet 4.0.0 and 4.1.0. Its POM declares core as a provided dependency.
+Soklet 4.0.0, 4.1.0 and 4.2.0. Its POM declares core as a provided dependency.
 Declare the core version directly in your application.
 
 ### Request and server lifecycle
@@ -3695,9 +3700,14 @@ enqueue/delivery ordering, not a total causal order across racing requests.
 At most 4,096 pending records are retained. When the queue is full, new
 ordinary records are omitted; `ServerStarted` and `ServerStopped` can reclaim
 an ordinary record to preserve lifecycle evidence. Withheld records count
-against that same bound. Omission does not change the wire outcome, and
-observed counters or gauges can be incomplete after overflow. Use diagnostics
-when an instantaneous live-state view is required.
+against that same bound. Dropping a record leaves the wire outcome unchanged.
+
+The default collector still accounts for changes in active requests, streams,
+subscriptions, running handlers and queued handlers when a record is dropped.
+Those gauges can lag until pending records drain. Counters and histograms can
+have gaps. Custom collectors receive only delivered records, so a collector
+that pairs starts with finishes can miss either end. Use server diagnostics
+for a current view of activity.
 
 Connection acceptance means a socket was accepted and capacity reserved;
 later setup failure can still produce `TransportFailure`. Connection rejection

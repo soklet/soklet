@@ -147,7 +147,7 @@ import static java.util.Objects.requireNonNull;
  *     </configuration>
  * </plugin>}</pre>
  * Using <a href="https://gradle.org" target="_blank">Gradle</a>:
- * <pre>{@code def sokletVersion = "4.1.0" // (use your actual version)
+ * <pre>{@code def sokletVersion = "4.2.0" // (use your actual version)
  *
  * dependencies {
  *   // Soklet used by your code at compile/run time
