@@ -80,7 +80,17 @@ jobs:
         with:
           distribution: corretto
           java-version: ${{ matrix.jdk }}
-          cache: maven
+
+      # A version bump changes the POM before the first release build.
+      # The ordinary test job already resolves JUnit and the packaging plugins.
+      - name: Cache Maven dependencies for release verification
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.m2/repository
+          key: release-maven-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pom.xml') }}
+          restore-keys: &release-maven-fallbacks |
+            release-maven-${{ runner.os }}-${{ runner.arch }}-
+            ci-maven-${{ runner.os }}-${{ runner.arch }}-test-
 
       - name: Run functional verification
         id: candidate
@@ -167,7 +177,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: soklet/soklet-otel
-          ref: ${{ matrix.adapters == 'candidate' && (inputs.otel_ref || '3f2ecce468b92b66f6c590a221cda77865761245') || matrix.adapters }}
+          ref: ${{ matrix.adapters == 'candidate' && (inputs.otel_ref || '174dac6f762279d971c9fce2d5d807df97b1ce49') || matrix.adapters }}
           persist-credentials: false
           path: soklet-otel
 
@@ -215,12 +225,25 @@ jobs:
         if: matrix.adapters == 'candidate'
         run: printf 'SOKLET_JDK25_HOME=%s\n' "$JAVA_HOME" >> "$GITHUB_ENV"
 
+      # Copy dependencies into the runner's isolated repository. Sibling
+      # checkouts never write back to the publication build's cache.
+      - name: Restore Maven dependencies from core verification
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.m2/repository
+          key: release-maven-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('soklet/pom.xml') }}
+          restore-keys: *release-maven-fallbacks
+
+      - name: Allow an empty dependency cache on a miss
+        run: mkdir -p "$HOME/.m2/repository"
+
       - name: Check sibling builds and barebones HTTP behavior
         if: matrix.adapters == 'candidate'
         run: >-
           node soklet/scripts/verify-sibling-projects.mjs
           "publication-inputs/target/soklet-$(sh soklet/scripts/soklet-version.sh publication-inputs/pom.xml).jar"
           --workspace "${GITHUB_WORKSPACE}"
+          --maven-cache "$HOME/.m2/repository"
 
       - name: Check compatibility with published adapters
         if: matrix.adapters != 'candidate'
@@ -228,6 +251,7 @@ jobs:
           node soklet/scripts/verify-sibling-projects.mjs
           "publication-inputs/target/soklet-$(sh soklet/scripts/soklet-version.sh publication-inputs/pom.xml).jar"
           --workspace "${GITHUB_WORKSPACE}"
+          --maven-cache "$HOME/.m2/repository"
           --project soklet-servlet-javax --project soklet-servlet-jakarta --project soklet-otel
 
   sdk-interoperability:

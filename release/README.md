@@ -21,9 +21,9 @@ leg is **Compatibility check**. Validation prints SHA-256 values for the four
 publication files; compare them with `promotion-preparation.json` when selecting
 artifacts for signing.
 
-The sibling job builds the javax, Jakarta, and OpenTelemetry 2.1.0 adapter
-candidates against the selected core JAR. By default it uses the reviewed adapter
-commits pinned in the [workflow](../.github/workflows/release-validation.yml).
+The sibling job builds the javax, Jakarta, and OpenTelemetry adapters against
+the selected core JAR. The [workflow](../.github/workflows/release-validation.yml)
+defaults to the commit tagged `v2.1.0` in each adapter repository.
 Use `javax_ref`, `jakarta_ref`, and `otel_ref` to select subsequent commits or
 release tags. A second job builds the published `v2.0.0` adapter sources against
 the same JAR. Set `toystore_ref` to the Toy Store revision under test and
@@ -104,6 +104,11 @@ usual Maven repository are not modified. Use `--project NAME` to select
 projects. An optional `--maven-cache /path/to/cache --offline` seeds the temporary
 repository from an existing dependency cache; no cached Soklet release can replace
 the selected JAR.
+
+Release Verification can reuse JUnit and Maven plugins from a previous release
+build or the regular CI test job. The sibling jobs copy those dependencies into
+their own temporary repositories. Missing dependencies still come from Maven
+Central. The sibling jobs never save their temporary repositories to the cache.
 
 With Java 21, Node/npm, and Go 1.25 or newer on `PATH`, run both SDK roundtrips:
 

@@ -426,13 +426,24 @@ jobs:
           java-version: '25'
           cache-jdk: true
 
-      - *maven-dependencies
+      # Both jobs use fuzz/pom.xml on JDK 25. A new branch can reuse the
+      # default branch's nightly dependencies even after a version bump.
+      - &fuzz-maven-dependencies
+        name: Restore Maven repository
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.m2/repository
+          key: fuzz-maven-${{ runner.os }}-${{ hashFiles('pom.xml', 'fuzz/pom.xml') }}
+          restore-keys: |
+            fuzz-maven-${{ runner.os }}-
 
       - name: Verify preserved JSON corpus
         run: node scripts/verify-json-corpus.mjs
 
       - name: Replay fuzz corpus
-        run: mvn -B -ntp -f fuzz/pom.xml clean test
+        # The fresh checkout has no build output. Match the nightly lifecycle
+        # so replay can use its cache without fetching the Maven Clean Plugin.
+        run: mvn -B -ntp -f fuzz/pom.xml test
 
   soak-smoke:
     name: Soak Smoke (JDK 25)
@@ -799,11 +810,7 @@ jobs:
           printf 'JAVA_HOME=%s\n' "$SOKLET_RELEASE_TOYSTORE_JAVA_HOME" >> "$GITHUB_ENV"
           printf '%s/bin\n' "$SOKLET_RELEASE_TOYSTORE_JAVA_HOME" >> "$GITHUB_PATH"
 
-      - name: Restore Maven repository
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ~/.m2/repository
-          key: fuzz-maven-${{ runner.os }}-${{ hashFiles('pom.xml', 'fuzz/pom.xml') }}
+      - *fuzz-maven-dependencies
 
       - name: Restore Jazzer corpus
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
