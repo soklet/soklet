@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Timeout;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -45,6 +46,94 @@ import java.util.concurrent.atomic.AtomicReference;
 /** Small barrier tests for metric delivery without sockets or slow readers. */
 @Timeout(60)
 public class McpMetricBackpressureTests {
+
+	@Test
+	public void omittedFinishesBalanceRetainedStartsWhenDeliveryResumes() throws Exception {
+		MetricsCollector collector = MetricsCollector.defaultInstance();
+		DefaultMcpServer server = server(collector);
+		Object delivery = delivery(server);
+		var observer = (McpApplicationExecutionObserver.Reserving) observer(server);
+		String path = "/mcp/metrics";
+		String method = "tools/call";
+		server.beginNonwaitingMcpMetricsDeferral();
+		try {
+			// One of each pair is already queued when the collector falls behind.
+			invoke(delivery, "record", McpMetricsEvent.class, McpMetricsEvent.requestStarted(path, method));
+			invoke(delivery, "record", McpMetricsEvent.class, McpMetricsEvent.requestStreamOpened(path, method));
+			invoke(delivery, "record", McpMetricsEvent.class, McpMetricsEvent.subscriptionOpened(path));
+			observer.reserveHandlerMetric(McpApplicationExecutionObserver.HandlerEvent.STARTED, null);
+			observer.reserveHandlerMetric(McpApplicationExecutionObserver.HandlerEvent.QUEUED, null);
+			fillMetricsQueue(observer);
+
+			invoke(delivery, "record", McpMetricsEvent.class, McpMetricsEvent.requestFinished(
+					path, method, McpRequestOutcome.COMPLETE, Duration.ZERO));
+			invoke(delivery, "record", McpMetricsEvent.class, McpMetricsEvent.requestStreamClosed(
+					path, method, McpStreamTerminationReason.COMPLETED, Duration.ZERO));
+			invoke(delivery, "record", McpMetricsEvent.class, McpMetricsEvent.subscriptionClosed(
+					path, McpStreamTerminationReason.COMPLETED, Duration.ZERO));
+			observer.reserveHandlerMetric(McpApplicationExecutionObserver.HandlerEvent.FINISHED, null);
+			observer.reserveHandlerMetric(McpApplicationExecutionObserver.HandlerEvent.DEQUEUED, null);
+			// A dropped close may precede delivery of its open, even across reset.
+			assertActivity(collector, 0L);
+			collector.reset();
+		} finally {
+			server.endMcpMetricsDeferral();
+		}
+		assertActivity(collector, 0L);
+	}
+
+	@Test
+	public void omittedAndEvictedStartsCountUntilTheirOwnFinishes() throws Exception {
+		MetricsCollector collector = MetricsCollector.defaultInstance();
+		DefaultMcpServer server = server(collector);
+		Object delivery = delivery(server);
+		var observer = (McpApplicationExecutionObserver.Reserving) observer(server);
+		String path = "/mcp/metrics";
+		String method = "tools/call";
+		server.beginNonwaitingMcpMetricsDeferral();
+		try {
+			invoke(delivery, "record", McpMetricsEvent.class, McpMetricsEvent.requestStarted(path, method));
+			fillMetricsQueue(observer);
+			// The server lifecycle event displaces the request start.
+			invoke(delivery, "record", McpMetricsEvent.class, McpMetricsEvent.serverStarted());
+			invoke(delivery, "record", McpMetricsEvent.class, McpMetricsEvent.requestStreamOpened(path, method));
+			invoke(delivery, "record", McpMetricsEvent.class, McpMetricsEvent.subscriptionOpened(path));
+			observer.reserveHandlerMetric(McpApplicationExecutionObserver.HandlerEvent.STARTED, null);
+			observer.reserveHandlerMetric(McpApplicationExecutionObserver.HandlerEvent.QUEUED, null);
+		} finally {
+			server.endMcpMetricsDeferral();
+		}
+		assertActivity(collector, 1L);
+		collector.reset();
+		assertActivity(collector, 1L);
+		observer.recordHandlerDequeued();
+		observer.recordHandlerExecutionFinished();
+		invoke(delivery, "record", McpMetricsEvent.class, McpMetricsEvent.requestStreamClosed(
+				path, method, McpStreamTerminationReason.COMPLETED, Duration.ZERO));
+		invoke(delivery, "record", McpMetricsEvent.class, McpMetricsEvent.subscriptionClosed(
+				path, McpStreamTerminationReason.COMPLETED, Duration.ZERO));
+		invoke(delivery, "record", McpMetricsEvent.class, McpMetricsEvent.requestFinished(
+				path, method, McpRequestOutcome.COMPLETE, Duration.ZERO));
+		observer.drainAsynchronously();
+		assertActivity(collector, 0L);
+	}
+
+	private static void fillMetricsQueue(McpApplicationExecutionObserver observer) throws Exception {
+		Field field = DefaultMcpServer.class.getDeclaredField("MAXIMUM_PENDING_MCP_METRIC_EVENTS");
+		field.setAccessible(true);
+		int limit = field.getInt(null);
+		for (int index = 0; index < limit; index++)
+			observer.recordConnectionAccepted();
+	}
+
+	private static void assertActivity(MetricsCollector collector, long expected) {
+		var snapshot = collector.snapshot().orElseThrow().getMcpMetrics();
+		Assertions.assertEquals(expected, snapshot.getActiveRequests());
+		Assertions.assertEquals(expected, snapshot.getActiveHandlerExecutions());
+		Assertions.assertEquals(expected, snapshot.getHandlerQueueDepth());
+		Assertions.assertEquals(expected, snapshot.getActiveRequestStreams());
+		Assertions.assertEquals(expected, snapshot.getActiveSubscriptions());
+	}
 
 	@Test
 	public void everyRecognizedOperationHasItsOwnBoundedMetricLabel() throws Exception {

@@ -4236,7 +4236,10 @@ final class DefaultMcpServer implements McpServer {
 		MetricsCollector collector = this.metricsCollector;
 		LifecycleObserver observer = this.lifecycleObserver;
 		try (LifecycleExecutionContext.Scope ignored = enterCallbackExecution()) {
-			collector.didRecordMcpMetricsEvent(requireNonNull(event));
+			if (collector instanceof DefaultMetricsCollector builtIn)
+				builtIn.recordServerMcpMetricsEvent(event);
+			else
+				collector.didRecordMcpMetricsEvent(requireNonNull(event));
 		} catch (Throwable throwable) {
 			safelyLogRequestObservation(observer, LogEvent.with(
 					LogEventType.METRICS_COLLECTOR_FAILED,
@@ -4328,8 +4331,11 @@ final class DefaultMcpServer implements McpServer {
 				return;
 			HandlerReservation slot = new HandlerReservation(kind, sequence, this.currentTransition.get());
 			synchronized (this.reservations) {
-				if (this.committed + this.incoming.size() >= MAXIMUM_PENDING_MCP_METRIC_EVENTS)
+				if (this.committed + this.incoming.size() >= MAXIMUM_PENDING_MCP_METRIC_EVENTS) {
+					if (metricsCollector instanceof DefaultMetricsCollector builtIn)
+						builtIn.accountForOmittedMcpActivity(kind.event());
 					return;
+				}
 				this.incoming.addLast(slot);
 				this.hasIncoming = true;
 			}
@@ -4503,8 +4509,11 @@ final class DefaultMcpServer implements McpServer {
 				publishWhileLocked(true);
 				if (this.pendingEvents.size() >= MAXIMUM_PENDING_MCP_METRIC_EVENTS) {
 					if (!(event instanceof McpMetricsEvent.ServerStarted)
-							&& !(event instanceof McpMetricsEvent.ServerStopped))
+							&& !(event instanceof McpMetricsEvent.ServerStopped)) {
+						if (metricsCollector instanceof DefaultMetricsCollector builtIn)
+							builtIn.accountForOmittedMcpActivity(event);
 						return entry;
+					}
 					// Preserve the two owner lifecycle outcomes even when an application
 					// collector stalls. Evict only an ordinary metric, keeping enqueue
 					// order for eligible retained entries.
@@ -4517,6 +4526,8 @@ final class DefaultMcpServer implements McpServer {
 								&& !(pending instanceof McpMetricsEvent.ServerStopped)) {
 							iterator.remove();
 							this.deferredEvents.remove(pendingEntry);
+							if (metricsCollector instanceof DefaultMetricsCollector builtIn)
+								builtIn.accountForOmittedMcpActivity(pending);
 							reclaimed = true;
 							break;
 						}

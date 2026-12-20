@@ -42,6 +42,113 @@ import java.util.concurrent.atomic.AtomicInteger;
 class LifecycleObserverLoggingTests {
 
 	@Test
+	void logEventHandlerReceivesTheOriginalEventInlineWithoutImplicitStderr() {
+		List<LogEvent> events = new ArrayList<>();
+		List<Thread> threads = new ArrayList<>();
+		LifecycleObserver observer = LifecycleObserver.fromLogEventHandler(event -> {
+			events.add(event);
+			threads.add(Thread.currentThread());
+		});
+		SokletConfig config = configuration().lifecycleObserver(observer).build();
+		LogEvent event = event(new IllegalArgumentException("diagnostic"));
+		String output = captureStandardError(() -> {
+			config.getAggregateLifecycleObserver().willStartSoklet();
+			config.getAggregateLifecycleObserver().didStartRequestHandling(
+					ServerType.HTTP, Request.fromPath(HttpMethod.GET, "/"), null);
+			config.getAggregateLifecycleObserver().didReceiveLogEvent(event);
+			Assertions.assertEquals(1, events.size());
+			Assertions.assertSame(event, events.getFirst());
+			Assertions.assertSame(Thread.currentThread(), threads.getFirst());
+		});
+		Assertions.assertEquals("", output);
+		Assertions.assertEquals(List.of(observer), config.getLifecycleObservers());
+	}
+
+	@Test
+	void logEventHandlerRejectsNullAndPropagatesTheOriginalFailureOnDirectInvocation() {
+		Assertions.assertThrows(NullPointerException.class, () -> LifecycleObserver.fromLogEventHandler(null));
+		RuntimeException failure = new IllegalArgumentException("log failure");
+		LifecycleObserver observer = LifecycleObserver.fromLogEventHandler(event -> { throw failure; });
+		Assertions.assertThrows(NullPointerException.class, () -> observer.didReceiveLogEvent(null));
+		Assertions.assertSame(failure, Assertions.assertThrows(IllegalArgumentException.class,
+				() -> observer.didReceiveLogEvent(event(null))));
+	}
+
+	@Test
+	void logOnlyObserversPreserveOrderDuplicatesAndFailures() {
+		List<String> calls = new ArrayList<>();
+		RuntimeException first = new IllegalStateException("first");
+		RuntimeException second = new IllegalArgumentException("second");
+		LifecycleObserver logger = LifecycleObserver.fromLogEventHandler(event -> calls.add("log"));
+		var observers = List.of(logger,
+				LifecycleObserver.fromLogEventHandler(event -> { calls.add("first"); throw first; }),
+				LifecycleObserver.fromLogEventHandler(event -> { calls.add("second"); throw second; }), logger);
+		SokletConfig config = configuration().lifecycleObservers(observers).build();
+		Assertions.assertEquals(observers, config.getLifecycleObservers());
+		RuntimeException thrown = Assertions.assertThrows(IllegalStateException.class,
+				() -> config.getAggregateLifecycleObserver().didReceiveLogEvent(event(null)));
+		Assertions.assertSame(first, thrown.getCause());
+		Assertions.assertArrayEquals(new Throwable[]{second}, thrown.getSuppressed());
+		Assertions.assertEquals(List.of("log", "first", "second", "log"), calls);
+	}
+
+	@Test
+	void logEventHandlerCanRetainTheExplicitStderrLogger() {
+		List<LogEvent> events = new ArrayList<>();
+		SokletConfig config = configuration().lifecycleObservers(List.of(
+				LifecycleObserver.defaultInstance(), LifecycleObserver.fromLogEventHandler(events::add))).build();
+		LogEvent event = event(null);
+		String output = captureStandardError(() -> config.getAggregateLifecycleObserver().didReceiveLogEvent(event));
+		Assertions.assertEquals(List.of(event), events);
+		Assertions.assertEquals("LifecycleObserver::didReceiveLogEvent "
+				+ "[SERVER_INTERNAL_ERROR]: diagnostic event" + System.lineSeparator(), output);
+	}
+
+	@Test
+	void mixedObserversKeepNonLoggingCallbacksAndDeliverLogsInOrder() {
+		List<String> calls = new ArrayList<>();
+		LifecycleObserver peer = new LifecycleObserver() {
+			@Override public void willStartSoklet() { calls.add("starting"); }
+			@Override public void didStartRequestHandling(ServerType type, Request request, ResourceMethod method) {
+				calls.add("request");
+			}
+			@Override public void didReceiveLogEvent(LogEvent event) { calls.add("peer"); }
+		};
+		LifecycleObserver observer = configuration().lifecycleObservers(List.of(
+				LifecycleObserver.fromLogEventHandler(event -> calls.add("logger")), peer))
+				.build().getAggregateLifecycleObserver();
+		observer.willStartSoklet();
+		observer.didStartRequestHandling(ServerType.HTTP, Request.fromPath(HttpMethod.GET, "/"), null);
+		observer.didReceiveLogEvent(event(null));
+		Assertions.assertEquals(List.of("starting", "request", "logger", "peer"), calls);
+	}
+
+	@Test
+	void failingHandlerDoesNotRetryOrChangeAnHttpResponse() {
+		AtomicInteger calls = new AtomicInteger();
+		LifecycleObserver peer = new LifecycleObserver() {
+			@Override public void didStartRequestHandling(ServerType type, Request request, ResourceMethod method) {
+				throw new IllegalArgumentException("trigger log event");
+			}
+		};
+		LifecycleObserver logger = LifecycleObserver.fromLogEventHandler(event -> {
+			if (event.getLogEventType() == LogEventType.LIFECYCLE_OBSERVER_DID_START_REQUEST_HANDLING_FAILED) {
+				calls.incrementAndGet();
+				throw new IllegalStateException("log sink failure");
+			}
+		});
+		var config = SimulatorConfig.builder().httpServer()
+				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(
+						SokletApplicationObservationTests.ObservationResource.class)))
+				.lifecycleObservers(List.of(peer, logger)).build();
+		String output = captureStandardError(() -> SokletSimulator.run(config, simulator ->
+				Assertions.assertEquals(200, simulator.performHttpRequest(
+						Request.fromPath(HttpMethod.GET, "/observation")).getMarshaledResponse().getStatusCode())));
+		Assertions.assertEquals(1, calls.get());
+		Assertions.assertEquals("soklet-lifecycle-observer-log-failure: java.lang.IllegalStateException\n", output);
+	}
+
+	@Test
 	void defaultLoggerOmitsSubmittedValuesFromUnexpectedParserErrors() {
 		String secret = "private-number-input-34ac";
 		var converter = new FromStringValueConverter<Integer>() {

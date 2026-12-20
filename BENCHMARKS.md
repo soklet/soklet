@@ -84,6 +84,36 @@ subscription invocation to wait for a handler slot, down from eight with the
 defaults. Include those operations in your comparison if you use them.
 Handlers that wait for I/O may need substantially more concurrency.
 
+### MCP bursts and sustained overload
+
+Measure brief bursts separately from sustained demand above capacity. Record
+successful calls per second, HTTP 503s as a fraction of attempts, and p99 for
+each tool. A closed-loop client submits more work when responses are faster.
+If the caller limits concurrency, include time waiting for a permit in latency.
+
+For a CPU-bound, two-CPU listener that sees short bursts, try moving some
+protocol capacity from workers to the waiting queue. This example keeps the
+default total of 160 protocol positions and leaves handler settings unchanged.
+
+```java
+var builder = com.soklet.McpServer.withPort(8082)
+    .protocolExecutorConcurrency(16)
+    .protocolExecutorQueueCapacity(144);
+```
+
+This split reduced rejections with 128 busy order clients and eight clients
+making scheduled small calls. With 256 continuously active sessions it could
+reduce successful throughput. Fewer workers also reduce concurrency for
+admission, rate limiting and authorization. The limit on direct catalog and
+initial subscription invocations waiting for a handler slot drops from eight
+to four. Exercise those paths and sustained overload before choosing a split.
+
+If you control the callers, also test an in-flight limit across their sessions.
+In a separate two-CPU test with 256 sessions, limiting the client to 120
+active calls eliminated observed 503s. Successful throughput rose on JDK 21
+and fell on JDK 25. Include permit wait in your time budget and bound the
+backlog at the caller as well.
+
 ## End-To-End HTTP Smoke Run
 
 The end-to-end benchmark starts a real Soklet instance on `127.0.0.1`, resolves annotated resource methods through `ResourceMethodResolver.fromClasses(...)`, and drives the embedded HTTP server with keep-alive client sockets.

@@ -220,7 +220,10 @@ public interface MetricsCollector {
 	 * reclaim an ordinary record. Withheld transition records share that bound.
 	 * Eligible records keep their enqueue order; an independent operation may
 	 * deliver while another transition is withheld. Records within a transition
-	 * retain their order. Counters and gauges may be incomplete after overflow.
+	 * retain their order. On overflow the default collector still accounts for changes
+	 * in active requests, streams, subscriptions, handler executions and queued
+	 * handlers. Those gauges can lag while retained records drain. Counters and
+	 * histograms can be incomplete. Other collectors see only delivered records.
 	 * Collector delivery must remain nonblocking. Final records, including ServerStopped,
 	 * may arrive after run()/close() returns and after application shutdown cleanup;
 	 * lifecycle completion is not a semantic-metrics flush barrier.

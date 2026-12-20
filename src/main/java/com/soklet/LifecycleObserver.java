@@ -23,6 +23,7 @@ import javax.annotation.concurrent.ThreadSafe;
 import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.List;
+import java.util.function.Consumer;
 
 /**
  * Read-only hook methods for observing system and request lifecycle events.
@@ -48,9 +49,8 @@ import java.util.List;
  * TCP acceptance and later SSE handshake rejection are distinct observations: one
  * connection can produce both {@code didAcceptConnection} and
  * {@code didFailToAcceptConnection}, so their counts are not mutually exclusive.
- * A
- * standard implementation can be acquired via the {@link #defaultInstance()}
- * factory method.
+ * Use {@link #defaultInstance()} for stderr logging or
+ * {@link #fromLogEventHandler(Consumer)} to route log events to an application.
  * <p>
  * Full documentation is available at <a href="https://www.soklet.com/docs/request-lifecycle">https://www.soklet.com/docs/request-lifecycle</a>.
  *
@@ -790,6 +790,29 @@ public interface LifecycleObserver {
 	 */
 	default void didReceiveLogEvent(@NonNull LogEvent logEvent) {
 		// No-op by default
+	}
+
+	/**
+	 * Creates an observer that forwards only {@link #didReceiveLogEvent(LogEvent)}
+	 * to the supplied handler. All other callbacks are no-ops.
+	 * <p>
+	 * The handler receives the original event on the thread invoking the callback.
+	 * Calls can overlap and can run on selector threads. The handler must be
+	 * thread-safe and return promptly. For asynchronous logging, copy the fields
+	 * you need before returning. An event can retain request and response data.
+	 * <p>
+	 * Handler failures propagate to the caller just as they do for an observer
+	 * that overrides {@code didReceiveLogEvent}. Configuring this observer replaces
+	 * the default stderr logger. To keep both, include {@link #defaultInstance()}
+	 * in {@link SokletConfig.Builder#lifecycleObservers(java.util.Collection)}.
+	 *
+	 * @param logEventHandler the handler to invoke for each log event
+	 * @return an observer that forwards log events to the handler
+	 * @since 4.2.0
+	 */
+	@NonNull
+	static LifecycleObserver fromLogEventHandler(@NonNull Consumer<@NonNull LogEvent> logEventHandler) {
+		return new LifecycleObservers.LogEventObserver(logEventHandler);
 	}
 
 	/**

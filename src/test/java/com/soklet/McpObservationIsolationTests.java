@@ -45,6 +45,37 @@ class McpObservationIsolationTests {
 	private static final Set<McpProtocolVersion> VERSIONS = Set.of(McpProtocolVersion.V2026_07_28);
 
 	@Test
+	void logOnlyHandlerReceivesTraceAndFailureOnTheObservationWorker() throws Exception {
+		CountDownLatch trace = new CountDownLatch(1), failure = new CountDownLatch(1);
+		AtomicReference<LogEvent> failed = new AtomicReference<>();
+		List<String> threads = new CopyOnWriteArrayList<>();
+		LifecycleObserver observer = LifecycleObserver.fromLogEventHandler(event -> {
+			if (event.getLogEventType() == LogEventType.MCP_TRACE_CORRELATION) {
+				threads.add(Thread.currentThread().getName());
+				trace.countDown();
+			} else if (event.getLogEventType() == LogEventType.MCP_REQUEST_PROCESSING_FAILED) {
+				threads.add(Thread.currentThread().getName());
+				failed.set(event);
+				failure.countDown();
+			}
+		});
+		Fixture fixture = new Fixture(builder -> builder.logRawValidatedTraceIds(true), observer);
+		try (HttpClient client = fixture.client) {
+			Soklet.run(fixture.config, () -> {
+				assertEquals(200, fixture.call("ok", "tools/call", ",\"name\":\"ok\",\"arguments\":{}").statusCode());
+				assertTrue(trace.await(5, TimeUnit.SECONDS));
+				// The fixture sends the matching Mcp-Name header for request ID "tool".
+				HttpResponse<String> response = fixture.call("tool", "tools/call", ",\"name\":\"crash\",\"arguments\":{}");
+				assertTrue(Set.of(200, 500).contains(response.statusCode()), response.body());
+				assertTrue(failure.await(5, TimeUnit.SECONDS));
+				assertTrue(threads.stream().allMatch(name -> name.startsWith("soklet-mcp-observer-")), threads.toString());
+				assertTrue(failed.get().getThrowable().isEmpty());
+				assertFalse(failed.get().toString().contains("secret-canary"));
+			});
+		}
+	}
+
+	@Test
 	void blockedFinishAndTraceLoggingDoNotBlockAnotherConnection() throws Exception {
 		for (boolean blockTraceLog : List.of(false, true)) {
 			CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1), finished = new CountDownLatch(2);

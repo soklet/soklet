@@ -24,6 +24,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.List;
+import java.util.function.Consumer;
 
 import static com.soklet.internal.ObjectIdentity.sameInstance;
 import static java.util.Objects.requireNonNull;
@@ -36,13 +37,25 @@ import static java.util.Objects.requireNonNull;
 @ThreadSafe
 final class LifecycleObservers {
 	@NonNull
-	private static final LifecycleObserver SILENT_INSTANCE = new LifecycleObserver() {
+	private static final LifecycleObserver SILENT_INSTANCE = new LogEventObserver(event -> { });
+
+	@ThreadSafe
+	static final class LogEventObserver implements LifecycleObserver {
+		private final @NonNull Consumer<@NonNull LogEvent> handler;
+
+		LogEventObserver(@NonNull Consumer<@NonNull LogEvent> handler) {
+			this.handler = requireNonNull(handler);
+		}
+
 		@Override
 		public void didReceiveLogEvent(@NonNull LogEvent logEvent) {
-			requireNonNull(logEvent);
-			// No-op
+			this.handler.accept(requireNonNull(logEvent));
 		}
-	};
+	}
+
+	static boolean isLogOnly(@NonNull LifecycleObserver observer) {
+		return observer instanceof LogEventObserver || sameInstance(observer, LifecycleObserver.defaultInstance());
+	}
 
 	private LifecycleObservers() {
 		// Static utility class
@@ -60,9 +73,14 @@ final class LifecycleObservers {
 		if (lifecycleObserversSnapshot.size() == 1)
 			return lifecycleObserversSnapshot.get(0);
 
-		return (LifecycleObserver) Proxy.newProxyInstance(LifecycleObserver.class.getClassLoader(),
+		LifecycleObserver aggregate = (LifecycleObserver) Proxy.newProxyInstance(LifecycleObserver.class.getClassLoader(),
 				new Class<?>[]{LifecycleObserver.class},
 				(proxy, method, args) -> invoke(proxy, method, args, lifecycleObserversSnapshot));
+		// Keep the usual ordering and failure handling for logs. Only skip the
+		// other callbacks when every observer is known to inherit their no-ops.
+		if (lifecycleObserversSnapshot.stream().allMatch(LifecycleObservers::isLogOnly))
+			return new LogEventObserver(aggregate::didReceiveLogEvent);
+		return aggregate;
 	}
 
 	@Nullable

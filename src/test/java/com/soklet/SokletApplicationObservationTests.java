@@ -24,6 +24,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -953,6 +954,59 @@ final class SokletApplicationObservationTests {
 				"will-stop-http", "did-stop-http", "did-stop-soklet"),
 				transitions);
 		Assertions.assertEquals(8, peerCallbacks.get());
+	}
+
+	@Test
+	void logHandlerAndCustomObserverKeepHttpReadCallbacksAndTheirDiagnostics() throws Exception {
+		int port = findFreePort();
+		RuntimeException expected = new IllegalStateException("observer failure");
+		List<LogEvent> diagnostics = new CopyOnWriteArrayList<>();
+		LifecycleObserver peer = new LifecycleObserver() {
+			@Override
+			public void willReadRequest(ServerType type, InetSocketAddress address, String target) {
+				throw expected;
+			}
+		};
+		SokletConfig config = SokletConfig
+				.withHttpServer(HttpServer.withPort(port).host("127.0.0.1").build())
+				.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(ObservationResource.class)))
+				.lifecycleObservers(List.of(LifecycleObserver.fromLogEventHandler(diagnostics::add), peer))
+				.build();
+		Soklet.run(config, () -> {
+			HttpURLConnection connection = (HttpURLConnection) URI.create(
+					"http://127.0.0.1:" + port + "/observation").toURL().openConnection();
+			try {
+				connection.setConnectTimeout(5_000);
+				connection.setReadTimeout(5_000);
+				Assertions.assertEquals(200, connection.getResponseCode());
+			} finally {
+				connection.disconnect();
+			}
+		});
+		List<LogEvent> failures = diagnostics.stream().filter(event ->
+				event.getLogEventType() == LogEventType.LIFECYCLE_OBSERVER_WILL_READ_REQUEST_FAILED).toList();
+		Assertions.assertEquals(1, failures.size());
+		Assertions.assertSame(expected, failures.getFirst().getThrowable().orElseThrow());
+	}
+
+	@Test
+	void logOnlyObserverListCreatesNoTransitionWorker() throws Exception {
+		LifecycleRuntimeServices services = LifecycleRuntimeServices.system();
+		Soklet soklet = Soklet.fromConfig(SokletConfig
+				.withHttpServer(HttpServer.withPort(0).build())
+				.lifecycleObservers(List.of(LifecycleObserver.defaultInstance(),
+						LifecycleObserver.fromLogEventHandler(event -> { })))
+				.resourceMethodResolver(ResourceMethodResolver.fromClasses(
+						Set.of(ObservationResource.class)))
+				.build(), services, ignored -> { });
+
+		soklet.start();
+		soklet.getDirectLifecycle().shutdown();
+		InternalShutdownResult result = soklet.getDirectLifecycle().awaitCompletion();
+
+		Assertions.assertTrue(result.isComplete());
+		Assertions.assertEquals(0, services.workers().created(
+				LifecycleWorkers.Role.TRANSITION_OBSERVER));
 	}
 
 	@Test

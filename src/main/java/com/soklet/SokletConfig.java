@@ -603,6 +603,8 @@ public final class SokletConfig {
 		 * The unconfigured default writes log events to stderr. A custom observer
 		 * replaces that default and inherits a no-op log callback unless it
 		 * overrides {@link LifecycleObserver#didReceiveLogEvent(LogEvent)}.
+		 * Use {@link LifecycleObserver#fromLogEventHandler(java.util.function.Consumer)}
+		 * to route log events without implementing other callbacks.
 		 *
 		 * @param lifecycleObserver the sole lifecycle observer, or {@code null} to configure no observers
 		 * @return this builder

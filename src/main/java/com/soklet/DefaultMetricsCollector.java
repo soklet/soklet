@@ -884,6 +884,39 @@ final class DefaultMetricsCollector implements MetricsCollector {
 
 	@Override
 	public void didRecordMcpMetricsEvent(@NonNull McpMetricsEvent event) {
+		recordMcpMetricsEvent(event, false);
+	}
+
+	void recordServerMcpMetricsEvent(@NonNull McpMetricsEvent event) {
+		recordMcpMetricsEvent(event, true);
+	}
+
+	// Called under a server lock only on overflow. Touch scalar gauges only.
+	// Never invoke a callback, retain the event or count provisional acceptance.
+	void accountForOmittedMcpActivity(@NonNull McpMetricsEvent event) {
+		if (event instanceof McpMetricsEvent.RequestStarted)
+			this.mcpActiveRequests.incrementAndGet();
+		else if (event instanceof McpMetricsEvent.RequestFinished)
+			this.mcpActiveRequests.decrementAndGet();
+		else if (event instanceof McpMetricsEvent.HandlerExecutionStarted)
+			this.mcpActiveHandlerExecutions.incrementAndGet();
+		else if (event instanceof McpMetricsEvent.HandlerExecutionFinished)
+			this.mcpActiveHandlerExecutions.decrementAndGet();
+		else if (event instanceof McpMetricsEvent.HandlerQueued)
+			this.mcpHandlerQueueDepth.incrementAndGet();
+		else if (event instanceof McpMetricsEvent.HandlerDequeued)
+			this.mcpHandlerQueueDepth.decrementAndGet();
+		else if (event instanceof McpMetricsEvent.RequestStreamOpened)
+			this.mcpActiveRequestStreams.incrementAndGet();
+		else if (event instanceof McpMetricsEvent.RequestStreamClosed)
+			this.mcpActiveRequestStreams.decrementAndGet();
+		else if (event instanceof McpMetricsEvent.SubscriptionOpened)
+			this.mcpActiveSubscriptions.incrementAndGet();
+		else if (event instanceof McpMetricsEvent.SubscriptionClosed)
+			this.mcpActiveSubscriptions.decrementAndGet();
+	}
+
+	private void recordMcpMetricsEvent(@NonNull McpMetricsEvent event, boolean fromServer) {
 		requireNonNull(event);
 		if (event instanceof McpMetricsEvent.ServerStarted) {
 			this.includeMcpServerMetrics.set(true);
@@ -899,7 +932,7 @@ final class DefaultMetricsCollector implements MetricsCollector {
 			this.mcpActiveRequests.incrementAndGet();
 		} else if (event instanceof McpMetricsEvent.RequestFinished requestFinished) {
 			this.includeMcpRequestLifecycleMetrics.set(true);
-			decrementIfPositive(this.mcpActiveRequests);
+			finishMcpActivity(this.mcpActiveRequests, fromServer);
 			McpMetricsSnapshot.RequestOutcomeKey key =
 					McpMetricsSnapshot.RequestOutcomeKey.fromDimensions(
 							requestFinished.getEndpointPath(),
@@ -914,7 +947,7 @@ final class DefaultMetricsCollector implements MetricsCollector {
 			this.mcpActiveRequestStreams.incrementAndGet();
 		} else if (event instanceof McpMetricsEvent.RequestStreamClosed requestStreamClosed) {
 			this.includeMcpRequestStreamLifecycleMetrics.set(true);
-			decrementIfPositive(this.mcpActiveRequestStreams);
+			finishMcpActivity(this.mcpActiveRequestStreams, fromServer);
 			McpMetricsSnapshot.RequestStreamTerminationKey key =
 					McpMetricsSnapshot.RequestStreamTerminationKey.fromDimensions(
 							requestStreamClosed.getEndpointPath(),
@@ -928,7 +961,7 @@ final class DefaultMetricsCollector implements MetricsCollector {
 			this.mcpActiveSubscriptions.incrementAndGet();
 		} else if (event instanceof McpMetricsEvent.SubscriptionClosed subscriptionClosed) {
 			this.includeMcpSubscriptionLifecycleMetrics.set(true);
-			decrementIfPositive(this.mcpActiveSubscriptions);
+			finishMcpActivity(this.mcpActiveSubscriptions, fromServer);
 			McpMetricsSnapshot.SubscriptionTerminationKey key =
 					McpMetricsSnapshot.SubscriptionTerminationKey.fromDimensions(
 							subscriptionClosed.getEndpointPath(),
@@ -987,13 +1020,13 @@ final class DefaultMetricsCollector implements MetricsCollector {
 			this.mcpActiveHandlerExecutions.incrementAndGet();
 		} else if (event instanceof McpMetricsEvent.HandlerExecutionFinished) {
 			this.includeMcpHandlerMetrics.set(true);
-			decrementIfPositive(this.mcpActiveHandlerExecutions);
+			finishMcpActivity(this.mcpActiveHandlerExecutions, fromServer);
 		} else if (event instanceof McpMetricsEvent.HandlerQueued) {
 			this.includeMcpHandlerMetrics.set(true);
 			this.mcpHandlerQueueDepth.incrementAndGet();
 		} else if (event instanceof McpMetricsEvent.HandlerDequeued) {
 			this.includeMcpHandlerMetrics.set(true);
-			decrementIfPositive(this.mcpHandlerQueueDepth);
+			finishMcpActivity(this.mcpHandlerQueueDepth, fromServer);
 		} else if (event instanceof McpMetricsEvent.HandlerCapacityRejected) {
 			this.includeMcpHandlerMetrics.set(true);
 			this.mcpHandlerCapacityRejections.increment();
@@ -1417,8 +1450,8 @@ final class DefaultMetricsCollector implements MetricsCollector {
 			if (count != 0L)
 				transportFailures.put(reason, count);
 		});
-		long activeHandlerExecutions = this.mcpActiveHandlerExecutions.get();
-		long handlerQueueDepth = this.mcpHandlerQueueDepth.get();
+		long activeHandlerExecutions = Math.max(0L, this.mcpActiveHandlerExecutions.get());
+		long handlerQueueDepth = Math.max(0L, this.mcpHandlerQueueDepth.get());
 		long handlerCapacityRejections =
 				this.mcpHandlerCapacityRejections.sum();
 		long connectionsAccepted = this.mcpConnectionsAccepted.sum();
@@ -1426,16 +1459,16 @@ final class DefaultMetricsCollector implements MetricsCollector {
 		long serverStarts = this.mcpServerStarts.sum();
 		long requestsAccepted = this.mcpRequestsAccepted.sum();
 		long requestsRejected = this.mcpRequestsRejected.sum();
-		long activeRequests = this.mcpActiveRequests.get();
+		long activeRequests = Math.max(0L, this.mcpActiveRequests.get());
 		Map<McpMetricsSnapshot.RequestOutcomeKey, Long> requests =
 				snapshotCounterMap(this.mcpRequestsByOutcome);
 		Map<McpMetricsSnapshot.RequestOutcomeKey, HistogramSnapshot>
 				requestDurations = snapshotMap(this.mcpRequestDurationsByOutcome);
-		long activeRequestStreams = this.mcpActiveRequestStreams.get();
+		long activeRequestStreams = Math.max(0L, this.mcpActiveRequestStreams.get());
 		Map<McpMetricsSnapshot.RequestStreamTerminationKey, HistogramSnapshot>
 				requestStreamDurations =
 				snapshotMap(this.mcpRequestStreamDurationsByReason);
-		long activeSubscriptions = this.mcpActiveSubscriptions.get();
+		long activeSubscriptions = Math.max(0L, this.mcpActiveSubscriptions.get());
 		Map<McpMetricsSnapshot.SubscriptionTerminationKey, HistogramSnapshot>
 				subscriptionDurations =
 				snapshotMap(this.mcpSubscriptionDurationsByReason);
@@ -1621,18 +1654,14 @@ final class DefaultMetricsCollector implements MetricsCollector {
 		}
 	}
 
-	private static boolean decrementIfPositive(@NonNull AtomicLong value) {
-		requireNonNull(value);
-		while (true) {
-			long current = value.get();
-			if (current <= 0L) {
-				if (current == 0L || value.compareAndSet(current, 0L))
-					return false;
-				continue;
-			}
-			if (value.compareAndSet(current, current - 1L))
-				return true;
-		}
+	private static void finishMcpActivity(@NonNull AtomicLong value, boolean fromServer) {
+		// An omitted finish can precede delivery of a queued start. Preserve
+		// the signed balance until that start arrives. Clamp only snapshots.
+		// Independent calls to the public collector retain saturating semantics.
+		if (fromServer)
+			value.decrementAndGet();
+		else
+			value.getAndUpdate(count -> count > 0L ? count - 1L : count);
 	}
 
 	@NonNull

@@ -4,6 +4,8 @@
 
 ### New features
 
+- `LifecycleObserver.fromLogEventHandler(handler)` routes Soklet log events to an application callback. It runs on the emitting thread. Include `LifecycleObserver.defaultInstance()` explicitly to keep stderr logging alongside the handler.
+
 - `SseBroadcaster.broadcastEvents(events)`, `broadcastEvents(predicate, events)`, and `SseUnicaster.unicastEvents(events)` publish ordered lists of SSE events. The built-in server can write up to eight frames or 16 KiB together. Each event retains its wire format, queue accounting, and callbacks. Termination may let one admitted group finish. Existing implementations inherit single-event defaults.
 
 ### Performance
@@ -31,6 +33,7 @@
 
 ### Fixes
 
+- The default MCP metrics collector keeps activity gauges balanced when the bounded delivery queue drops a start or a finish. Counts for active requests, streams, subscriptions, running handlers, and queued handlers settle as pending records drain. Overflow can still leave gaps in counters and histograms.
 - Built-in MCP handler threads use the context class loader captured at executor creation and no longer inherit the submitting thread’s `InheritableThreadLocal` values. Use `McpRequestContext` for per-request data.
 - The built-in SSE server reports failures for announced writes if scheduling the write timeout fails.
 - HTTP and SSE release owned file channels when a postprocessor replaces an unparsed-request response with bytes, a byte buffer, or an empty body. Borrowed channels stay open.

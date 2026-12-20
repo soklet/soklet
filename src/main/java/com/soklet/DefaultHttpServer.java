@@ -2310,7 +2310,7 @@ final class DefaultHttpServer implements HttpServer {
 		}
 
 		private static boolean isBuiltIn(@NonNull Object target) {
-			if (sameInstance(target, LifecycleObserver.defaultInstance()) || sameInstance(target, LifecycleObservers.aggregate(List.of())))
+			if (target instanceof LifecycleObserver observer && LifecycleObservers.isLogOnly(observer))
 				return true;
 
 			Class<?> type = target.getClass();

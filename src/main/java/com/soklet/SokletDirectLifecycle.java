@@ -277,8 +277,7 @@ final class SokletDirectLifecycle {
 		this.afterAttachmentSettled = requireNonNull(afterAttachmentSettled);
 		this.beforeStartupCallOutcomeSelection = requireNonNull(
 				beforeStartupCallOutcomeSelection);
-		this.transitionObservationEnabled = config.getLifecycleObservers().stream()
-				.anyMatch(observer -> !sameInstance(observer, LifecycleObserver.defaultInstance()));
+		this.transitionObservationEnabled = !LifecycleObservers.isLogOnly(config.getAggregateLifecycleObserver());
 
 		List<ParticipantControl> controls = createControls();
 		IDENTITY_CLAIMS.claimAllDescriptors(controls.stream()
