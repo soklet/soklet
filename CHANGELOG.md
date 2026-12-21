@@ -1,6 +1,6 @@
 # Changelog
 
-## 4.2.0-SNAPSHOT
+## 4.2.0 (2026-12-20)
 
 ### New features
 
